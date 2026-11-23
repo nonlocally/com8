@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,33 +21,58 @@ env.COM8_SEAT_SESSION = "owned-fixture";
 for (const key of ["CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
   "CODEX_THREAD_ID", "CODEX_SESSION_ID", "COMMUNICATE_HOME", "COM8_SOCK"]) delete env[key];
 mkdirSync(env.COM8_SESSIONS_DIR);
-const child = spawn(process.execPath, [entry, "serve"], { env, stdio: ["pipe", "pipe", "pipe"] });
-let buffer = "", stderr = "", next = 0;
-const pending = new Map();
-child.stderr.on("data", (part) => { stderr += part; });
-child.stdout.on("data", (part) => {
-  buffer += part;
-  let boundary;
-  while ((boundary = buffer.indexOf("\n")) !== -1) {
-    const line = buffer.slice(0, boundary); buffer = buffer.slice(boundary + 1);
-    if (!line.trim()) continue;
-    const message = JSON.parse(line), callback = pending.get(message.id);
-    if (callback) { clearTimeout(callback.timer); pending.delete(message.id); callback.resolve(message); }
-  }
-});
-const rpc = (method, params) => new Promise((resolve, reject) => {
-  const id = ++next;
-  const timer = setTimeout(() => { pending.delete(id); reject(Error(`${method} timed out: ${stderr}`)); }, 20000);
-  pending.set(id, { resolve, timer });
-  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-});
-async function call(name, args = {}) {
-  const response = await rpc("tools/call", { name, arguments: args });
+// One MCP server and this test's side of its connection.
+function open() {
+  const child = spawn(process.execPath, [entry, "serve"], { env, stdio: ["pipe", "pipe", "pipe"] });
+  let buffer = "", stderr = "", next = 0;
+  const pending = new Map();
+  child.stdin.on("error", () => {}); // one of these servers is killed while this test still holds its input
+  child.stderr.on("data", (part) => { stderr += part; });
+  child.stdout.on("data", (part) => {
+    buffer += part;
+    let boundary;
+    while ((boundary = buffer.indexOf("\n")) !== -1) {
+      const line = buffer.slice(0, boundary); buffer = buffer.slice(boundary + 1);
+      if (!line.trim()) continue;
+      const message = JSON.parse(line), callback = pending.get(message.id);
+      if (callback) { clearTimeout(callback.timer); pending.delete(message.id); callback.resolve(message); }
+    }
+  });
+  const notify = (method, params) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+  // A request and its id: the id is what a client names when it cancels the request.
+  const begin = (method, params, wait = 20000) => {
+    const id = ++next;
+    const answer = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { pending.delete(id); reject(Error(`${method} timed out: ${stderr}`)); }, wait);
+      pending.set(id, { resolve, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+    return { id, answer };
+  };
+  // A request this test stops waiting for: its server will not answer it.
+  const forget = (id) => { clearTimeout(pending.get(id)?.timer); pending.delete(id); };
+  const rpc = (method, params, wait) => begin(method, params, wait).answer;
+  return { child, pending, notify, begin, forget, rpc };
+}
+const main = open();
+const { child, pending, rpc } = main;
+async function call(name, args = {}, { server = main, wait } = {}) {
+  const response = await server.rpc("tools/call", { name, arguments: args }, wait);
   assert(!response.error, JSON.stringify(response.error));
   const output = response.result.content?.[0]?.text || "";
   assert(!response.result.isError, `${name}: ${output}`);
   return output;
 }
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// One request straight to the daemon, for a message too long for a command line.
+const control = (request) => new Promise((resolve, reject) => {
+  const socket = net.connect(path.join(env.COMM_STATE, "com8", "com8.sock"));
+  const parts = [];
+  socket.on("connect", () => socket.end(JSON.stringify(request) + "\n"));
+  socket.on("data", (part) => parts.push(part));
+  socket.on("error", reject);
+  socket.on("close", () => resolve(JSON.parse(Buffer.concat(parts).toString("utf8"))));
+});
 
 try {
   const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "core-fixture", version: "1" } });
@@ -58,7 +84,7 @@ try {
   assert(tools.find((tool) => tool.name === "com8_spawn").inputSchema.properties.model_connection);
   const waitInput = tools.find((tool) => tool.name === "com8_wait").inputSchema.properties;
   assert.equal(waitInput.unread?.type, "boolean", "com8_wait offers the pull of unread mail");
-  assert(waitInput.timeout.maximum >= 86400, "a wait that runs in the background may last a day");
+  assert(waitInput.timeout.maximum >= 86400, "a pull of unread mail may last a day");
   assert.equal(tools.find((tool) => tool.name === "com8_ask").inputSchema.properties.timeout.maximum, 600,
     "a foreground ask keeps its bound");
   assert.deepEqual(JSON.parse(await call("com8_model_list")).connections, []);
@@ -107,7 +133,67 @@ try {
   assert.equal(reply.reply, "--from");
   assert(reply.corr, "explicit reply correlation retained");
   assert(JSON.parse(await call("com8_agents")).agents.some((agent) => agent.name === "bob"));
-  console.log("PASS: combined MCP namespaces, literal messages, durable inbox and concurrent correlated reply");
+
+  // A pull takes mail, so these are the edges that have to hold through the tool.
+  const undelivered = async (name) => JSON.parse(await call("com8_status")).identities[name].inbox.undelivered;
+  const pull = async (name, options) => JSON.parse(await call("com8_wait", { name, unread: true, timeout: 30 }, { wait: 60000, ...options }));
+  await pull("bob"); // whatever the ask above left unread
+  const tooLong = await rpc("tools/call", { name: "com8_wait", arguments: { name: "bob", timeout: 601 } });
+  assert(tooLong.result.isError && /600/.test(tooLong.result.content[0].text), "a plain wait keeps its bound");
+
+  const other = open();
+  try {
+    await other.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "second-fixture", version: "1" } });
+    other.notify("notifications/initialized");
+    await call("com8_send", { target: "bob", from: "alice", message: "for bob alone" });
+    const refused = await other.rpc("tools/call", { name: "com8_wait", arguments: { name: "bob", unread: true, timeout: 5 } });
+    assert(refused.result.isError, "a pull for a name its server did not claim is refused");
+    assert.match(refused.result.content[0].text, /com8_claim/, "the refusal says what to do");
+    assert.equal(await undelivered("bob"), 1, "a refused pull takes nothing");
+    assert.deepEqual((await pull("bob")).messages.map((item) => item.text), ["for bob alone"]);
+
+    // A call the client cancels neither keeps the name nor takes the next message.
+    const cancelled = main.begin("tools/call", { name: "com8_wait", arguments: { name: "bob", unread: true, timeout: 300 } });
+    await pause(2500); // its command is waiting in the daemon by now
+    main.forget(cancelled.id);
+    main.notify("notifications/cancelled", { requestId: cancelled.id, reason: "the client stopped waiting" });
+    await pause(1000);
+    // Its command ended with it. So the next pull holds the name: behind a command that was still waiting it
+    // would be refused as a second caller within 17 seconds.
+    const next = main.begin("tools/call", { name: "com8_wait", arguments: { name: "bob", unread: true, timeout: 60 } }, 90000);
+    await pause(19000);
+    await call("com8_send", { target: "bob", from: "alice", message: "after the cancelled call" });
+    const handed = (await next.answer).result;
+    assert(!handed.isError, `the pull after a cancelled one: ${handed.content[0].text}`);
+    assert.deepEqual(JSON.parse(handed.content[0].text).messages.map((item) => item.text), ["after the cancelled call"],
+      "mail sent after a cancelled pull is handed to the next one");
+
+    // Nor does a call whose server was killed under it.
+    await call("com8_claim", { name: "carol" }, { server: other });
+    const orphaned = other.begin("tools/call", { name: "com8_wait", arguments: { name: "carol", unread: true, timeout: 300 } });
+    await pause(2500);
+    other.forget(orphaned.id);
+    other.child.kill("SIGKILL");
+    await pause(4000); // its command has found that nobody reads what it prints
+    await call("com8_send", { target: "carol", from: "alice", message: "after its server was killed" });
+    await pause(1000);
+    assert.equal(await undelivered("carol"), 1, "a pull whose server was killed takes no mail");
+    await call("com8_claim", { name: "carol" });
+    assert.deepEqual((await pull("carol")).messages.map((item) => item.text), ["after its server was killed"]);
+
+    // An answer larger than the 8 MiB the other tools may print is still passed on, and only then counted.
+    const long = "\u00e9".repeat(1500000); // stored and printed as six characters each
+    assert((await control({ op: "send", to: "bob", from: "alice", text: long })).ok);
+    const large = await pull("bob", { wait: 120000 });
+    assert.equal(large.messages.length, 1);
+    assert.equal(large.messages[0].text, long, "a long message arrives whole");
+    assert.equal(await undelivered("bob"), 0);
+  } finally {
+    other.child.stdin.end();
+    other.child.kill();
+    for (const { timer } of other.pending.values()) clearTimeout(timer);
+  }
+  console.log("PASS: combined MCP namespaces, literal messages, durable inbox, concurrent correlated reply and the pull of unread mail");
 } finally {
   child.stdin.end();
   child.kill();

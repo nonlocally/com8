@@ -3,12 +3,65 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { communicateCli, packageVersion } from "./paths.mjs";
 
 const exec = promisify(execFile);
 const run = async (args, timeoutMs = 120000) => (await exec(communicateCli, args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 })).stdout;
+// A pull of unread mail is the one call that takes something: what it prints counts as delivered once it is
+// acknowledged. So it does not run as the other tools do. It is ended when its call is cancelled, when the client
+// closes this server's input and when this server exits; and its command is told that the mail was passed on only if
+// the call is still wanted when the mail arrives. A command this server could not end ends itself: it stops once
+// nobody reads what it prints.
+const pulls = new Set();
+const endPull = (child) => {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  try { process.kill(-child.pid, "SIGTERM"); } catch { /* it has already gone */ }
+};
+const endPulls = () => { for (const child of pulls) endPull(child); };
+process.on("exit", endPulls);
+const runPull = (args, timeoutMs, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) { reject(new Error("the call was cancelled")); return; }
+  const child = spawn(communicateCli, [...args, "--ack-on-stdin"], { detached: true, stdio: ["pipe", "pipe", "pipe"] });
+  const out = [], err = [];
+  let ended = null, answered = false;
+  const end = (why) => { ended ??= why; endPull(child); };
+  const cancelled = () => end("the call was cancelled");
+  const timer = setTimeout(() => end("the wait did not end in time"), timeoutMs);
+  const settle = (how) => {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancelled);
+    pulls.delete(child);
+    how();
+  };
+  pulls.add(child);
+  signal?.addEventListener("abort", cancelled, { once: true });
+  child.stdin.on("error", () => {}); // the command may be gone before it is answered
+  child.stdout.setEncoding("utf8").on("data", (part) => {
+    out.push(part);
+    if (answered || !part.includes("\n")) return;
+    answered = true;
+    // The whole answer is here. Say that it is being passed on, unless nobody is waiting for it any more.
+    child.stdin.end(ended || signal?.aborted ? undefined : "ok\n");
+  });
+  child.stderr.setEncoding("utf8").on("data", (part) => { err.push(part); });
+  child.on("error", (e) => settle(() => reject(e)));
+  child.on("close", (code) => settle(() => {
+    const stdout = out.join(""), stderr = err.join("");
+    if (ended) reject(Object.assign(new Error(ended), { stderr }));
+    else if (code === 0) resolve(stdout);
+    else reject(Object.assign(new Error(`com8 wait ended with status ${code}`), { stdout, stderr }));
+  }));
+});
+// The names claimed through this server. A pull is only for those: a model must not be able to take another
+// identity's mail by naming it.
+const claimedHere = new Set();
+const waitRefusal = (a) => {
+  if (!a.unread && (a.timeout ?? 60) > 600) return "A plain wait lasts at most 600 seconds. Only a pull of unread mail (unread: true) may last longer, up to 86400.";
+  if (a.unread && !claimedHere.has(a.name)) return `com8_wait with unread takes mail, so it is only for an identity this session has claimed. If ${a.name} is your own name, call com8_claim for it first. Pulling another identity's mail makes that agent miss it; com8_inbox reads any inbox and takes nothing.`;
+  return null;
+};
 const text = (s) => ({ content: [{ type: "text", text: s || "(no output)" }] });
 const fail = (e) => ({ content: [{ type: "text", text: String(e.stdout || e.stderr || e.message || e) }], isError: true });
 
@@ -21,7 +74,8 @@ For a new worker, inspect com8_status and com8_agents; start the local daemon wh
 A stored message, queue receipt and model reply are different results. Queueing does not prove consumption or desktop wake. Report held, refused, unavailable or timed-out delivery without blind retries. A process restart does not prove restored conversation state; legacy natural-reply fallback is not explicit correlation. Terminal input is separate permission to execute commands; remote seat control and keyboard relay require their existing grants. Claim release, process termination and deletion of saved data remain distinct. Terminal/mesh profiles are optional; the bus dashboard, graph and human inbox remain available.`;
 const identityName = z.string().regex(/^[a-z0-9][a-z0-9._-]*$/);
 const seconds = z.number().min(0.1).max(600);
-// A client with no socket push runs its wait as a background task, so a wait may last a day.
+// A pull of unread mail may last a day: it is ended with its call, and takes no mail that was not passed on.
+// A plain wait keeps the bound of the other blocking tools; waitRefusal says so.
 const waitSeconds = z.number().min(0.1).max(86400);
 // The CLI prints the dashboard link with this device's bus credential in its
 // fragment. That link belongs in the person's own browser, never in a transcript.
@@ -60,13 +114,13 @@ const TOOLS = [
   { name: "com8_status", desc: "Inspect the durable daemon, identities and measured execution state. Does not start it.", schema: {}, argv: () => ["com8", "status", "--json"] },
   { name: "com8_start", desc: "Start the existing local durable COM8 daemon when requested. Does not enroll a remote device or spawn an agent.", schema: {}, argv: () => ["com8", "start"] },
   { name: "com8_agents", desc: "List durable identities, messages and current execution bindings; separate from native sessions and bus registrations.", schema: {}, argv: () => ["com8", "agents", "--json"] },
-  { name: "com8_claim", desc: "Create a persistent identity that can receive messages without starting an agent. Existing claims are retained.", schema: { name: identityName, cwd: z.string().optional() }, argv: (a) => ["com8", "claim", a.name, ...(a.cwd ? ["--cwd", a.cwd] : [])] },
-  { name: "com8_release", desc: "Release a durable identity's active claim. This is not execution termination or deletion of its saved messages.", schema: { name: identityName }, argv: (a) => ["com8", "release", a.name] },
+  { name: "com8_claim", desc: "Create a persistent identity that can receive messages without starting an agent. Existing claims are retained.", schema: { name: identityName, cwd: z.string().optional() }, argv: (a) => ["com8", "claim", a.name, ...(a.cwd ? ["--cwd", a.cwd] : [])], result: (out, a) => { claimedHere.add(a.name); return out; } },
+  { name: "com8_release", desc: "Release a durable identity's active claim. This is not execution termination or deletion of its saved messages.", schema: { name: identityName }, argv: (a) => ["com8", "release", a.name], result: (out, a) => { claimedHere.delete(a.name); return out; } },
   { name: "com8_send", desc: "Store and route a message to a durable identity (optionally name@device). A successful route is not an agent answer.", schema: { target: z.string(), message: z.string(), from: identityName }, argv: (a) => ["com8", "send", a.target, "--from", a.from, "--", a.message] },
   { name: "com8_ask", desc: "Send to a durable identity and wait for a reply. Prefer the supplied explicit token; the legacy natural-reply fallback remains best-effort.", schema: { target: z.string(), message: z.string(), from: identityName, timeout: seconds.optional() }, argv: (a) => ["com8", "ask", a.target, "--from", a.from, "--timeout", String(a.timeout ?? 90), "--json", "--", a.message], timeoutMs: (a) => ((a.timeout ?? 90) + 30) * 1000 },
   { name: "com8_reply", desc: "Answer using the exact durable request's reply token and your claimed identity.", schema: { token: z.string(), message: z.string(), from: identityName }, argv: (a) => ["com8", "reply", a.token, "--from", a.from, "--", a.message] },
   { name: "com8_inbox", desc: "Read saved messages for a local persistent identity as JSON lines. Reading does not claim execution or completion.", schema: { name: identityName }, argv: (a) => ["com8", "inbox", a.name] },
-  { name: "com8_wait", desc: "Wait for new messages at a durable local identity. This does not start a sleeping model process. With unread, first hand over the mail the identity has not been given yet and count it as delivered, then wait: for a client with no socket push, so that nothing sent between two waits is missed.", schema: { name: identityName, timeout: waitSeconds.optional(), unread: z.boolean().optional() }, argv: (a) => ["com8", "wait", a.name, ...(a.unread ? ["--unread"] : []), "--timeout", String(a.timeout ?? 60), "--json"], timeoutMs: (a) => ((a.timeout ?? 60) + 30) * 1000 },
+  { name: "com8_wait", desc: "Wait for new messages at a durable local identity. This does not start a sleeping model process. A plain wait, of at most 600 seconds, reports mail that arrives while it waits and takes nothing. With unread: true it is a pull, for a client with no socket push: it hands over the mail the identity has not been given yet and then waits, for up to 86400 seconds, so that nothing sent between two waits is missed. Pull only for your own identity, claimed with com8_claim in this session: pulling another identity's mail makes that agent miss it. A pull is at-least-once: mail counts as delivered once it has been passed on to you, and mail from a call that was cancelled or cut short is handed over again, so a message can arrive twice (compare msg_id). One answer carries at most 100 messages and about a megabyte; more says how many are still unread, so pull again at once. On the first pull of an identity that already had mail, earlier says how many older messages were not handed over; com8_inbox shows them.", schema: { name: identityName, timeout: waitSeconds.optional(), unread: z.boolean().optional() }, refusal: waitRefusal, pull: (a) => a.unread === true, argv: (a) => ["com8", "wait", a.name, ...(a.unread ? ["--unread"] : []), "--timeout", String(a.timeout ?? 60), "--json"], timeoutMs: (a) => ((a.timeout ?? 60) + 30) * 1000 },
   { name: "com8_spawn", desc: "Create a durable identity and start Claude Code or Codex in a tmux seat. An explicit model_connection selects a configured model such as GLM to power the client; otherwise uses its existing provider authentication.", schema: { name: identityName, cli: z.enum(["claude", "codex"]), cwd: z.string().optional(), model_connection: identityName.optional() }, argv: (a) => ["com8", "spawn", a.name, "--cli", a.cli, ...(a.cwd ? ["--cwd", a.cwd] : []), ...(a.model_connection ? ["--model-connection", a.model_connection] : []), "--json"] },
   { name: "com8_restart", desc: "Restart an existing supervised identity using its recorded command/cwd. Process restart is not proof of restored conversation state.", schema: { name: identityName }, argv: (a) => ["com8", "restart", a.name] },
   { name: "com8_seats", desc: "List terminal seats and the observed socket/PID of the daemon's configured tmux server. Pane IDs are local to that server's lifetime.", schema: {}, argv: () => ["com8", "seat", "ls", "--json"] },
@@ -85,13 +139,19 @@ const TOOLS = [
 export async function runServe() {
   const server = new McpServer({ name: "communicate", version: packageVersion }, { instructions: INSTRUCTIONS });
   for (const t of TOOLS) {
-    server.registerTool(t.name, { description: t.desc, inputSchema: t.schema }, async (args) => {
+    server.registerTool(t.name, { description: t.desc, inputSchema: t.schema }, async (args, extra) => {
       const a = args ?? {};
       try {
-        const out = await run(t.argv(a), t.timeoutMs ? t.timeoutMs(a) : undefined);
+        const refusal = t.refusal?.(a);
+        if (refusal) return fail(new Error(refusal));
+        const timeoutMs = t.timeoutMs ? t.timeoutMs(a) : undefined;
+        const out = t.pull?.(a) ? await runPull(t.argv(a), timeoutMs, extra?.signal) : await run(t.argv(a), timeoutMs);
         return text(t.result ? t.result(out, a) : out);
       } catch (e) { return fail(e); }
     });
   }
+  // A client that has closed this server's input can be handed nothing more.
+  process.stdin.on("end", endPulls);
+  process.stdin.on("close", endPulls);
   await server.connect(new StdioServerTransport());
 }

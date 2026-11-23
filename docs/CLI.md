@@ -58,17 +58,58 @@ qualification limits. These commands require release 0.5 or later
 A session with a socket has its mail pushed, and the identity's read cursor moves
 when the socket accepts it. An agent without one pulls: `com8 wait NAME --unread`
 hands over the mail the identity has not been given yet, or waits for the next
-message. The cursor moves once that mail has been written to the caller, so
-`undelivered` in `com8 status` falls for pulled mail as it does for pushed mail,
-and a caller that has gone away is handed nothing and moves nothing. A plain
-`com8 wait` returns only mail that arrives after it starts and moves nothing.
+message. A plain `com8 wait` returns only mail that arrives after it starts and
+moves nothing.
 
-A pull is refused for a name not claimed on this device, for a boxed identity, for
-one whose seat has the keyboard relay, and while a live session holds the name:
-their mail goes elsewhere. One caller at a time pulls for a name; a second is
-refused after a few seconds. The control socket has no proof of who holds a name:
-any process of this user may pull for a local identity when nobody else is, as it
-may read its inbox or release it. A wait lasts at most a day.
+A pull is at-least-once. The daemon writes the unread mail to the caller and
+counts it as delivered, moving the read cursor, only when the caller has
+acknowledged it on the same connection; `undelivered` in `com8 status` falls
+then, as it does for pushed mail. The command acknowledges after it has printed
+the mail. Mail written to a caller that then went away, was stopped or could not
+print it is not acknowledged, and the next pull hands it over again; so does the
+first pull after a daemon that was killed between the two. A message can
+therefore arrive twice, with the same `msg_id`, and none is counted as delivered
+unseen. An acknowledgement says that the calling program has the mail, not that
+anybody has read it. A program that passes the mail on runs the command with
+`--ack-on-stdin` and writes `ok` to its input once it has; without that line
+nothing is acknowledged. The MCP tool does this, and does not write `ok` for a
+call its client has cancelled.
+
+One answer carries at most 100 messages and about a megabyte of the inbox, and
+always at least one message. `more` in the answer counts the unread messages
+left, so pull again at once. A name with mail in its inbox and no record of what
+it has read, because it was claimed before it ever pulled, is not handed that
+older mail: its first pull answers at once with no message and with `earlier`,
+the number of older messages, which `com8 inbox NAME` shows. A name claimed from
+now on has that record from its claim, and its first pull hands over all the mail
+sent to it.
+
+The daemon refuses a pull for a name not claimed on this device as a local
+identity (a proxy included), for a boxed identity, for one whose seat has the
+keyboard relay on, and for a name whose session record names a running process
+with a socket file: their mail goes elsewhere. The check is repeated while a pull
+waits and ends it. A name whose session is down for a moment is not refused, and
+the mail held for that session can be pulled in the gap.
+
+One caller at a time pulls for a name. A second caller is refused: at once when
+the holder ends its wait in the ordinary way, and otherwise after about 12 to 17
+seconds. A later call takes the name when nobody holds it. The second caller
+takes the holder's place only if the holder is found gone in that time: it closed
+its connection, took nothing of a write for 2 seconds, or did not acknowledge
+within 10 seconds. A holder that is stopped but still connected keeps the name
+until mail arrives for it, which it then fails to acknowledge, or until its own
+wait ends. The command ends itself, with nothing taken, when nobody is left to
+read what it prints, and a signal sent to it ends the pull.
+
+The control socket has no proof of who holds a name: any process of this user may
+pull for a local identity when nobody else is, as it may read its inbox or
+release it. Pulling another identity's mail makes that agent miss it. Through MCP
+a pull is accepted only for a name claimed through the same server. A pull lasts
+at most a day, and a plain wait through MCP at most 600 seconds.
+
+A sender is told `routed: live` when its mail was pushed to a session by the time
+the send returned, and `routed: inbox` otherwise, also when a waiting pull has
+already taken it.
 
 Not every transport implements every level. Legacy weak reply fallbacks are not
 strong correlation. Codex queue success does not establish wake or consumption by

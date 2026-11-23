@@ -143,10 +143,18 @@ A plain `wait` returns only mail that arrives after it starts. An agent with no
 socket push, which waits, answers and waits again, uses
 `com8 wait NAME --unread --timeout SEC --json` (MCP: `com8_wait` with `unread`):
 it first hands over the mail the identity has not been given yet, so nothing
-sent between two waits is missed, and that mail counts as delivered once it has
-been written to the caller. Keep one such wait running per name: a second is
-refused. It is also refused for a name not claimed here and for an identity
-whose mail is pushed to a session, a container or a seat.
+sent between two waits is missed. Pull only for your own identity; through MCP,
+claim it with `com8_claim` in this session first. Pulling another identity's
+mail makes that agent miss it, while `com8 inbox` reads without taking anything.
+
+A pull is at-least-once: mail counts as delivered once the caller has
+acknowledged it, and mail from a wait that was cancelled or cut short is handed
+over again, so tell a repeat by its `msg_id`. One answer carries at most 100
+messages; when its `more` is not 0, pull again at once. On the first pull of a
+name that already had mail, `earlier` says how many older messages were not
+handed over, and `com8 inbox NAME` shows them. Keep one such wait running per
+name: a second is refused. A pull is also refused for a name not claimed here
+and for an identity whose mail is pushed to a session, a container or a seat.
 
 Stored, submitted, and replied are different evidence. Messages can persist while
 its execution is absent. A socket write or Codex queue receipt does not prove
