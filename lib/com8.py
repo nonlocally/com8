@@ -1135,67 +1135,115 @@ class Com8:
         return {"ok": True, "name": name,
                 "messages": self._inbox_entries(name, tail, after_msg_id)}
 
+    # One caller at a time pulls for a name; a second is refused. Class-level:
+    # a process holds one daemon.
+    _pull_mu = threading.Lock()
+    _pullers = {}
+    PULL_BEAT_S = 5.0        # how often a waiting pull checks that its caller is still there
+    PULL_TAKEOVER_S = 12.0   # how long a new caller waits for a dead one to be noticed
+
     def _pull_refusal(self, name):
         """Why `name`'s mail may not be pulled now, or None.
 
         A pull moves the read cursor, so it is kept to a local identity
-        claimed here whose mail is not being pushed to a session. This control
-        socket has no proof of who holds a name: any process of this user may
-        pull for a local identity, as it may read its inbox or release it."""
+        claimed here whose mail does not go anywhere else. This control socket
+        has no proof of who holds a name: any process of this user may pull
+        for a local identity, as it may read its inbox or release it."""
         with self.mu:
             ent = self.identities.get(name)
         if not ent or ent.get("kind", "local") != "local":
             return "%s is not claimed here as a local identity" % name
-        if ent.get("boxed") or self._choose_session(self._scan_sidecars().get(name) or []):
+        if ent.get("boxed"):
+            return "%s is boxed; its mail is pushed to its container" % name
+        if ent.get("seat") and ent.get("seat_relay"):
+            return "%s has a seat relay; its mail is typed into its seat" % name
+        if self._choose_session(self._scan_sidecars().get(name) or []):
             return "%s has a live session; its mail is pushed there" % name
         return None
 
-    def _take_unread(self, name):
-        """Hand over the mail `name` has not been given yet, and count it as
-        delivered. The per-name lock is the one a drain to a live session
-        holds, so a line is never handed over by both."""
+    def _serve_pull(self, conn, req):
+        """Answer `wait` with `unread` on its own connection.
+
+        The mail `name` has not been given yet is written to the caller, and
+        only then counted as delivered: the same promise a push to a session's
+        socket makes. A caller that has gone away is therefore handed nothing
+        and moves nothing. While it waits, a space is written every few
+        seconds; the caller ignores it, and the write fails once the caller
+        is gone, which ends the wait. The per-name lock is the one a drain to
+        a live session holds, so a line is never handed over by both."""
+        name = req.get("name", "")
+
+        def answer(obj):
+            try:
+                conn.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+                return True
+            except OSError:
+                return False
+
+        if not self._valid_mailbox_name(name):
+            return answer({"ok": False, "err": "invalid name"})
+        try:
+            timeout = float(req.get("timeout", 60))
+        except (TypeError, ValueError):
+            timeout = float("nan")
+        if not 0 < timeout <= 86400:
+            return answer({"ok": False, "name": name,
+                           "err": "invalid timeout: a wait lasts more than 0 and at most 86400 seconds"})
+        me = object()
+        began = time.time()
+        deadline = began + timeout
         with self.mail_mu:
             lk = self.deliver_mu.setdefault(name, threading.Lock())
-        with lk:
-            with self.mail_mu:
-                lines = self._inbox_lines(name)
-                cur = self._read_cursor(name)
-                if cur >= len(lines):
-                    return []
-                self._write_cursor(name, len(lines))
-        out = []
-        for ln in lines[cur:]:
-            try:
-                out.append(json.loads(ln))
-            except Exception:
-                continue
-        return out
+        try:
+            while True:
+                with lk:
+                    refusal = self._pull_refusal(name)
+                    if refusal:
+                        return answer({"ok": False, "err": refusal, "name": name})
+                    with self._pull_mu:
+                        mine = self._pullers.setdefault(name, me) is me
+                    if mine:
+                        with self.mail_mu:
+                            lines = self._inbox_lines(name)
+                            cur = self._read_cursor(name)
+                        if cur < len(lines):
+                            new = []
+                            for ln in lines[cur:]:
+                                try:
+                                    new.append(json.loads(ln))
+                                except Exception:
+                                    continue
+                            if new and not answer({"ok": True, "name": name, "messages": new}):
+                                return False   # the caller is gone: nothing was handed over
+                            with self.mail_mu:
+                                if len(lines) > self._read_cursor(name):
+                                    self._write_cursor(name, len(lines))
+                            if new:
+                                return True
+                if not mine and time.time() - began > self.PULL_TAKEOVER_S:
+                    return answer({"ok": False, "name": name,
+                                   "err": "%s is already being waited on by another caller" % name})
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return answer({"ok": False, "err": "timeout", "name": name})
+                try:
+                    conn.sendall(b" ")
+                except OSError:
+                    return False
+                with self.mail_cv:
+                    self.mail_cv.wait(min(remaining, self.PULL_BEAT_S))
+        finally:
+            with self._pull_mu:
+                if self._pullers.get(name) is me:
+                    del self._pullers[name]
 
-    def _do_wait(self, name, timeout, after_msg_id=None, unread=False):
+    def _do_wait(self, name, timeout, after_msg_id=None):
         """Block until a message beyond after_msg_id (or beyond the current tail)
         lands for `name`. This is the inbound wake for MCP runtimes with no
         socket push; Claude sessions get native socket delivery instead.
-
-        With `unread`, the anchor is the identity's own read cursor: mail it
-        has not been given yet is handed over at once, and what is handed over
-        counts as delivered. An agent that pulls its mail then misses nothing
-        that arrived between two waits."""
+        A wait with `unread` is served by `_serve_pull`."""
         if not self._valid_mailbox_name(name):
             return {"ok": False, "err": "invalid name"}
-        if unread:
-            deadline = time.time() + timeout
-            while True:
-                refusal = self._pull_refusal(name)
-                if refusal:
-                    return {"ok": False, "err": refusal, "name": name}
-                new = self._take_unread(name)
-                if new:
-                    return {"ok": True, "name": name, "messages": new}
-                remaining = deadline - time.time()
-                if remaining <= 0:
-                    return {"ok": False, "err": "timeout", "name": name}
-                with self.mail_cv:
-                    self.mail_cv.wait(min(remaining, 5.0))
         # Anchor at the current tail when no cursor was given.
         if after_msg_id is None:
             cur = self._inbox_entries(name, tail=1)
@@ -3054,8 +3102,7 @@ class Com8:
         if op == "wait":
             return self._do_wait(req.get("name", ""),
                                  float(req.get("timeout") or 60),
-                                 after_msg_id=req.get("after_msg_id"),
-                                 unread=bool(req.get("unread")))
+                                 after_msg_id=req.get("after_msg_id"))
         if op == "claim":
             return self._do_claim(req.get("name", ""),
                                   boxed=bool(req.get("boxed")),
@@ -3206,6 +3253,18 @@ class Com8:
                 except OSError:
                     pass
                 return
+        if req.get("op") == "wait" and req.get("unread"):
+            # A pull writes its own answer: what it hands over counts as
+            # delivered only once the caller has been written to.
+            try:
+                self._serve_pull(conn, req)
+            except Exception as e:
+                self.log("pull failed:", repr(req)[:200], e)
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
         try:
             resp = self.op(req)
         except Exception as e:
@@ -4997,14 +5056,13 @@ def cli_call(argv):
                 try:
                     to = float(rest.pop(0))
                 except (IndexError, ValueError):
-                    sys.stderr.write(usage)
-                    return 1
-            elif not a.startswith("--"):
+                    to = float("nan")
+            elif not a.startswith("-"):
                 names.append(a)
             elif a not in ("--unread", "--json"):
-                sys.stderr.write(usage)
-                return 1
-        if len(names) != 1:
+                names = []
+                break
+        if len(names) != 1 or not 0 < to <= 86400:
             sys.stderr.write(usage)
             return 1
         name = names[0]

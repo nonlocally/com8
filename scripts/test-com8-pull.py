@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,15 +25,22 @@ class PullTest(unittest.TestCase):
         self.temp = Path(tempfile.mkdtemp(prefix="com8-pull-", dir="/tmp"))
         self.env = dict(os.environ, COMM_STATE=str(self.temp / "state"), COM8_SOCK_DIR=str(self.temp / "socks"),
                         COM8_SESSIONS_DIR=str(self.temp / "sessions"), COM8_SELF="pullhost", COM8_TICK="1",
-                        PYTHONDONTWRITEBYTECODE="1")
+                        COM8_TMUX_SOCKET="com8-pull-" + self.temp.name, PYTHONDONTWRITEBYTECODE="1")
         for key in ("CLAUDE_CODE_MESSAGING_SOCKET", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "XDG_STATE_HOME"):
             self.env.pop(key, None)
         (self.temp / "sessions").mkdir()
+        self.waiters = []
         self.com8("start")
         self.com8("claim", "reader")
         self.com8("claim", "writer")
 
     def tearDown(self):
+        for waiter in self.waiters:
+            self.end_waiter(waiter)
+        self.stop_daemon()
+        shutil.rmtree(self.temp, ignore_errors=True)
+
+    def stop_daemon(self):
         try:
             daemon = int((self.temp / "state/com8/daemon.pid").read_text().strip())
         except (OSError, ValueError):
@@ -46,7 +54,37 @@ class PullTest(unittest.TestCase):
             except OSError:
                 break
             time.sleep(0.05)
-        shutil.rmtree(self.temp, ignore_errors=True)
+
+    def restart_daemon(self, change=None):
+        """Stop the daemon, optionally rewrite the reader's saved identity, and start it again."""
+        self.stop_daemon()
+        if change:
+            path = self.temp / "state/com8/identities.json"
+            saved = json.loads(path.read_text())
+            saved["reader"].update(change)
+            path.write_text(json.dumps(saved))
+        self.com8("start")
+
+    def start_waiter(self, seconds=60):
+        """A pull left waiting in its own process group, so that the test can end it as a crash would."""
+        waiter = subprocess.Popen([COMM, "com8", "wait", "reader", "--unread", "--timeout", str(seconds), "--json"],
+                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                  start_new_session=True)
+        self.waiters.append(waiter)
+        time.sleep(1.5)  # it is waiting in the daemon by now
+        self.assertIsNone(waiter.poll(), "the pull should still be waiting")
+        return waiter
+
+    def end_waiter(self, waiter):
+        if waiter.poll() is None:
+            try:
+                os.killpg(waiter.pid, signal.SIGKILL)  # this test's own process group
+            except ProcessLookupError:
+                pass
+        waiter.wait(10)
+        for stream in (waiter.stdout, waiter.stderr):
+            if stream:
+                stream.close()
 
     def run_com8(self, *args, timeout=30):
         return subprocess.run([COMM, "com8", *args], env=self.env, capture_output=True, text=True, timeout=timeout)
@@ -142,6 +180,98 @@ class PullTest(unittest.TestCase):
         record.unlink()
         self.assertEqual(self.pull(), ["for the session"])
 
+    def test_mail_that_arrives_after_its_waiter_died_is_kept_for_the_next_pull(self):
+        self.end_waiter(self.start_waiter())
+        self.send("after the crash")
+        time.sleep(1.0)  # whatever is left of the dead waiter in the daemon has seen the mail by now
+        self.assertEqual(self.undelivered(), 1)
+        self.assertEqual(self.pull(seconds=20), ["after the crash"])
+
+    def test_a_waiter_that_died_stops_holding_the_name(self):
+        self.end_waiter(self.start_waiter())
+        time.sleep(8)  # longer than the daemon takes to notice that a caller is gone
+        successor = self.start_waiter()
+        time.sleep(14)  # longer than a second caller is kept waiting before it is refused
+        self.assertIsNone(successor.poll(), "the successor should hold the name by now, not be refused")
+        self.send("for the successor")
+        out, _ = successor.communicate(timeout=30)
+        self.assertEqual([message["text"] for message in json.loads(out)["messages"]], ["for the successor"])
+
+    def test_a_second_waiter_for_the_same_name_is_refused_while_the_first_waits(self):
+        first = self.start_waiter()
+        second = self.run_com8("wait", "reader", "--unread", "--timeout", "40", "--json", timeout=60)
+        answer = json.loads(second.stdout)
+        self.assertFalse(answer["ok"])
+        self.assertIn("already being waited on", answer["err"])
+        self.send("for the first")
+        out, _ = first.communicate(timeout=30)
+        self.assertEqual([message["text"] for message in json.loads(out)["messages"]], ["for the first"])
+
+    def test_a_pull_is_refused_for_an_identity_whose_mail_goes_elsewhere(self):
+        for change, said in (({"seat": "%0", "seat_relay": True}, "typed into its seat"),
+                             ({"boxed": True}, "pushed to its container"),
+                             ({"kind": "proxy", "home": "elsewhere"}, "not claimed here")):
+            with self.subTest(change=change):
+                self.restart_daemon({"seat": None, "seat_relay": False, "boxed": False, "kind": "local",
+                                     "home": None, **change})
+                proc = self.run_com8("wait", "reader", "--unread", "--timeout", "1", "--json")
+                answer = json.loads(proc.stdout)
+                self.assertFalse(answer["ok"])
+                self.assertIn(said, answer["err"])
+
+    def test_a_session_that_takes_the_name_while_a_pull_waits_ends_that_pull(self):
+        waiter = self.start_waiter()
+        socket_path = self.temp / "socks" / "reader-session.sock"
+        socket_path.write_text("")
+        (self.temp / "sessions" / "424242.json").write_text(json.dumps({
+            "name": "reader", "pid": os.getpid(), "sessionId": "fixture-session",
+            "messagingSocketPath": str(socket_path), "kind": "interactive", "startedAt": int(time.time() * 1000)}))
+        self.send("for the session")
+        out, _ = waiter.communicate(timeout=30)
+        answer = json.loads(out)
+        self.assertFalse(answer["ok"])
+        self.assertIn("live session", answer["err"])
+        self.assertEqual(self.undelivered(), 1)
+
+    def test_what_was_pulled_stays_pulled_across_a_restart_of_the_daemon(self):
+        self.send("before")
+        self.assertEqual(self.pull(), ["before"])
+        self.restart_daemon()
+        self.assertIsNone(self.pull(seconds=1))
+        self.send("after")
+        self.assertEqual(self.pull(), ["after"])
+
+    def test_a_timeout_that_is_not_a_length_of_time_is_refused_at_once(self):
+        for value in ("0", "-20", "nan", "inf", "soon", "90000"):
+            with self.subTest(value=value):
+                began = time.monotonic()
+                proc = self.run_com8("wait", "reader", "--unread", "--timeout", value, "--json", timeout=60)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("usage: communicate com8 wait", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertLess(time.monotonic() - began, 10)
+
+    def test_the_daemon_refuses_a_timeout_that_is_not_a_length_of_time(self):
+        # Straight to the control socket, as a caller other than this CLI would.
+        import socket
+        for value in (0, -20, float("nan"), float("inf"), "soon"):
+            with self.subTest(value=value), socket.socket(socket.AF_UNIX) as control:
+                control.settimeout(10)
+                control.connect(str(self.temp / "state/com8/com8.sock"))
+                control.sendall((json.dumps({"op": "wait", "name": "reader", "unread": True, "timeout": value})
+                                 + "\n").encode())
+                control.shutdown(socket.SHUT_WR)
+                reply = b""
+                while b"\n" not in reply:
+                    chunk = control.recv(4096)
+                    if not chunk:
+                        break
+                    reply += chunk
+                answer = json.loads(reply.decode())
+                self.assertFalse(answer["ok"])
+                self.assertIn("timeout", answer["err"])
+                self.assertNotEqual(answer["err"], "timeout")
+
     def test_a_refusal_is_said_in_words_without_json(self):
         proc = self.run_com8("wait", "nobody", "--unread", "--timeout", "1")
         self.assertNotEqual(proc.returncode, 0)
@@ -155,7 +285,7 @@ class PullTest(unittest.TestCase):
         self.assertEqual([message["text"] for message in answer["messages"]], ["one"])
 
     def test_a_wait_without_a_name_or_a_timeout_value_prints_its_usage(self):
-        for args in (("wait", "--unread"), ("wait", "--help"), ("wait", "reader", "--timeout")):
+        for args in (("wait", "--unread"), ("wait", "--help"), ("wait", "-h"), ("wait", "reader", "--timeout")):
             with self.subTest(args=args):
                 proc = self.run_com8(*args)
                 self.assertNotEqual(proc.returncode, 0)

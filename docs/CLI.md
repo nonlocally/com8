@@ -58,12 +58,17 @@ qualification limits. These commands require release 0.5 or later
 A session with a socket has its mail pushed, and the identity's read cursor moves
 when the socket accepts it. An agent without one pulls: `com8 wait NAME --unread`
 hands over the mail the identity has not been given yet, or waits for the next
-message, and moves the same cursor, so `undelivered` in `com8 status` falls for
-pulled mail as it does for pushed mail. A plain `com8 wait` returns only mail that
-arrives after it starts and moves nothing. A pull is refused for a name not claimed
-on this device and while a live session holds the name. The control socket has no
-proof of who holds a name: any process of this user may pull for a local identity,
-as it may read its inbox or release it.
+message. The cursor moves once that mail has been written to the caller, so
+`undelivered` in `com8 status` falls for pulled mail as it does for pushed mail,
+and a caller that has gone away is handed nothing and moves nothing. A plain
+`com8 wait` returns only mail that arrives after it starts and moves nothing.
+
+A pull is refused for a name not claimed on this device, for a boxed identity, for
+one whose seat has the keyboard relay, and while a live session holds the name:
+their mail goes elsewhere. One caller at a time pulls for a name; a second is
+refused after a few seconds. The control socket has no proof of who holds a name:
+any process of this user may pull for a local identity when nobody else is, as it
+may read its inbox or release it. A wait lasts at most a day.
 
 Not every transport implements every level. Legacy weak reply fallbacks are not
 strong correlation. Codex queue success does not establish wake or consumption by
