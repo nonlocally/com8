@@ -1138,9 +1138,11 @@ class Com8:
     # One caller at a time pulls for a name; a second is refused. Class-level:
     # a process holds one daemon.
     _pull_mu = threading.Lock()
-    _pullers = {}
+    _pullers = {}            # name -> the caller that holds it
+    _pull_lost = {}          # name -> when its holder was last found to be gone (monotonic)
     PULL_BEAT_S = 5.0        # how often a waiting pull checks that its caller is still there
-    PULL_TAKEOVER_S = 12.0   # how long a new caller waits for a dead one to be noticed
+    PULL_TAKEOVER_S = 12.0   # how long a second caller waits for a dead holder to be noticed
+    PULL_WRITE_S = 2.0       # how long one write to a caller may take before the caller counts as gone
 
     def _pull_refusal(self, name):
         """Why `name`'s mail may not be pulled now, or None.
@@ -1170,8 +1172,16 @@ class Com8:
         and moves nothing. While it waits, a space is written every few
         seconds; the caller ignores it, and the write fails once the caller
         is gone, which ends the wait. The per-name lock is the one a drain to
-        a live session holds, so a line is never handed over by both."""
+        a live session holds, so a line is never handed over by both.
+
+        One caller holds a name at a time. A second caller waits a short while
+        in case the holder is dead and takes its place only then; if the
+        holder is alive, or ends its wait in the ordinary way, the second
+        caller was a duplicate and is refused."""
         name = req.get("name", "")
+        # A caller that stops reading must not hold the name's lock: every
+        # write to it is bounded.
+        conn.settimeout(self.PULL_WRITE_S)
 
         def answer(obj):
             try:
@@ -1189,9 +1199,13 @@ class Com8:
         if not 0 < timeout <= 86400:
             return answer({"ok": False, "name": name,
                            "err": "invalid timeout: a wait lasts more than 0 and at most 86400 seconds"})
+        taken = {"ok": False, "name": name,
+                 "err": "%s is already being waited on by another caller" % name}
         me = object()
-        began = time.time()
+        began = time.monotonic()
         deadline = began + timeout
+        behind = False   # another caller held the name when this one looked
+        lost = False     # this caller turned out to be gone
         with self.mail_mu:
             lk = self.deliver_mu.setdefault(name, threading.Lock())
         try:
@@ -1201,7 +1215,13 @@ class Com8:
                     if refusal:
                         return answer({"ok": False, "err": refusal, "name": name})
                     with self._pull_mu:
-                        mine = self._pullers.setdefault(name, me) is me
+                        holder = self._pullers.get(name)
+                        if holder is None:
+                            if behind and self._pull_lost.get(name, -1.0) < began:
+                                # The holder ended its wait in the ordinary way.
+                                return answer(taken)
+                            self._pullers[name] = holder = me
+                    mine = holder is me
                     if mine:
                         with self.mail_mu:
                             lines = self._inbox_lines(name)
@@ -1214,21 +1234,25 @@ class Com8:
                                 except Exception:
                                     continue
                             if new and not answer({"ok": True, "name": name, "messages": new}):
+                                lost = True
                                 return False   # the caller is gone: nothing was handed over
                             with self.mail_mu:
                                 if len(lines) > self._read_cursor(name):
                                     self._write_cursor(name, len(lines))
                             if new:
                                 return True
-                if not mine and time.time() - began > self.PULL_TAKEOVER_S:
-                    return answer({"ok": False, "name": name,
-                                   "err": "%s is already being waited on by another caller" % name})
-                remaining = deadline - time.time()
+                    else:
+                        behind = True
+                now = time.monotonic()
+                if not mine and now - began > self.PULL_TAKEOVER_S:
+                    return answer(taken)
+                remaining = deadline - now
                 if remaining <= 0:
-                    return answer({"ok": False, "err": "timeout", "name": name})
+                    return answer({"ok": False, "err": "timeout", "name": name} if mine else taken)
                 try:
                     conn.sendall(b" ")
                 except OSError:
+                    lost = True
                     return False
                 with self.mail_cv:
                     self.mail_cv.wait(min(remaining, self.PULL_BEAT_S))
@@ -1236,6 +1260,11 @@ class Com8:
             with self._pull_mu:
                 if self._pullers.get(name) is me:
                     del self._pullers[name]
+                    if lost:
+                        self._pull_lost[name] = time.monotonic()
+            # A caller waiting behind this one learns at once whether it may take over.
+            with self.mail_cv:
+                self.mail_cv.notify_all()
 
     def _do_wait(self, name, timeout, after_msg_id=None):
         """Block until a message beyond after_msg_id (or beyond the current tail)
@@ -5054,15 +5083,19 @@ def cli_call(argv):
             a = rest.pop(0)
             if a == "--timeout":
                 try:
-                    to = float(rest.pop(0))
+                    given = float(rest.pop(0))
                 except (IndexError, ValueError):
-                    to = float("nan")
+                    given = float("nan")
+                if not 0 < given <= 86400:
+                    names = []
+                    break
+                to = given
             elif not a.startswith("-"):
                 names.append(a)
             elif a not in ("--unread", "--json"):
                 names = []
                 break
-        if len(names) != 1 or not 0 < to <= 86400:
+        if len(names) != 1:
             sys.stderr.write(usage)
             return 1
         name = names[0]

@@ -197,6 +197,15 @@ class PullTest(unittest.TestCase):
         out, _ = successor.communicate(timeout=30)
         self.assertEqual([message["text"] for message in json.loads(out)["messages"]], ["for the successor"])
 
+    def test_a_successor_that_arrives_before_the_dead_waiter_is_noticed_takes_its_place(self):
+        self.end_waiter(self.start_waiter())
+        successor = self.start_waiter()  # at once: the daemon still lists the dead waiter as the holder
+        time.sleep(14)  # longer than a second caller is kept waiting before it is refused
+        self.assertIsNone(successor.poll(), "the successor should hold the name by now, not be refused")
+        self.send("for the successor")
+        out, _ = successor.communicate(timeout=30)
+        self.assertEqual([message["text"] for message in json.loads(out)["messages"]], ["for the successor"])
+
     def test_a_second_waiter_for_the_same_name_is_refused_while_the_first_waits(self):
         first = self.start_waiter()
         second = self.run_com8("wait", "reader", "--unread", "--timeout", "40", "--json", timeout=60)
@@ -206,6 +215,41 @@ class PullTest(unittest.TestCase):
         self.send("for the first")
         out, _ = first.communicate(timeout=30)
         self.assertEqual([message["text"] for message in json.loads(out)["messages"]], ["for the first"])
+
+    def test_a_duplicate_waiter_does_not_take_the_name_when_the_holder_is_handed_mail(self):
+        holder = self.start_waiter()
+        duplicate = self.start_waiter()  # inside the short wait a second caller is given
+        self.send("for the holder")
+        out, _ = holder.communicate(timeout=30)
+        self.assertEqual([message["text"] for message in json.loads(out)["messages"]], ["for the holder"])
+        # The holder's wait ended in the ordinary way, so the other caller was a duplicate: it is refused,
+        # and the holder's next wait is an ordinary one.
+        out, _ = duplicate.communicate(timeout=30)
+        answer = json.loads(out)
+        self.assertFalse(answer["ok"])
+        self.assertIn("already being waited on", answer["err"])
+        self.assertIsNone(self.pull(seconds=2))
+
+    def test_a_second_waiter_with_a_short_timeout_is_told_why(self):
+        self.start_waiter()
+        proc = self.run_com8("wait", "reader", "--unread", "--timeout", "3", "--json")
+        answer = json.loads(proc.stdout)
+        self.assertFalse(answer["ok"])
+        self.assertIn("already being waited on", answer["err"])
+
+    def test_a_caller_that_stops_reading_does_not_hold_up_the_name(self):
+        import socket
+        self.send("x" * 400000)  # more than a socket buffer holds, so the answer cannot be written in one go
+        stuck = socket.socket(socket.AF_UNIX)
+        self.addCleanup(stuck.close)
+        stuck.connect(str(self.temp / "state/com8/com8.sock"))
+        stuck.sendall((json.dumps({"op": "wait", "name": "reader", "unread": True, "timeout": 60}) + "\n").encode())
+        time.sleep(6)  # it never reads; the daemon gives up on it
+        self.assertEqual(self.undelivered(), 1)
+        began = time.monotonic()
+        texts = self.pull(seconds=30)
+        self.assertEqual([len(text) for text in texts], [400000])
+        self.assertLess(time.monotonic() - began, 25)
 
     def test_a_pull_is_refused_for_an_identity_whose_mail_goes_elsewhere(self):
         for change, said in (({"seat": "%0", "seat_relay": True}, "typed into its seat"),
@@ -242,10 +286,10 @@ class PullTest(unittest.TestCase):
         self.assertEqual(self.pull(), ["after"])
 
     def test_a_timeout_that_is_not_a_length_of_time_is_refused_at_once(self):
-        for value in ("0", "-20", "nan", "inf", "soon", "90000"):
+        for value in (("0",), ("-20",), ("nan",), ("inf",), ("soon",), ("90000",), ("soon", "--timeout", "5")):
             with self.subTest(value=value):
                 began = time.monotonic()
-                proc = self.run_com8("wait", "reader", "--unread", "--timeout", value, "--json", timeout=60)
+                proc = self.run_com8("wait", "reader", "--unread", "--timeout", *value, "--json", timeout=60)
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("usage: communicate com8 wait", proc.stderr)
                 self.assertNotIn("Traceback", proc.stderr)
