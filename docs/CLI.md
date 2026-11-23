@@ -95,10 +95,11 @@ One caller at a time pulls for a name. A second caller is refused: at once when
 the holder ends its wait in the ordinary way, and otherwise after about 12 to 17
 seconds. A later call takes the name when nobody holds it. The second caller
 takes the holder's place only if the holder is found gone in that time: it closed
-its connection, took nothing of a write for 2 seconds, or did not acknowledge
-within 10 seconds. A holder that is stopped but still connected keeps the name
-until mail arrives for it, which it then fails to acknowledge, or until its own
-wait ends. The command ends itself, with nothing taken, when nobody is left to
+its connection, took nothing of a write for 2 seconds, did not take a whole
+answer within 30 seconds, or did not acknowledge within 10 seconds. A holder that
+is stopped but still connected keeps the name until mail arrives for it, which it
+then fails to acknowledge, or until its own wait ends. A caller that was waiting
+behind such a holder is then handed the mail. The command ends itself, with nothing taken, when nobody is left to
 read what it prints, and a signal sent to it ends the pull.
 
 The control socket has no proof of who holds a name: any process of this user may

@@ -14,28 +14,30 @@ const run = async (args, timeoutMs = 120000) => (await exec(communicateCli, args
 // closes this server's input and when this server exits; and its command is told that the mail was passed on only if
 // the call is still wanted when the mail arrives. A command this server could not end ends itself: it stops once
 // nobody reads what it prints.
-const pulls = new Set();
-const endPull = (child) => {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  try { process.kill(-child.pid, "SIGTERM"); } catch { /* it has already gone */ }
-};
-const endPulls = () => { for (const child of pulls) endPull(child); };
-process.on("exit", endPulls);
+const pulls = new Set(); // how to end each pull that is running
+const endPulls = (why) => { for (const end of pulls) end(why); };
+process.on("exit", () => endPulls("this server is exiting"));
 const runPull = (args, timeoutMs, signal) => new Promise((resolve, reject) => {
   if (signal?.aborted) { reject(new Error("the call was cancelled")); return; }
   const child = spawn(communicateCli, [...args, "--ack-on-stdin"], { detached: true, stdio: ["pipe", "pipe", "pipe"] });
   const out = [], err = [];
   let ended = null, answered = false;
-  const end = (why) => { ended ??= why; endPull(child); };
+  // An ended pull acknowledges nothing: its command is told nothing more, and is stopped with whatever it started.
+  const end = (why) => {
+    ended ??= why;
+    child.stdin.end();
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    try { process.kill(-child.pid, "SIGTERM"); } catch { /* it has already gone */ }
+  };
   const cancelled = () => end("the call was cancelled");
   const timer = setTimeout(() => end("the wait did not end in time"), timeoutMs);
   const settle = (how) => {
     clearTimeout(timer);
     signal?.removeEventListener("abort", cancelled);
-    pulls.delete(child);
+    pulls.delete(end);
     how();
   };
-  pulls.add(child);
+  pulls.add(end);
   signal?.addEventListener("abort", cancelled, { once: true });
   child.stdin.on("error", () => {}); // the command may be gone before it is answered
   child.stdout.setEncoding("utf8").on("data", (part) => {
@@ -151,7 +153,6 @@ export async function runServe() {
     });
   }
   // A client that has closed this server's input can be handed nothing more.
-  process.stdin.on("end", endPulls);
-  process.stdin.on("close", endPulls);
+  for (const event of ["end", "close"]) process.stdin.on(event, () => endPulls("the client closed this server's input"));
   await server.connect(new StdioServerTransport());
 }

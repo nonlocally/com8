@@ -141,7 +141,7 @@ try {
   const tooLong = await rpc("tools/call", { name: "com8_wait", arguments: { name: "bob", timeout: 601 } });
   assert(tooLong.result.isError && /600/.test(tooLong.result.content[0].text), "a plain wait keeps its bound");
 
-  const other = open();
+  const other = open(), left = open();
   try {
     await other.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "second-fixture", version: "1" } });
     other.notify("notifications/initialized");
@@ -181,6 +181,19 @@ try {
     await call("com8_claim", { name: "carol" });
     assert.deepEqual((await pull("carol")).messages.map((item) => item.text), ["after its server was killed"]);
 
+    // Nor does a call whose client closed the server's input, as a client that exits does.
+    await left.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "third-fixture", version: "1" } });
+    left.notify("notifications/initialized");
+    await call("com8_claim", { name: "dave" }, { server: left });
+    const abandoned = left.begin("tools/call", { name: "com8_wait", arguments: { name: "dave", unread: true, timeout: 300 } });
+    await pause(2500);
+    left.forget(abandoned.id);
+    left.child.stdin.end();
+    await pause(3000);
+    await call("com8_send", { target: "dave", from: "alice", message: "after its client left" });
+    await pause(1500);
+    assert.equal(await undelivered("dave"), 1, "a pull whose client closed the server's input takes no mail");
+
     // An answer larger than the 8 MiB the other tools may print is still passed on, and only then counted.
     const long = "\u00e9".repeat(1500000); // stored and printed as six characters each
     assert((await control({ op: "send", to: "bob", from: "alice", text: long })).ok);
@@ -189,9 +202,11 @@ try {
     assert.equal(large.messages[0].text, long, "a long message arrives whole");
     assert.equal(await undelivered("bob"), 0);
   } finally {
-    other.child.stdin.end();
-    other.child.kill();
-    for (const { timer } of other.pending.values()) clearTimeout(timer);
+    for (const server of [other, left]) {
+      server.child.stdin.end();
+      server.child.kill();
+      for (const { timer } of server.pending.values()) clearTimeout(timer);
+    }
   }
   console.log("PASS: combined MCP namespaces, literal messages, durable inbox, concurrent correlated reply and the pull of unread mail");
 } finally {
