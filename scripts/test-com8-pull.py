@@ -206,6 +206,32 @@ class PullTest(unittest.TestCase):
         out, _ = successor.communicate(timeout=30)
         self.assertEqual([message["text"] for message in json.loads(out)["messages"]], ["for the successor"])
 
+    def test_a_duplicate_does_not_take_the_name_after_a_successor_replaced_a_dead_waiter(self):
+        self.end_waiter(self.start_waiter())
+        # Two callers arrive while the daemon still lists the dead waiter: one replaces it, one is a duplicate.
+        callers = [self.start_waiter(), self.start_waiter()]
+        time.sleep(7)  # the dead waiter has been noticed and one of the two holds the name
+        self.send("for whoever holds the name")
+        answers = []
+        for caller in callers:
+            out, _ = caller.communicate(timeout=30)
+            answers.append(json.loads(out))
+        handed = [answer for answer in answers if answer["ok"]]
+        refused = [answer for answer in answers if not answer["ok"]]
+        self.assertEqual([[message["text"] for message in answer["messages"]] for answer in handed],
+                         [["for whoever holds the name"]])
+        self.assertEqual(len(refused), 1)
+        self.assertIn("already being waited on", refused[0]["err"])
+
+    def test_a_waiter_that_died_just_before_its_own_timeout_is_still_replaced(self):
+        self.end_waiter(self.start_waiter(seconds=4))  # its timeout comes before the next check on its caller
+        successor = self.start_waiter()
+        time.sleep(6)  # past the dead waiter's timeout
+        self.assertIsNone(successor.poll(), "the successor should have taken the dead waiter's place")
+        self.send("for the successor")
+        out, _ = successor.communicate(timeout=30)
+        self.assertEqual([message["text"] for message in json.loads(out)["messages"]], ["for the successor"])
+
     def test_a_second_waiter_for_the_same_name_is_refused_while_the_first_waits(self):
         first = self.start_waiter()
         second = self.run_com8("wait", "reader", "--unread", "--timeout", "40", "--json", timeout=60)

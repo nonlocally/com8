@@ -1183,11 +1183,14 @@ class Com8:
         # write to it is bounded.
         conn.settimeout(self.PULL_WRITE_S)
 
+        gone = []   # set once a write to this caller has failed
+
         def answer(obj):
             try:
                 conn.sendall((json.dumps(obj) + "\n").encode("utf-8"))
                 return True
             except OSError:
+                gone.append(True)
                 return False
 
         if not self._valid_mailbox_name(name):
@@ -1205,7 +1208,6 @@ class Com8:
         began = time.monotonic()
         deadline = began + timeout
         behind = False   # another caller held the name when this one looked
-        lost = False     # this caller turned out to be gone
         with self.mail_mu:
             lk = self.deliver_mu.setdefault(name, threading.Lock())
         try:
@@ -1221,6 +1223,9 @@ class Com8:
                                 # The holder ended its wait in the ordinary way.
                                 return answer(taken)
                             self._pullers[name] = holder = me
+                            # Whoever was lost has now been replaced: a later
+                            # caller must not take the name on that account.
+                            self._pull_lost.pop(name, None)
                     mine = holder is me
                     if mine:
                         with self.mail_mu:
@@ -1234,7 +1239,6 @@ class Com8:
                                 except Exception:
                                     continue
                             if new and not answer({"ok": True, "name": name, "messages": new}):
-                                lost = True
                                 return False   # the caller is gone: nothing was handed over
                             with self.mail_mu:
                                 if len(lines) > self._read_cursor(name):
@@ -1252,7 +1256,7 @@ class Com8:
                 try:
                     conn.sendall(b" ")
                 except OSError:
-                    lost = True
+                    gone.append(True)
                     return False
                 with self.mail_cv:
                     self.mail_cv.wait(min(remaining, self.PULL_BEAT_S))
@@ -1260,7 +1264,9 @@ class Com8:
             with self._pull_mu:
                 if self._pullers.get(name) is me:
                     del self._pullers[name]
-                    if lost:
+                    if gone:
+                        # However its wait ended, the holder could not be
+                        # written to: a caller waiting behind it may take over.
                         self._pull_lost[name] = time.monotonic()
             # A caller waiting behind this one learns at once whether it may take over.
             with self.mail_cv:
