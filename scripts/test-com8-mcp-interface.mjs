@@ -56,6 +56,11 @@ try {
   const names = tools.map((tool) => tool.name);
   for (const name of ["bus_dashboard", "bus_reply", "route", "com8_claim", "com8_seat_bind", "com8_model_list", "com8_model_doctor"]) assert(names.includes(name));
   assert(tools.find((tool) => tool.name === "com8_spawn").inputSchema.properties.model_connection);
+  const waitInput = tools.find((tool) => tool.name === "com8_wait").inputSchema.properties;
+  assert.equal(waitInput.unread?.type, "boolean", "com8_wait offers the pull of unread mail");
+  assert(waitInput.timeout.maximum >= 86400, "a wait that runs in the background may last a day");
+  assert.equal(tools.find((tool) => tool.name === "com8_ask").inputSchema.properties.timeout.maximum, 600,
+    "a foreground ask keeps its bound");
   assert.deepEqual(JSON.parse(await call("com8_model_list")).connections, []);
   const invalidModel = await rpc("tools/call", { name: "com8_spawn", arguments: { name: "never-created", cli: "codex", model_connection: "missing" } });
   assert(invalidModel.result.isError, "missing model connection must fail before creation");
@@ -84,6 +89,11 @@ try {
   await call("com8_send", { target: "bob", from: "alice", message: "--from" });
   const inbox = (await call("com8_inbox", { name: "bob" })).trim().split("\n").map(JSON.parse);
   assert(inbox.some((item) => item.text === "--from"), "option-shaped message must stay literal");
+  const pulled = JSON.parse(await call("com8_wait", { name: "bob", unread: true, timeout: 5 }));
+  assert.deepEqual(pulled.messages.map((item) => item.text), ["--from"],
+    "a pull hands over mail that arrived before it");
+  assert.equal(JSON.parse(await call("com8_status")).identities.bob.inbox.undelivered, 0,
+    "what a pull hands over counts as delivered");
   const ask = call("com8_ask", { target: "bob", from: "alice", message: "--timeout", timeout: 8 });
   let token;
   for (let i = 0; i < 40 && !token; i++) {

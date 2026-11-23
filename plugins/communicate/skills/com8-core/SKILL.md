@@ -139,6 +139,14 @@ return token. Existing ask also supports a best-effort natural-reply fallback;
 do not describe such a match as explicitly correlated. Timeout means the wait
 ended, not that the request was never stored or will never receive a reply.
 
+A plain `wait` returns only mail that arrives after it starts. An agent with no
+socket push, which waits, answers and waits again, uses
+`com8 wait NAME --unread --timeout SEC --json` (MCP: `com8_wait` with `unread`):
+it first hands over the mail the identity has not been given yet, so nothing
+sent between two waits is missed, and what it hands over counts as delivered.
+It is refused for a name not claimed here and while a live session holds the
+name, because that session's mail is pushed to it.
+
 Stored, submitted, and replied are different evidence. Messages can persist while
 its execution is absent. A socket write or Codex queue receipt does not prove
 the model consumed the turn. Reading terminal output does not prove a reply.
