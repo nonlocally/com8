@@ -21,6 +21,34 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 COMM = str(ROOT / "bin/communicate")
+# For a daemon started by start_changed_daemon: every per-name delivery lock takes half a second to return
+# from its release.
+LAGGING_LOCKS = """
+import threading
+class Lagging:
+    def __init__(self):
+        self.lock = threading.Lock()
+    def acquire(self, blocking=True, timeout=-1):
+        return self.lock.acquire(blocking, timeout)
+    def release(self):
+        self.lock.release()
+        time.sleep(0.5)
+    def __enter__(self):
+        self.lock.acquire()
+        return self
+    def __exit__(self, *exc):
+        self.release()
+class Locks(dict):
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = Lagging()
+        return self[key]
+start = com8.Com8.__init__
+def init(self, *args, **kwargs):
+    start(self, *args, **kwargs)
+    self.deliver_mu = Locks()
+com8.Com8.__init__ = init
+"""
 
 
 class PullTest(unittest.TestCase):
@@ -463,21 +491,36 @@ class PullTest(unittest.TestCase):
         self.assertEqual(self.undelivered(), 1)
         self.assertEqual(self.pull(seconds=20), ["one"])
 
-    def test_a_caller_waiting_behind_one_that_does_not_acknowledge_takes_its_place(self):
-        # Less time to acknowledge, so that the caller behind is well inside the time it is given.
-        self.start_changed_daemon("com8.Com8.PULL_ACK_S = 3.0")
+    def test_a_caller_that_waited_out_a_holder_that_did_not_acknowledge_takes_its_place(self):
+        # The name's lock is slow to come back from whoever releases it, so that the caller waiting on it
+        # looks at the name before the holder that has just failed has done anything more.
+        self.start_changed_daemon(LAGGING_LOCKS)
         stopped = self.open_pull()
         time.sleep(0.5)  # it holds the name by now
         behind = self.open_pull()
-        time.sleep(1.0)  # it has seen the holder by now
+        time.sleep(3.5)  # it has seen the holder, and will have waited longer than a duplicate is kept
         self.send_long("one")
         self.assertEqual([message["text"] for message in self.read_answer(stopped)["messages"]], ["one"])
         # The holder says nothing more, as a stopped process would; the caller behind it is handed the mail.
-        answer = self.read_answer(behind, seconds=30)
+        answer = self.read_answer(behind, seconds=40)
         self.assertTrue(answer["ok"], answer)
         self.assertEqual([message["text"] for message in answer["messages"]], ["one"])
         self.acknowledge(behind)
         self.assertEqual(self.undelivered(), 0)
+
+    def test_a_caller_that_trickles_instead_of_acknowledging_is_given_up_in_time(self):
+        self.send("one")
+        slow = self.open_pull()
+        self.read_answer(slow)
+        began = time.monotonic()
+        try:
+            while time.monotonic() - began < 40:
+                slow.sendall(b"x")  # never a whole acknowledgement
+                time.sleep(0.005)
+        except OSError:
+            pass  # the daemon has closed the connection
+        self.assertLess(time.monotonic() - began, 15)
+        self.assertEqual(self.undelivered(), 1)
 
     def test_mail_handed_over_just_before_the_daemon_was_killed_is_handed_over_again(self):
         self.send("one")
@@ -709,9 +752,33 @@ class PullTest(unittest.TestCase):
                 answer = json.loads(got["proc"].stdout)
                 self.assertTrue(answer["ok"], got["proc"].stdout + got["proc"].stderr)
                 self.assertEqual([message["text"] for message in answer["messages"]], ["for the plain wait " + value])
-        proc = self.run_com8("wait", "reader", "--timeout", "-1", "--json")
-        self.assertEqual(json.loads(proc.stdout).get("err"), "timeout", proc.stdout + proc.stderr)
+        for args in (("reader", "--timeout", "-1"), ("reader", "--timeout", "-20"),
+                     ("reader", "--some-other-option", "--timeout", "-1")):
+            with self.subTest(args=args):
+                proc = self.run_com8("wait", *args, "--json")
+                self.assertEqual(json.loads(proc.stdout or "{}").get("err"), "timeout", proc.stdout + proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
         self.assertEqual(self.undelivered(), 2)  # a plain wait delivers nothing
+
+    def test_a_plain_wait_takes_its_name_after_its_options_too(self):
+        got = {}
+        waiter = threading.Thread(target=lambda: got.update(
+            proc=self.run_com8("wait", "--json", "--timeout", "8", "reader", timeout=40)))
+        waiter.start()
+        time.sleep(1.5)  # the wait is waiting by now
+        self.send("for the plain wait")
+        waiter.join(45)
+        answer = json.loads(got["proc"].stdout)
+        self.assertTrue(answer["ok"], got["proc"].stdout + got["proc"].stderr)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["for the plain wait"])
+
+    def test_a_plain_wait_with_a_timeout_that_is_not_a_number_prints_its_usage(self):
+        for value in ("nan", "inf", "soon"):
+            with self.subTest(value=value):
+                proc = self.run_com8("wait", "reader", "--timeout", value, "--json")
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("usage: communicate com8 wait", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
 
 
 def run(names):

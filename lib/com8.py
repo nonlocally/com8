@@ -1145,7 +1145,7 @@ class Com8:
     PULL_BEAT_S = 5.0        # how often a waiting pull checks that its caller is still there
     PULL_TAKEOVER_S = 12.0   # how long a second caller waits for a dead holder to be noticed
     PULL_WRITE_S = 2.0       # how long a caller may take nothing of a write before it counts as gone
-    PULL_ANSWER_S = 60.0     # how long the whole of one answer may take to write
+    PULL_ANSWER_S = 30.0     # how long the whole of one answer may take to write
     PULL_ACK_S = 10.0        # how long a caller has to acknowledge what it was handed
     PULL_BATCH_LINES = 100   # one answer hands over at most this many messages
     PULL_BATCH_CHARS = 1 << 20   # and about this much of the inbox, but always one message
@@ -1256,7 +1256,10 @@ class Com8:
             end, said = time.monotonic() + self.PULL_ACK_S, b""
             try:
                 while b"\n" not in said and len(said) < 4096:
-                    conn.settimeout(max(0.01, end - time.monotonic()))
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        break   # however much it has said, it has not acknowledged in time
+                    conn.settimeout(left)
                     part = conn.recv(4096)
                     if not part:
                         break
@@ -1292,6 +1295,17 @@ class Com8:
         began = time.monotonic()
         deadline = began + timeout
         behind = False   # another caller held the name when this one looked
+
+        def leave():
+            """Give the name up, and say whether this caller was there to the end."""
+            with self._pull_mu:
+                if self._pullers.get(name) is me:
+                    del self._pullers[name]
+                    if gone:
+                        # However its wait ended, the holder was not there to
+                        # the end: a caller waiting behind it may take over.
+                        self._pull_lost[name] = time.monotonic()
+
         with self.mail_mu:
             lk = self.deliver_mu.setdefault(name, threading.Lock())
         try:
@@ -1347,14 +1361,20 @@ class Com8:
                         if batch is not None:
                             # The name's lock is kept until the acknowledgement:
                             # neither a push nor a move may change what these
-                            # line numbers mean in between.
-                            if not answer(batch) or not acknowledged():
-                                return False   # not acknowledged: nothing is counted as delivered
-                            with self.mail_mu:
-                                if upto > self._read_cursor(name):
-                                    self._write_cursor(name, upto)
-                                    self._pull_cursor[name] = upto
-                            return True
+                            # line numbers mean in between. That is at most
+                            # PULL_ANSWER_S + PULL_ACK_S, and a moment as a rule.
+                            handed = answer(batch) and acknowledged()
+                            if handed:
+                                with self.mail_mu:
+                                    if upto > self._read_cursor(name):
+                                        self._write_cursor(name, upto)
+                                        self._pull_cursor[name] = upto
+                            # Not acknowledged: nothing is counted as delivered.
+                            # The name is given up before its lock is: a caller
+                            # that waited on the lock must find the name free,
+                            # not held by a caller that has just failed.
+                            leave()
+                            return handed
                     else:
                         behind = True
                 now = time.monotonic()
@@ -1368,13 +1388,7 @@ class Com8:
                 with self.mail_cv:
                     self.mail_cv.wait(min(remaining, self.PULL_BEAT_S))
         finally:
-            with self._pull_mu:
-                if self._pullers.get(name) is me:
-                    del self._pullers[name]
-                    if gone:
-                        # However its wait ended, the holder was not there to
-                        # the end: a caller waiting behind it may take over.
-                        self._pull_lost[name] = time.monotonic()
+            leave()
             # A caller waiting behind this one learns at once whether it may take over.
             with self.mail_cv:
                 self.mail_cv.notify_all()
@@ -5176,7 +5190,34 @@ def _output_has_no_reader():
         return False
 
 
-def _cli_pull(args, usage):
+def _wait_args(args, pull):
+    """The (name, timeout) of a `wait` command line, or None when it is not one.
+
+    The name comes before or after the options, and `--timeout` takes the
+    word after it. A pull takes only the options it knows and a timeout of
+    more than 0 and at most a day. A plain wait takes any finite number, and
+    passes over an option it does not know and a second name, as it always
+    has."""
+    to, names, rest = 60.0, [], list(args)
+    while rest:
+        a = rest.pop(0)
+        if a == "--timeout":
+            try:
+                to = float(rest.pop(0))
+            except (IndexError, ValueError):
+                return None
+            if to != to or abs(to) == float("inf") or (pull and not 0 < to <= 86400):
+                return None
+        elif not a.startswith("-"):
+            names.append(a)
+        elif pull and a not in ("--unread", "--json", "--ack-on-stdin"):
+            return None
+    if not names or (pull and len(names) != 1):
+        return None
+    return names[0], to
+
+
+def _cli_pull(name, to, as_json, ack_on_stdin):
     """`wait <name> --unread`: print the mail the name has not been given yet,
     and acknowledge it to the daemon only after it has been printed.
 
@@ -5185,28 +5226,6 @@ def _cli_pull(args, usage):
     `ok` to this command's input once it has), is not acknowledged and is
     handed over again. The command ends itself, with nothing taken, when
     nobody is left to read what it prints."""
-    to, names, rest = 60.0, [], list(args)
-    while rest:
-        a = rest.pop(0)
-        if a == "--timeout":
-            try:
-                given = float(rest.pop(0))
-            except (IndexError, ValueError):
-                given = float("nan")
-            if not 0 < given <= 86400:
-                names = []
-                break
-            to = given
-        elif not a.startswith("-"):
-            names.append(a)
-        elif a not in ("--unread", "--json", "--ack-on-stdin"):
-            names = []
-            break
-    if len(names) != 1:
-        sys.stderr.write(usage)
-        return 1
-    name, as_json = names[0], "--json" in args
-
     def refused(reply, code=1):
         if as_json:
             print(json.dumps(reply))
@@ -5287,7 +5306,7 @@ def _cli_pull(args, usage):
             if reply.get("more"):
                 sys.stderr.write("%d more unread; pull again\n" % reply["more"])
         passed_on = True
-        if "--ack-on-stdin" in args:
+        if ack_on_stdin:
             passed_on = False
             try:
                 ready, _, _ = select.select([sys.stdin], [], [], 8.0)
@@ -5346,21 +5365,17 @@ def cli_call(argv):
         return 0 if r.get("ok") else 1
     if op == "wait":
         usage = "usage: communicate com8 wait <name> [--unread [--ack-on-stdin]] [--timeout SEC] [--json]\n"
-        if "--unread" in args:
-            return _cli_pull(args, usage)
-        # A plain wait takes what it always took. Where a missing name or
-        # value once raised, it prints its usage.
-        try:
-            to = 60.0
-            if "--timeout" in args:
-                to = float(args[args.index("--timeout") + 1])
-            name = [a for a in args if not a.startswith("--") and a != str(to)][0]
-        except (IndexError, ValueError):
-            name = "-"
-        if name.startswith("-"):
+        pull = "--unread" in args
+        parsed = _wait_args(args, pull)
+        if parsed is None:
             sys.stderr.write(usage)
             return 1
-        r = _call({"op": "wait", "name": name, "timeout": to}, timeout=to + 15)
+        name, to = parsed
+        if pull:
+            return _cli_pull(name, to, "--json" in args, "--ack-on-stdin" in args)
+        # A plain wait: the daemon takes the timeout as it always has (0 is a
+        # minute, a negative one ends at once).
+        r = _call({"op": "wait", "name": name, "timeout": to}, timeout=max(to, 0.0) + 15)
         if "--json" in args:
             print(json.dumps(r))
         elif r.get("ok"):
