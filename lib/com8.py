@@ -38,6 +38,7 @@ Env: COMM_STATE, COM8_SOCK_DIR, COM8_SESSIONS_DIR, COM8_SELF, COM8_TICK, COM8_PR
 import json
 import os
 import re
+import select
 import shlex
 import signal
 import socket
@@ -1140,9 +1141,14 @@ class Com8:
     _pull_mu = threading.Lock()
     _pullers = {}            # name -> the caller that holds it
     _pull_lost = {}          # name -> when its holder was last found to be gone (monotonic)
+    _pull_cursor = {}        # name -> where a pull last moved the read cursor to
     PULL_BEAT_S = 5.0        # how often a waiting pull checks that its caller is still there
     PULL_TAKEOVER_S = 12.0   # how long a second caller waits for a dead holder to be noticed
-    PULL_WRITE_S = 2.0       # how long one write to a caller may take before the caller counts as gone
+    PULL_WRITE_S = 2.0       # how long a caller may take nothing of a write before it counts as gone
+    PULL_ANSWER_S = 60.0     # how long the whole of one answer may take to write
+    PULL_ACK_S = 10.0        # how long a caller has to acknowledge what it was handed
+    PULL_BATCH_LINES = 100   # one answer hands over at most this many messages
+    PULL_BATCH_CHARS = 1 << 20   # and about this much of the inbox, but always one message
 
     def _pull_refusal(self, name):
         """Why `name`'s mail may not be pulled now, or None.
@@ -1163,38 +1169,111 @@ class Com8:
             return "%s has a live session; its mail is pushed there" % name
         return None
 
-    def _serve_pull(self, conn, req):
+    def _pull_batch(self, lines, cur):
+        """One answer's worth of `lines` from `cur` on: the messages, and the
+        number of the line after the last of them. Never empty when a line is
+        unread, however long that line is."""
+        messages, size, upto = [], 0, cur
+        for line in lines[cur:]:
+            if messages and (len(messages) >= self.PULL_BATCH_LINES
+                             or size + len(line) > self.PULL_BATCH_CHARS):
+                break
+            try:
+                entry = json.loads(line)
+            except Exception:
+                entry = None
+            if not isinstance(entry, dict):
+                # As a push does: a line that is not a message is still handed
+                # over, as text, and not passed over in silence.
+                entry = {"text": line.strip()}
+            messages.append(entry)
+            size += len(line)
+            upto += 1
+        return messages, upto
+
+    def _serve_pull(self, conn, req, early=b""):
         """Answer `wait` with `unread` on its own connection.
 
-        The mail `name` has not been given yet is written to the caller, and
-        only then counted as delivered: the same promise a push to a session's
-        socket makes. A caller that has gone away is therefore handed nothing
-        and moves nothing. While it waits, a space is written every few
-        seconds; the caller ignores it, and the write fails once the caller
-        is gone, which ends the wait. The per-name lock is the one a drain to
-        a live session holds, so a line is never handed over by both.
+        A pull is at-least-once. The mail `name` has not been given yet is
+        written to the caller as one line, and it counts as delivered only
+        once the caller has answered `{"ack": true}` on the same connection.
+        Until then the read cursor does not move: mail that was written to a
+        caller which then went away, stopped, or could not pass it on is
+        handed over again by the next pull. So a message can be handed over
+        twice, and is never counted as delivered unseen. An acknowledgement
+        says that the caller has the mail, not that anybody has read it.
+
+        One answer carries at most PULL_BATCH_LINES messages and about
+        PULL_BATCH_CHARS of the inbox, and always at least one message; its
+        `more` counts the unread messages left for the next pull. A name with
+        no record of what it has read, and mail already in its inbox, is not
+        handed that older mail: its first answer carries no message and says
+        in `earlier` how many there are; `com8 inbox` shows them.
+
+        While a pull waits, a space is written every few seconds and the
+        connection is looked at. A caller has gone, which ends its wait, when
+        it has closed the connection or its sending side (it could never
+        acknowledge), when it takes nothing of a write for PULL_WRITE_S, or
+        when it does not acknowledge within PULL_ACK_S. The per-name lock is
+        the one a drain to a live session holds, so a line is never handed
+        over by both.
 
         One caller holds a name at a time. A second caller waits a short while
-        in case the holder is dead and takes its place only then; if the
-        holder is alive, or ends its wait in the ordinary way, the second
+        in case the holder is gone and takes its place only then; if the
+        holder is there, or ends its wait in the ordinary way, the second
         caller was a duplicate and is refused."""
         name = req.get("name", "")
-        # A caller that stops reading must not hold the name's lock: every
-        # write to it is bounded.
-        conn.settimeout(self.PULL_WRITE_S)
+        gone = []   # set once this caller could not be written to, or did not acknowledge
 
-        gone = []   # set once a write to this caller has failed
-
-        def answer(obj):
+        def write(data):
+            view, end = memoryview(data), time.monotonic() + self.PULL_ANSWER_S
             try:
-                conn.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+                conn.settimeout(self.PULL_WRITE_S)
+                while view:
+                    if time.monotonic() > end:
+                        raise socket.timeout("the answer took too long to write")
+                    view = view[conn.send(view):]
                 return True
             except OSError:
                 gone.append(True)
                 return False
 
+        def answer(obj):
+            return write((json.dumps(obj) + "\n").encode("utf-8"))
+
+        def caller():
+            """'there'; 'closed' when it can no longer acknowledge; 'spoke'
+            when it has said something before it was handed anything."""
+            try:
+                conn.settimeout(0)
+                return "spoke" if conn.recv(1, socket.MSG_PEEK) else "closed"
+            except (BlockingIOError, InterruptedError):
+                return "there"
+            except OSError:
+                return "closed"
+
+        def acknowledged():
+            end, said = time.monotonic() + self.PULL_ACK_S, b""
+            try:
+                while b"\n" not in said and len(said) < 4096:
+                    conn.settimeout(max(0.01, end - time.monotonic()))
+                    part = conn.recv(4096)
+                    if not part:
+                        break
+                    said += part
+                reply = json.loads(said.split(b"\n", 1)[0].decode("utf-8", "replace"))
+                if isinstance(reply, dict) and reply.get("ack") is True:
+                    return True
+            except (OSError, ValueError):
+                pass
+            gone.append(True)
+            return False
+
         if not self._valid_mailbox_name(name):
             return answer({"ok": False, "err": "invalid name"})
+        if req.get("unread") is not True:
+            return answer({"ok": False, "name": name,
+                           "err": "invalid unread: it is true for a pull, and false or absent for a plain wait"})
         try:
             timeout = float(req.get("timeout", 60))
         except (TypeError, ValueError):
@@ -1204,6 +1283,11 @@ class Com8:
                            "err": "invalid timeout: a wait lasts more than 0 and at most 86400 seconds"})
         taken = {"ok": False, "name": name,
                  "err": "%s is already being waited on by another caller" % name}
+        spoke = {"ok": False, "name": name,
+                 "err": "nothing to acknowledge: a pull is acknowledged after it has handed mail over"}
+        closed = {"ok": False, "name": name,
+                  "err": "the caller closed its side of the connection: a pull is acknowledged on it, "
+                         "so it stays open until then"}
         me = object()
         began = time.monotonic()
         deadline = began + timeout
@@ -1212,6 +1296,15 @@ class Com8:
             lk = self.deliver_mu.setdefault(name, threading.Lock())
         try:
             while True:
+                state = "spoke" if early.strip() else caller()
+                if state == "spoke":
+                    return answer(spoke)
+                if state == "closed":
+                    # It could never acknowledge. Said in case it still reads;
+                    # either way it is gone.
+                    answer(closed)
+                    gone.append(True)
+                    return False
                 with lk:
                     refusal = self._pull_refusal(name)
                     if refusal:
@@ -1230,21 +1323,38 @@ class Com8:
                     if mine:
                         with self.mail_mu:
                             lines = self._inbox_lines(name)
+                            fresh = not os.path.isfile(self.cursor_path(name))
                             cur = self._read_cursor(name)
-                        if cur < len(lines):
-                            new = []
-                            for ln in lines[cur:]:
-                                try:
-                                    new.append(json.loads(ln))
-                                except Exception:
-                                    continue
-                            if new and not answer({"ok": True, "name": name, "messages": new}):
-                                return False   # the caller is gone: nothing was handed over
+                            if fresh and not lines:
+                                # Nothing to pass over: its first mail is unread mail.
+                                os.makedirs(self.mail_dir(name), exist_ok=True)
+                                self._write_cursor(name, 0)
+                                fresh = False
+                        batch = None
+                        if fresh:
+                            # No record of what this name has read, and mail in
+                            # its inbox: start from here, and say so.
+                            upto = len(lines)
+                            batch = {"ok": True, "name": name, "messages": [], "more": 0,
+                                     "earlier": upto,
+                                     "note": "%d earlier message(s) for %s were not handed over, because this "
+                                             "is its first pull; `com8 inbox %s` shows them. Mail that arrives "
+                                             "from now on is handed over." % (upto, name, name)}
+                        elif cur < len(lines):
+                            messages, upto = self._pull_batch(lines, cur)
+                            batch = {"ok": True, "name": name, "messages": messages,
+                                     "more": len(lines) - upto}
+                        if batch is not None:
+                            # The name's lock is kept until the acknowledgement:
+                            # neither a push nor a move may change what these
+                            # line numbers mean in between.
+                            if not answer(batch) or not acknowledged():
+                                return False   # not acknowledged: nothing is counted as delivered
                             with self.mail_mu:
-                                if len(lines) > self._read_cursor(name):
-                                    self._write_cursor(name, len(lines))
-                            if new:
-                                return True
+                                if upto > self._read_cursor(name):
+                                    self._write_cursor(name, upto)
+                                    self._pull_cursor[name] = upto
+                            return True
                     else:
                         behind = True
                 now = time.monotonic()
@@ -1253,10 +1363,7 @@ class Com8:
                 remaining = deadline - now
                 if remaining <= 0:
                     return answer({"ok": False, "err": "timeout", "name": name} if mine else taken)
-                try:
-                    conn.sendall(b" ")
-                except OSError:
-                    gone.append(True)
+                if not write(b" "):
                     return False
                 with self.mail_cv:
                     self.mail_cv.wait(min(remaining, self.PULL_BEAT_S))
@@ -1265,8 +1372,8 @@ class Com8:
                 if self._pullers.get(name) is me:
                     del self._pullers[name]
                     if gone:
-                        # However its wait ended, the holder could not be
-                        # written to: a caller waiting behind it may take over.
+                        # However its wait ended, the holder was not there to
+                        # the end: a caller waiting behind it may take over.
                         self._pull_lost[name] = time.monotonic()
             # A caller waiting behind this one learns at once whether it may take over.
             with self.mail_cv:
@@ -1553,8 +1660,12 @@ class Com8:
             except Exception as e:
                 self.log("wake failed:", name, e)
             with self.mail_mu:
-                routed = ("live" if self._read_cursor(name) >= len(self._inbox_lines(name))
-                          else "inbox")
+                cur = self._read_cursor(name)
+                # "live" is mail pushed to a session. Mail a waiting pull has
+                # taken by now is reported as mail nobody has pulled yet is:
+                # "inbox", whichever of the two came first.
+                routed = ("live" if cur >= len(self._inbox_lines(name))
+                          and self._pull_cursor.get(name) != cur else "inbox")
             return {"ok": True, "routed": routed,
                     "from_unclaimed": unclaimed}
         return {"ok": False,
@@ -1758,6 +1869,11 @@ class Com8:
             with self.mu:
                 self.identities[name] = ent
             os.makedirs(self.path("mail", name), exist_ok=True)
+            with self.mail_mu:
+                # A name with no mail yet has read all of it: recorded, so that
+                # its first pull hands over whatever arrives from here on.
+                if not os.path.isfile(self.cursor_path(name)) and not self._inbox_lines(name):
+                    self._write_cursor(name, 0)
             self._seed_seen(name)
             self._plant(name)
             threading.Thread(target=self._identity_server, args=(name, srv),
@@ -3288,11 +3404,12 @@ class Com8:
                 except OSError:
                     pass
                 return
-        if req.get("op") == "wait" and req.get("unread"):
-            # A pull writes its own answer: what it hands over counts as
-            # delivered only once the caller has been written to.
+        if req.get("op") == "wait" and req.get("unread", False) is not False:
+            # A pull writes its own answer and reads its caller's
+            # acknowledgement: what it hands over counts as delivered only
+            # then. Anything but true or false is refused there, not guessed at.
             try:
-                self._serve_pull(conn, req)
+                self._serve_pull(conn, req, raw.partition(b"\n")[2])
             except Exception as e:
                 self.log("pull failed:", repr(req)[:200], e)
             try:
@@ -5045,6 +5162,151 @@ def _human_status(st):
     return "\n".join(out)
 
 
+def _output_has_no_reader():
+    """Whether what this process prints can reach nobody any more: its output
+    is a pipe, socket or terminal whose other end has closed."""
+    try:
+        watch = select.poll()
+        # Asked whether it can be written to, a closed far end is reported as
+        # a hang-up or an error. POLLNVAL is what some systems say of a device
+        # and means nothing here.
+        watch.register(sys.stdout.fileno(), select.POLLOUT)
+        return any(event & (select.POLLHUP | select.POLLERR) for _, event in watch.poll(0))
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _cli_pull(args, usage):
+    """`wait <name> --unread`: print the mail the name has not been given yet,
+    and acknowledge it to the daemon only after it has been printed.
+
+    The pull is at-least-once: mail that could not be printed, or that the
+    program reading it could not pass on (--ack-on-stdin: that program writes
+    `ok` to this command's input once it has), is not acknowledged and is
+    handed over again. The command ends itself, with nothing taken, when
+    nobody is left to read what it prints."""
+    to, names, rest = 60.0, [], list(args)
+    while rest:
+        a = rest.pop(0)
+        if a == "--timeout":
+            try:
+                given = float(rest.pop(0))
+            except (IndexError, ValueError):
+                given = float("nan")
+            if not 0 < given <= 86400:
+                names = []
+                break
+            to = given
+        elif not a.startswith("-"):
+            names.append(a)
+        elif a not in ("--unread", "--json", "--ack-on-stdin"):
+            names = []
+            break
+    if len(names) != 1:
+        sys.stderr.write(usage)
+        return 1
+    name, as_json = names[0], "--json" in args
+
+    def refused(reply, code=1):
+        if as_json:
+            print(json.dumps(reply))
+        else:
+            sys.stderr.write((reply.get("err") or "timeout") + "\n")
+        return code
+
+    req = {"op": "wait", "name": name, "timeout": to, "unread": True}
+    try:
+        with open(os.path.join(state_root(), "control.token")) as f:
+            tok = f.read().strip()
+        if tok:
+            req["auth"] = tok
+    except OSError:
+        pass
+    path = os.path.join(state_root(), "com8.sock")
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        try:
+            s.connect(path)
+        except OSError:
+            return refused({"ok": False, "name": name,
+                            "err": "com8 not running (no listener at %s)" % path}, 2)
+        parts, end = [], time.monotonic() + to + 30
+        try:
+            s.sendall((json.dumps(req) + "\n").encode("utf-8"))
+            # The sending side stays open: the acknowledgement goes back on it.
+            while True:
+                if _output_has_no_reader():
+                    return 1
+                ready, _, _ = select.select([s], [], [], 1.0)
+                if not ready:
+                    if time.monotonic() > end:
+                        return refused({"ok": False, "name": name,
+                                        "err": "com8 did not answer in %gs (op wait)" % (to + 30)})
+                    continue
+                chunk = s.recv(1 << 16)
+                if not chunk:
+                    break
+                parts.append(chunk)
+                if b"\n" in chunk:
+                    break
+        except OSError as e:
+            return refused({"ok": False, "name": name, "err": "com8 connection failed: %s" % e}, 2)
+        # The spaces the daemon writes while it waits come before the answer.
+        line = b"".join(parts).split(b"\n", 1)[0].strip()
+        if not line:
+            return refused({"ok": False, "name": name,
+                            "err": "com8 closed the connection before it answered (it may have been "
+                                   "restarted); pull again"}, 2)
+        try:
+            reply = json.loads(line.decode("utf-8", "replace"))
+        except ValueError:
+            reply = None
+        if not isinstance(reply, dict):
+            return refused({"ok": False, "name": name, "err": "unparseable reply from com8: %s"
+                                                              % line[:200].decode("utf-8", "replace")})
+        if not reply.get("ok"):
+            return refused(reply)
+        try:
+            if as_json:
+                sys.stdout.write(json.dumps(reply) + "\n")
+            else:
+                for m in reply.get("messages", []):
+                    sys.stdout.write("%s: %s\n" % (m.get("from_name") or "?", m.get("text", "")))
+            sys.stdout.flush()
+        except (AttributeError, OSError, ValueError):
+            # Nobody read it, so it is not acknowledged. Nothing more can be
+            # printed either: keep the interpreter from failing on that again.
+            try:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            except (AttributeError, OSError, ValueError):
+                pass
+            return 1
+        if not as_json:
+            if reply.get("note"):
+                sys.stderr.write(reply["note"] + "\n")
+            if reply.get("more"):
+                sys.stderr.write("%d more unread; pull again\n" % reply["more"])
+        passed_on = True
+        if "--ack-on-stdin" in args:
+            passed_on = False
+            try:
+                ready, _, _ = select.select([sys.stdin], [], [], 8.0)
+                passed_on = bool(ready) and os.read(sys.stdin.fileno(), 16).strip() == b"ok"
+            except (OSError, ValueError):
+                pass
+        if passed_on:
+            try:
+                s.sendall(b'{"ack": true}\n')
+                s.settimeout(15.0)
+                while s.recv(4096):   # the daemon closes once it has counted the mail as delivered
+                    pass
+            except OSError:
+                pass
+        return 0
+    finally:
+        s.close()
+
+
 def cli_call(argv):
     if not argv:
         sys.stderr.write("usage: com8.py call <op> [args...]\n")
@@ -5083,32 +5345,22 @@ def cli_call(argv):
                                              a.get("state") or "-", seat))
         return 0 if r.get("ok") else 1
     if op == "wait":
-        usage = "usage: communicate com8 wait <name> [--unread] [--timeout SEC] [--json]\n"
-        to, names, rest = 60.0, [], list(args)
-        while rest:
-            a = rest.pop(0)
-            if a == "--timeout":
-                try:
-                    given = float(rest.pop(0))
-                except (IndexError, ValueError):
-                    given = float("nan")
-                if not 0 < given <= 86400:
-                    names = []
-                    break
-                to = given
-            elif not a.startswith("-"):
-                names.append(a)
-            elif a not in ("--unread", "--json"):
-                names = []
-                break
-        if len(names) != 1:
+        usage = "usage: communicate com8 wait <name> [--unread [--ack-on-stdin]] [--timeout SEC] [--json]\n"
+        if "--unread" in args:
+            return _cli_pull(args, usage)
+        # A plain wait takes what it always took. Where a missing name or
+        # value once raised, it prints its usage.
+        try:
+            to = 60.0
+            if "--timeout" in args:
+                to = float(args[args.index("--timeout") + 1])
+            name = [a for a in args if not a.startswith("--") and a != str(to)][0]
+        except (IndexError, ValueError):
+            name = "-"
+        if name.startswith("-"):
             sys.stderr.write(usage)
             return 1
-        name = names[0]
-        req = {"op": "wait", "name": name, "timeout": to}
-        if "--unread" in args:
-            req["unread"] = True
-        r = _call(req, timeout=to + 15)
+        r = _call({"op": "wait", "name": name, "timeout": to}, timeout=to + 15)
         if "--json" in args:
             print(json.dumps(r))
         elif r.get("ok"):

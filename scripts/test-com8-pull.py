@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """An agent that pulls its mail misses none of it, and what it pulled counts as delivered.
 
-A real isolated daemon; no session, no seat and no network.
+A real isolated daemon for every test; no session, no seat and no network. The tests mostly wait for the
+daemon's own time limits, so they run four at a time: COM8_PULL_TEST_JOBS sets another number, and 1 runs them
+one after another. Tests named on the command line (PullTest.test_...) are the only ones run.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -86,8 +90,9 @@ class PullTest(unittest.TestCase):
             if stream:
                 stream.close()
 
-    def run_com8(self, *args, timeout=30):
-        return subprocess.run([COMM, "com8", *args], env=self.env, capture_output=True, text=True, timeout=timeout)
+    def run_com8(self, *args, timeout=30, stdin=None):
+        return subprocess.run([COMM, "com8", *args], env=self.env, capture_output=True, text=True, timeout=timeout,
+                              stdin=stdin)
 
     def com8(self, *args, timeout=30):
         proc = self.run_com8(*args, timeout=timeout)
@@ -97,14 +102,79 @@ class PullTest(unittest.TestCase):
     def send(self, text):
         self.com8("send", "reader", text, "--from", "writer")
 
+    def pull_answer(self, seconds=5):
+        """What `wait --unread` prints: the daemon's whole answer."""
+        proc = self.run_com8("wait", "reader", "--unread", "--timeout", str(seconds), "--json", timeout=seconds + 30)
+        return json.loads(proc.stdout)
+
     def pull(self, seconds=5):
         """The mail `wait --unread` hands over, as texts; None when it timed out."""
-        proc = self.run_com8("wait", "reader", "--unread", "--timeout", str(seconds), "--json", timeout=seconds + 30)
-        answer = json.loads(proc.stdout)
+        answer = self.pull_answer(seconds)
         if not answer["ok"]:
-            self.assertEqual(answer.get("err"), "timeout", proc.stdout)
+            self.assertEqual(answer.get("err"), "timeout", answer)
             return None
         return [message["text"] for message in answer["messages"]]
+
+    def read_answer(self, conn, seconds=20):
+        """The one line the daemon writes to a caller; None if it closed without one.
+        The spaces it writes while a pull waits are passed over."""
+        conn.settimeout(seconds)
+        parts = []
+        while True:
+            part = conn.recv(1 << 16)
+            if not part:
+                break
+            parts.append(part)
+            if b"\n" in part:
+                break
+        line = b"".join(parts).split(b"\n", 1)[0].strip()
+        return json.loads(line.decode()) if line else None
+
+    def control(self, request, seconds=20):
+        """One request straight to the control socket, as a caller other than this CLI would make it."""
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(seconds)
+            conn.connect(str(self.temp / "state/com8/com8.sock"))
+            conn.sendall((json.dumps(request) + "\n").encode())
+            conn.shutdown(socket.SHUT_WR)
+            return self.read_answer(conn, seconds)
+
+    def open_pull(self, seconds=60, **more):
+        """A caller of its own on the control socket that has asked for a pull and read nothing yet."""
+        conn = socket.socket(socket.AF_UNIX)
+        self.addCleanup(conn.close)
+        conn.connect(str(self.temp / "state/com8/com8.sock"))
+        request = {"op": "wait", "name": "reader", "unread": True, "timeout": seconds, **more}
+        conn.sendall((json.dumps(request) + "\n").encode())
+        return conn
+
+    def acknowledge(self, conn):
+        conn.sendall(b'{"ack": true}\n')
+        conn.settimeout(20)
+        while conn.recv(4096):  # the daemon closes once it has counted the mail as delivered
+            pass
+
+    def send_long(self, text):
+        """A message too long for a command line."""
+        answer = self.control({"op": "send", "to": "reader", "text": text, "from": "writer"})
+        self.assertTrue(answer["ok"], answer)
+
+    def daemon_pid(self):
+        return int((self.temp / "state/com8/daemon.pid").read_text().strip())
+
+    def start_changed_daemon(self, change):
+        """Run this fixture's daemon with one of its steps changed, to hold a race open."""
+        self.stop_daemon()
+        wrapper = self.temp / "changed-daemon.py"
+        wrapper.write_text("import sys, time\nsys.path.insert(0, %r)\nimport com8\n%s\n"
+                           "sys.argv = [com8.__file__, 'daemon']\ncom8.main()\n" % (str(ROOT / "lib"), change))
+        daemon = subprocess.Popen([sys.executable, str(wrapper)], env=self.env, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(daemon.wait, 20)  # tearDown stops it
+        deadline = time.monotonic() + 20
+        while self.run_com8("status").returncode != 0:
+            self.assertLess(time.monotonic(), deadline, "the changed daemon did not start")
+            time.sleep(0.1)
 
     def undelivered(self):
         return json.loads(self.com8("status", "--json"))["identities"]["reader"]["inbox"]["undelivered"]
@@ -264,12 +334,8 @@ class PullTest(unittest.TestCase):
         self.assertIn("already being waited on", answer["err"])
 
     def test_a_caller_that_stops_reading_does_not_hold_up_the_name(self):
-        import socket
-        self.send("x" * 400000)  # more than a socket buffer holds, so the answer cannot be written in one go
-        stuck = socket.socket(socket.AF_UNIX)
-        self.addCleanup(stuck.close)
-        stuck.connect(str(self.temp / "state/com8/com8.sock"))
-        stuck.sendall((json.dumps({"op": "wait", "name": "reader", "unread": True, "timeout": 60}) + "\n").encode())
+        self.send_long("x" * 400000)  # more than a socket buffer holds, so the answer cannot be written in one go
+        self.open_pull()
         time.sleep(6)  # it never reads; the daemon gives up on it
         self.assertEqual(self.undelivered(), 1)
         began = time.monotonic()
@@ -322,22 +388,9 @@ class PullTest(unittest.TestCase):
                 self.assertLess(time.monotonic() - began, 10)
 
     def test_the_daemon_refuses_a_timeout_that_is_not_a_length_of_time(self):
-        # Straight to the control socket, as a caller other than this CLI would.
-        import socket
         for value in (0, -20, float("nan"), float("inf"), "soon"):
-            with self.subTest(value=value), socket.socket(socket.AF_UNIX) as control:
-                control.settimeout(10)
-                control.connect(str(self.temp / "state/com8/com8.sock"))
-                control.sendall((json.dumps({"op": "wait", "name": "reader", "unread": True, "timeout": value})
-                                 + "\n").encode())
-                control.shutdown(socket.SHUT_WR)
-                reply = b""
-                while b"\n" not in reply:
-                    chunk = control.recv(4096)
-                    if not chunk:
-                        break
-                    reply += chunk
-                answer = json.loads(reply.decode())
+            with self.subTest(value=value):
+                answer = self.control({"op": "wait", "name": "reader", "unread": True, "timeout": value}, seconds=10)
                 self.assertFalse(answer["ok"])
                 self.assertIn("timeout", answer["err"])
                 self.assertNotEqual(answer["err"], "timeout")
@@ -363,5 +416,343 @@ class PullTest(unittest.TestCase):
                 self.assertNotIn("Traceback", proc.stderr)
 
 
+    # -- a pull is at-least-once: mail counts as delivered when its caller has acknowledged it --
+
+    def test_mail_counts_as_delivered_only_once_its_caller_has_acknowledged_it(self):
+        self.send("one")
+        caller = self.open_pull()
+        self.assertEqual([message["text"] for message in self.read_answer(caller)["messages"]], ["one"])
+        self.assertEqual(self.undelivered(), 1)  # handed over, and not yet acknowledged
+        self.acknowledge(caller)
+        self.assertEqual(self.undelivered(), 0)
+
+    def test_mail_its_caller_did_not_acknowledge_is_handed_over_again(self):
+        self.send("one")
+        caller = self.open_pull()
+        self.assertEqual([message["text"] for message in self.read_answer(caller)["messages"]], ["one"])
+        caller.close()  # it went away with the mail in its hands
+        self.assertEqual(self.pull(seconds=20), ["one"])
+        self.assertEqual(self.undelivered(), 0)
+
+    def test_a_caller_that_was_handed_mail_and_then_says_nothing_loses_the_name(self):
+        self.send("one")
+        stopped = self.open_pull()
+        self.read_answer(stopped)  # and then nothing more, as a stopped process would
+        began = time.monotonic()
+        self.assertEqual(self.pull(seconds=40), ["one"])
+        self.assertLess(time.monotonic() - began, 30)
+
+    def test_an_acknowledgement_sent_before_any_mail_is_refused(self):
+        early = self.open_pull()
+        early.sendall(b'{"ack": true}\n')
+        self.send("one")
+        answer = self.read_answer(early)
+        self.assertFalse(answer["ok"])
+        self.assertIn("acknowledge", answer["err"])
+        self.assertNotIn("messages", answer)
+        self.assertEqual(self.undelivered(), 1)
+
+    def test_a_caller_that_can_no_longer_acknowledge_is_handed_nothing(self):
+        mute = self.open_pull()
+        mute.shutdown(socket.SHUT_WR)
+        self.send("one")
+        answer = self.read_answer(mute)
+        self.assertFalse(answer["ok"])
+        self.assertIn("acknowledged", answer["err"])
+        self.assertNotIn("messages", answer)
+        self.assertEqual(self.undelivered(), 1)
+        self.assertEqual(self.pull(seconds=20), ["one"])
+
+    def test_a_caller_waiting_behind_one_that_does_not_acknowledge_takes_its_place(self):
+        # Less time to acknowledge, so that the caller behind is well inside the time it is given.
+        self.start_changed_daemon("com8.Com8.PULL_ACK_S = 3.0")
+        stopped = self.open_pull()
+        time.sleep(0.5)  # it holds the name by now
+        behind = self.open_pull()
+        time.sleep(1.0)  # it has seen the holder by now
+        self.send_long("one")
+        self.assertEqual([message["text"] for message in self.read_answer(stopped)["messages"]], ["one"])
+        # The holder says nothing more, as a stopped process would; the caller behind it is handed the mail.
+        answer = self.read_answer(behind, seconds=30)
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["one"])
+        self.acknowledge(behind)
+        self.assertEqual(self.undelivered(), 0)
+
+    def test_mail_handed_over_just_before_the_daemon_was_killed_is_handed_over_again(self):
+        self.send("one")
+        caller = self.open_pull()
+        self.assertEqual([message["text"] for message in self.read_answer(caller)["messages"]], ["one"])
+        daemon = self.daemon_pid()  # this fixture's own daemon, by the pid it wrote
+        os.kill(daemon, signal.SIGKILL)  # after the mail was written, before it was acknowledged
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                os.kill(daemon, 0)
+            except OSError:
+                break
+            time.sleep(0.05)
+        caller.close()
+        self.com8("start")
+        self.assertEqual(self.pull(seconds=20), ["one"])
+        self.assertIsNone(self.pull(seconds=1))
+
+    # -- a pull whose caller has gone neither keeps the name nor takes mail --
+
+    def test_a_pull_ends_itself_when_nobody_is_left_to_read_what_it_prints(self):
+        waiter = self.start_waiter()
+        waiter.stdout.close()  # whoever started it has gone; the command itself is still running
+        waiter.wait(15)
+        self.send("after its reader left")
+        time.sleep(1.0)
+        self.assertEqual(self.undelivered(), 1)
+        self.assertEqual(self.pull(seconds=20), ["after its reader left"])
+
+    def test_a_signal_to_the_command_ends_the_whole_pull(self):
+        waiter = self.start_waiter()
+        os.kill(waiter.pid, signal.SIGTERM)  # the command alone, as `kill` or a supervisor would
+        waiter.wait(15)
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                os.killpg(waiter.pid, 0)  # signal 0 to this test's own group: is any process of it left?
+            except ProcessLookupError:
+                break
+            self.assertLess(time.monotonic(), deadline, "a process of the pull outlived the command")
+            time.sleep(0.1)
+        self.send("after the signal")
+        self.assertEqual(self.pull(seconds=20), ["after the signal"])
+
+    def test_a_program_that_passes_mail_on_acknowledges_it_once_it_has(self):
+        self.send("one")
+        held = subprocess.Popen([COMM, "com8", "wait", "reader", "--unread", "--timeout", "20", "--json",
+                                 "--ack-on-stdin"], env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+        self.waiters.append(held)
+        self.addCleanup(held.stdin.close)
+        self.assertEqual([message["text"] for message in json.loads(held.stdout.readline())["messages"]], ["one"])
+        self.assertEqual(self.undelivered(), 1)  # printed, and not yet passed on
+        held.stdin.write("ok\n")
+        held.stdin.flush()
+        self.assertEqual(held.wait(20), 0)
+        self.assertEqual(self.undelivered(), 0)
+
+    def test_mail_a_program_could_not_pass_on_is_handed_over_again(self):
+        self.send("one")
+        proc = self.run_com8("wait", "reader", "--unread", "--timeout", "20", "--json", "--ack-on-stdin",
+                             stdin=subprocess.DEVNULL)  # nobody says that the mail was passed on
+        self.assertEqual([message["text"] for message in json.loads(proc.stdout)["messages"]], ["one"])
+        self.assertEqual(self.undelivered(), 1)
+        self.assertEqual(self.pull(seconds=20), ["one"])
+
+    # -- one answer is bounded, and a reader that keeps reading is not cut off --
+
+    def test_a_long_backlog_is_handed_over_in_parts_and_in_order(self):
+        for number in range(130):
+            self.send_long("message %d" % number)
+        first = self.pull_answer(seconds=20)
+        self.assertEqual(len(first["messages"]), 100)
+        self.assertEqual(first["more"], 30)
+        self.assertEqual(self.undelivered(), 30)
+        second = self.pull_answer(seconds=20)
+        self.assertEqual(second["more"], 0)
+        texts = [message["text"] for message in first["messages"] + second["messages"]]
+        self.assertEqual(texts, ["message %d" % number for number in range(130)])
+
+    def test_one_answer_carries_about_a_megabyte_at_most_and_always_one_message(self):
+        for size in (700000, 700000, 2000000):
+            self.send_long("y" * size)
+        handed = []
+        for _ in range(3):
+            answer = self.pull_answer(seconds=30)
+            handed.append(([len(message["text"]) for message in answer["messages"]], answer["more"]))
+        self.assertEqual(handed, [([700000], 2), ([700000], 1), ([2000000], 0)])
+        self.assertEqual(self.undelivered(), 0)
+
+    def test_a_caller_that_reads_slowly_but_keeps_reading_is_handed_its_mail(self):
+        self.send_long("z" * 3000000)
+        slow = self.open_pull()
+        slow.settimeout(20)
+        began, parts, size = time.monotonic(), [], 0
+        while not parts or b"\n" not in parts[-1]:
+            part = slow.recv(1 << 16)
+            self.assertTrue(part, "the daemon gave up on a caller that was still reading")
+            parts.append(part)
+            size += len(part)
+            # Six seconds for the whole answer: several times what one write was once allowed in all.
+            time.sleep(max(0.0, 6.0 * min(1.0, size / 3000000) - (time.monotonic() - began)))
+        answer = json.loads(b"".join(parts).decode())
+        self.assertEqual([len(message["text"]) for message in answer["messages"]], [3000000])
+        self.assertGreater(time.monotonic() - began, 5)
+        self.acknowledge(slow)
+        self.assertEqual(self.undelivered(), 0)
+
+    # -- what a pull takes as unread --
+
+    def test_the_first_pull_of_a_name_with_older_mail_starts_from_now_and_says_so(self):
+        self.send("old one")
+        self.send("old two")
+        # A name that was claimed, and sent to, before it ever pulled: nothing records what it has read.
+        (self.temp / "state/com8/mail/reader/.cursor").unlink(missing_ok=True)
+        answer = self.pull_answer(seconds=20)
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual(answer["messages"], [])
+        self.assertEqual(answer["earlier"], 2)
+        self.assertIn("com8 inbox reader", answer["note"])
+        self.assertIn("old two", self.com8("inbox", "reader"))
+        self.assertIsNone(self.pull(seconds=1))  # the older mail is said once, and not handed over later
+        self.send("new")
+        self.assertEqual(self.pull(), ["new"])
+
+    def test_a_first_pull_that_is_not_acknowledged_says_the_same_again(self):
+        self.send("old one")
+        (self.temp / "state/com8/mail/reader/.cursor").unlink(missing_ok=True)
+        caller = self.open_pull()
+        self.assertEqual(self.read_answer(caller)["earlier"], 1)
+        caller.close()
+        self.assertEqual(self.pull_answer(seconds=20)["earlier"], 1)
+
+    def test_the_first_pull_of_a_name_with_no_mail_misses_nothing(self):
+        (self.temp / "state/com8/mail/reader/.cursor").unlink(missing_ok=True)
+        self.assertIsNone(self.pull(seconds=1))
+        self.send("first ever")
+        self.assertEqual(self.pull(), ["first ever"])
+
+    def test_a_name_claimed_now_is_handed_all_the_mail_sent_before_its_first_pull(self):
+        self.com8("claim", "newcomer")
+        self.com8("send", "newcomer", "sent before the first pull", "--from", "writer")
+        proc = self.run_com8("wait", "newcomer", "--unread", "--timeout", "20", "--json")
+        answer = json.loads(proc.stdout)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["sent before the first pull"])
+        self.assertNotIn("earlier", answer)
+
+    def test_unread_is_true_or_false_and_nothing_else(self):
+        self.send("one")
+        for value in ("false", "true", 1, 0, "yes", [True]):
+            with self.subTest(value=value):
+                answer = self.control({"op": "wait", "name": "reader", "unread": value, "timeout": 2}, seconds=30)
+                self.assertFalse(answer["ok"])
+                self.assertIn("unread", answer["err"])
+                self.assertNotIn("messages", answer)
+        self.assertEqual(self.undelivered(), 1)
+        # False is a plain wait: it skips earlier mail and delivers nothing.
+        plain = self.control({"op": "wait", "name": "reader", "unread": False, "timeout": 1}, seconds=30)
+        self.assertEqual(plain.get("err"), "timeout")
+        self.assertEqual(self.undelivered(), 1)
+
+    def test_a_line_that_is_not_json_is_handed_over_as_text(self):
+        with open(self.temp / "state/com8/mail/reader/inbox.jsonl", "a") as inbox:
+            inbox.write("not json at all\n")
+        self.send("real")
+        self.assertEqual(self.pull(seconds=20), ["not json at all", "real"])
+        self.assertEqual(self.undelivered(), 0)
+
+    def test_a_sender_is_told_inbox_for_mail_a_waiting_pull_takes(self):
+        # The sender is answered late, so that the waiting pull has taken the mail by then.
+        self.start_changed_daemon(
+            "drain = com8.Com8._deliver_pending\n"
+            "def late(self, name, sess=None):\n"
+            "    time.sleep(2.0)\n"
+            "    return drain(self, name, sess)\n"
+            "com8.Com8._deliver_pending = late")
+        waiter = self.start_waiter()
+        receipt = self.com8("send", "reader", "for the waiting pull", "--from", "writer")
+        out, _ = waiter.communicate(timeout=30)
+        self.assertEqual([message["text"] for message in json.loads(out)["messages"]], ["for the waiting pull"])
+        self.assertEqual(self.undelivered(), 0)
+        self.assertIn("routed: inbox", receipt)
+
+    def test_the_first_pull_of_a_name_whose_mail_folder_is_gone_waits_like_any_other(self):
+        shutil.rmtree(self.temp / "state/com8/mail/reader")
+        self.assertIsNone(self.pull(seconds=1))
+        self.send("first ever")
+        self.assertEqual(self.pull(), ["first ever"])
+
+    def test_mail_that_arrives_while_a_caller_holds_its_answer_is_kept_for_the_next_pull(self):
+        self.send("one")
+        caller = self.open_pull()
+        self.assertEqual([message["text"] for message in self.read_answer(caller)["messages"]], ["one"])
+        self.send("two")  # stored after the answer was put together and before it was acknowledged
+        self.acknowledge(caller)
+        self.assertEqual(self.undelivered(), 1)
+        self.assertEqual(self.pull(), ["two"])
+
+    def test_a_name_released_while_a_pull_waits_ends_that_pull(self):
+        waiter = self.start_waiter()
+        self.com8("release", "reader")
+        out, _ = waiter.communicate(timeout=30)
+        answer = json.loads(out)
+        self.assertFalse(answer["ok"])
+        self.assertIn("not claimed here", answer["err"])
+
+    def test_a_pull_says_in_json_that_the_daemon_went_away(self):
+        waiter = self.start_waiter()
+        self.stop_daemon()
+        out, _ = waiter.communicate(timeout=30)
+        answer = json.loads(out)
+        self.assertFalse(answer["ok"])
+        self.assertIn("pull again", answer["err"])
+        self.assertEqual(waiter.returncode, 2)
+
+    # -- a plain wait is the one it was --
+
+    def test_a_plain_wait_takes_the_timeouts_it_always_took(self):
+        for value in ("0", "90000"):  # neither was ever refused
+            with self.subTest(value=value):
+                got = {}
+                waiter = threading.Thread(target=lambda: got.update(
+                    proc=self.run_com8("wait", "reader", "--timeout", value, "--json", timeout=40)))
+                waiter.start()
+                time.sleep(1.5)  # the wait is waiting by now
+                self.send("for the plain wait " + value)
+                waiter.join(45)
+                answer = json.loads(got["proc"].stdout)
+                self.assertTrue(answer["ok"], got["proc"].stdout + got["proc"].stderr)
+                self.assertEqual([message["text"] for message in answer["messages"]], ["for the plain wait " + value])
+        proc = self.run_com8("wait", "reader", "--timeout", "-1", "--json")
+        self.assertEqual(json.loads(proc.stdout).get("err"), "timeout", proc.stdout + proc.stderr)
+        self.assertEqual(self.undelivered(), 2)  # a plain wait delivers nothing
+
+
+def run(names):
+    """Run the named tests, or all of them, side by side; print what unittest prints. Returns the exit status."""
+    loader = unittest.TestLoader()
+    module = sys.modules[__name__]
+    loaded = loader.loadTestsFromNames(names, module) if names else loader.loadTestsFromModule(module)
+    tests = []
+
+    def collect(item):
+        if isinstance(item, unittest.TestSuite):
+            for part in item:
+                collect(part)
+        else:
+            tests.append(item)
+
+    def one(test):
+        result = unittest.TestResult()
+        test.run(result)
+        sys.stderr.write("." if result.wasSuccessful() else "F")
+        sys.stderr.flush()
+        return result
+
+    collect(loaded)
+    began = time.monotonic()
+    with ThreadPoolExecutor(max(1, int(os.environ.get("COM8_PULL_TEST_JOBS", "4")))) as pool:
+        results = list(pool.map(one, tests))
+    counts = {"failures": 0, "errors": 0}
+    sys.stderr.write("\n")
+    for result in results:
+        for label, kind in (("ERROR", "errors"), ("FAIL", "failures")):
+            for failed, trace in getattr(result, kind):
+                counts[kind] += 1
+                sys.stderr.write("%s\n%s: %s\n%s\n%s\n" % ("=" * 70, label, failed, "-" * 70, trace))
+    ran = sum(result.testsRun for result in results)
+    sys.stderr.write("%s\nRan %d test%s in %.3fs\n\n" % ("-" * 70, ran, "" if ran == 1 else "s",
+                                                           time.monotonic() - began))
+    bad = ", ".join("%s=%d" % (kind, counts[kind]) for kind in ("failures", "errors") if counts[kind])
+    sys.stderr.write("FAILED (%s)\n" % bad if bad else "OK\n")
+    return 1 if bad or not ran else 0
+
+
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(run(sys.argv[1:]))
