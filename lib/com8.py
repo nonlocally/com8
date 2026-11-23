@@ -1135,12 +1135,67 @@ class Com8:
         return {"ok": True, "name": name,
                 "messages": self._inbox_entries(name, tail, after_msg_id)}
 
-    def _do_wait(self, name, timeout, after_msg_id=None):
+    def _pull_refusal(self, name):
+        """Why `name`'s mail may not be pulled now, or None.
+
+        A pull moves the read cursor, so it is kept to a local identity
+        claimed here whose mail is not being pushed to a session. This control
+        socket has no proof of who holds a name: any process of this user may
+        pull for a local identity, as it may read its inbox or release it."""
+        with self.mu:
+            ent = self.identities.get(name)
+        if not ent or ent.get("kind", "local") != "local":
+            return "%s is not claimed here as a local identity" % name
+        if ent.get("boxed") or self._choose_session(self._scan_sidecars().get(name) or []):
+            return "%s has a live session; its mail is pushed there" % name
+        return None
+
+    def _take_unread(self, name):
+        """Hand over the mail `name` has not been given yet, and count it as
+        delivered. The per-name lock is the one a drain to a live session
+        holds, so a line is never handed over by both."""
+        with self.mail_mu:
+            lk = self.deliver_mu.setdefault(name, threading.Lock())
+        with lk:
+            with self.mail_mu:
+                lines = self._inbox_lines(name)
+                cur = self._read_cursor(name)
+                if cur >= len(lines):
+                    return []
+                self._write_cursor(name, len(lines))
+        out = []
+        for ln in lines[cur:]:
+            try:
+                out.append(json.loads(ln))
+            except Exception:
+                continue
+        return out
+
+    def _do_wait(self, name, timeout, after_msg_id=None, unread=False):
         """Block until a message beyond after_msg_id (or beyond the current tail)
         lands for `name`. This is the inbound wake for MCP runtimes with no
-        socket push; Claude sessions get native socket delivery instead."""
+        socket push; Claude sessions get native socket delivery instead.
+
+        With `unread`, the anchor is the identity's own read cursor: mail it
+        has not been given yet is handed over at once, and what is handed over
+        counts as delivered. An agent that pulls its mail then misses nothing
+        that arrived between two waits."""
         if not self._valid_mailbox_name(name):
             return {"ok": False, "err": "invalid name"}
+        if unread:
+            deadline = time.time() + timeout
+            while True:
+                refusal = self._pull_refusal(name)
+                if refusal:
+                    return {"ok": False, "err": refusal, "name": name}
+                new = self._take_unread(name)
+                if new:
+                    return {"ok": True, "name": name, "messages": new}
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return {"ok": False, "err": "timeout", "name": name}
+                with self.mail_cv:
+                    self.mail_cv.wait(min(remaining, 5.0))
         # Anchor at the current tail when no cursor was given.
         if after_msg_id is None:
             cur = self._inbox_entries(name, tail=1)
@@ -2999,7 +3054,8 @@ class Com8:
         if op == "wait":
             return self._do_wait(req.get("name", ""),
                                  float(req.get("timeout") or 60),
-                                 after_msg_id=req.get("after_msg_id"))
+                                 after_msg_id=req.get("after_msg_id"),
+                                 unread=bool(req.get("unread")))
         if op == "claim":
             return self._do_claim(req.get("name", ""),
                                   boxed=bool(req.get("boxed")),
@@ -4933,21 +4989,36 @@ def cli_call(argv):
                                              a.get("state") or "-", seat))
         return 0 if r.get("ok") else 1
     if op == "wait":
-        if not args:
-            sys.stderr.write("usage: communicate com8 wait <name> [--timeout SEC] [--json]\n")
+        usage = "usage: communicate com8 wait <name> [--unread] [--timeout SEC] [--json]\n"
+        to, names, rest = 60.0, [], list(args)
+        while rest:
+            a = rest.pop(0)
+            if a == "--timeout":
+                try:
+                    to = float(rest.pop(0))
+                except (IndexError, ValueError):
+                    sys.stderr.write(usage)
+                    return 1
+            elif not a.startswith("--"):
+                names.append(a)
+            elif a not in ("--unread", "--json"):
+                sys.stderr.write(usage)
+                return 1
+        if len(names) != 1:
+            sys.stderr.write(usage)
             return 1
-        to = 60.0
-        if "--timeout" in args:
-            to = float(args[args.index("--timeout") + 1])
-        name = [a for a in args if not a.startswith("--") and a != str(to)][0]
-        r = _call({"op": "wait", "name": name, "timeout": to}, timeout=to + 15)
+        name = names[0]
+        req = {"op": "wait", "name": name, "timeout": to}
+        if "--unread" in args:
+            req["unread"] = True
+        r = _call(req, timeout=to + 15)
         if "--json" in args:
             print(json.dumps(r))
         elif r.get("ok"):
             for m in r.get("messages", []):
                 print("%s: %s" % (m.get("from_name") or "?", m.get("text", "")))
         else:
-            sys.stderr.write("timeout\n")
+            sys.stderr.write((r.get("err") or "timeout") + "\n")
         return 0 if r.get("ok") else 1
     if op in ("claim", "release"):
         boxed = "--boxed" in args
