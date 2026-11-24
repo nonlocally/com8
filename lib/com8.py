@@ -1365,9 +1365,16 @@ class Com8:
                                 # handed over; how much there is is kept until
                                 # a caller has acknowledged being told.
                                 os.makedirs(self.mail_dir(name), exist_ok=True)
-                                if lines:
-                                    _atomic_write(self.earlier_path(name), str(len(lines)))
-                                self._write_cursor(name, len(lines))
+                                start = self._read_earlier(name)
+                                if start is None:
+                                    start = len(lines)
+                                    if lines:
+                                        _atomic_write(self.earlier_path(name), str(start))
+                                # A count without a cursor is a first look
+                                # that was cut short between the two: unread
+                                # mail starts where that look saw the inbox
+                                # end, not where it ends now.
+                                self._write_cursor(name, min(start, len(lines)))
                             cur = self._read_cursor(name)
                             earlier = self._read_earlier(name)
                         batch = None
@@ -5362,13 +5369,21 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
         if passed_on:
             try:
                 s.sendall(b'{"ack": true}\n')
-                s.settimeout(15.0)
-                while s.recv(4096):   # the daemon closes once it has counted the mail as delivered
-                    pass
             except OSError:
-                passed_on = False
-        # 3: the mail was printed and is not counted as delivered; the next
-        # pull hands it over again.
+                passed_on = False   # it never reached the daemon
+            else:
+                # The daemon closes once it has counted the mail as delivered.
+                # If it is slow to, the mail may be counted all the same:
+                # reporting it as unacknowledged would have it withheld and
+                # never handed over again. At worst it arrives twice.
+                try:
+                    s.settimeout(15.0)
+                    while s.recv(4096):
+                        pass
+                except OSError:
+                    pass
+        # 3: the mail was printed and no acknowledgement was sent, so it is
+        # not counted as delivered and the next pull hands it over again.
         return 0 if passed_on else 3
     finally:
         s.close()

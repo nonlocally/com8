@@ -528,12 +528,19 @@ class PullTest(unittest.TestCase):
         self.read_answer(slow)
         began = time.monotonic()
         try:
+            # A byte every three and a half milliseconds, never a whole acknowledgement. The pace is kept by
+            # looking at the clock, not by sleeping: a sleep that overruns leaves a gap, and a daemon that
+            # only limits each read would then give up by luck.
+            due = began
             while time.monotonic() - began < 40:
-                slow.sendall(b"x")  # never a whole acknowledgement
-                time.sleep(0.005)
+                if time.monotonic() >= due:
+                    slow.sendall(b"x")
+                    due += 0.0035
         except OSError:
             pass  # the daemon has closed the connection
-        self.assertLess(time.monotonic() - began, 15)
+        # Ten seconds are allowed. A daemon that limited each read and not the whole would go on until it had
+        # read four thousand bytes, a little over fourteen seconds at this pace.
+        self.assertLess(time.monotonic() - began, 12)
         self.assertEqual(self.undelivered(), 1)
 
     def test_mail_handed_over_just_before_the_daemon_was_killed_is_handed_over_again(self):
@@ -778,7 +785,10 @@ class PullTest(unittest.TestCase):
                 answer = self.control(forged, seconds=30)
                 self.assertFalse(answer and answer.get("ok"), answer)
                 self.assertEqual(self.undelivered(), 1)
-        self.acknowledge(holder)
+        # The holder goes without acknowledging. If any of the three had been kept to stand for it, the mail
+        # would count as delivered now; it is handed over again instead.
+        holder.close()
+        self.assertEqual(self.pull(seconds=30), ["one"])
         self.assertEqual(self.undelivered(), 0)
 
     def test_mail_that_arrives_after_an_unacknowledged_first_pull_is_still_handed_over(self):
@@ -798,6 +808,54 @@ class PullTest(unittest.TestCase):
         answer = self.pull_answer(seconds=20)
         self.assertEqual([message["text"] for message in answer["messages"]], ["newer"])
         self.assertNotIn("earlier", answer)
+
+    def test_mail_the_daemon_has_counted_is_passed_on_even_when_it_is_slow_to_say_so(self):
+        # After it has counted an acknowledgement, the daemon here takes longer to close the connection than
+        # the command waits for it. The mail is counted, so the command must not report it as unacknowledged:
+        # a program would then withhold mail that no pull hands over again.
+        self.start_changed_daemon(
+            "write = com8.Com8._write_cursor\n"
+            "def slow(self, name, value):\n"
+            "    write(self, name, value)\n"
+            "    if name == 'reader' and value > 0:\n"
+            "        time.sleep(20)\n"
+            "com8.Com8._write_cursor = slow")
+        self.send("counted, then a slow close")
+        held = self.hold_with_ack_on_stdin()
+        self.assertEqual([message["text"] for message in json.loads(held.stdout.readline())["messages"]],
+                         ["counted, then a slow close"])
+        held.stdin.write("ok\n")
+        held.stdin.flush()
+        self.assertEqual(held.wait(40), 0)
+        time.sleep(6)  # the daemon is past its stall by now
+        self.assertEqual(self.undelivered(), 0)
+        self.assertIsNone(self.pull(seconds=2))  # handed over once, and not again
+
+    def test_a_daemon_killed_inside_a_first_look_does_not_make_later_mail_older(self):
+        for text in ("old one", "old two", "old three"):
+            self.send(text)
+        self.stop_daemon()
+        (self.temp / "state/com8/mail/reader/.cursor").unlink()
+        # This daemon dies between the two things a first look writes: the count of older mail, and where
+        # unread mail starts.
+        self.start_changed_daemon(
+            "import os\n"
+            "write = com8.Com8._write_cursor\n"
+            "def dying(self, name, value):\n"
+            "    if name == 'reader' and os.path.isfile(self.earlier_path(name)) and not os.path.isfile(self.cursor_path(name)):\n"
+            "        os._exit(9)\n"
+            "    write(self, name, value)\n"
+            "com8.Com8._write_cursor = dying")
+        caller = self.open_pull()
+        self.assertIsNone(self.read_answer(caller))  # the daemon went before it answered
+        caller.close()
+        mail = self.temp / "state/com8/mail/reader"
+        self.assertTrue((mail / ".earlier").exists() and not (mail / ".cursor").exists(), "the fixture did not die between the writes")
+        self.com8("start")
+        self.send("new")
+        answer = self.pull_answer(seconds=20)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["new"])
+        self.assertEqual(answer["earlier"], 3)
 
     def hold_with_ack_on_stdin(self):
         held = subprocess.Popen([COMM, "com8", "wait", "reader", "--unread", "--timeout", "20", "--json",

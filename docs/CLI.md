@@ -69,14 +69,18 @@ the mail. Mail written to a caller that then went away, was stopped or could not
 print it is not acknowledged, and the next pull hands it over again; so does the
 first pull after a daemon that was killed between the two. A message can
 therefore arrive twice, with the same `msg_id`, and none is counted as delivered
-before the calling program has it. An acknowledgement says that the calling
-program has the mail, not that anybody has read it.
+before the calling program has it (the older mail of a name's first pull, below,
+is set aside at that pull and no longer counts as undelivered). An
+acknowledgement says that the calling program has the mail, not that anybody has
+read it.
 
 A program that passes the mail on runs the command with `--ack-on-stdin` and
 writes a line `ok` to its input after it has read the mail; anything written
-before the mail was printed is ignored. Without that line nothing is
-acknowledged, and the command exits with status 3: the mail was printed, is not
-counted as delivered, and is handed over again. The MCP tool works this way, and
+before the mail was printed is ignored. Without that line no acknowledgement is
+sent, and the command exits with status 3: the mail was printed, is not counted
+as delivered, and is handed over again. Once the acknowledgement has been sent
+the command exits 0, also when the daemon is slow to confirm it, since the mail
+may be counted by then. The MCP tool works this way, and
 does not write `ok` for a call its client has already cancelled. One gap
 remains there: a call that is cancelled in the moment after its answer reached
 the tool server, tens of milliseconds as a rule, has been acknowledged and is
@@ -89,9 +93,11 @@ it has read, because it was claimed before it ever pulled, is not handed that
 older mail. Its unread mail starts at its first pull, whatever becomes of that
 call, and every answer carries `earlier`, the number of older messages, until a
 caller has acknowledged one; a first answer with nothing else to hand over comes
-at once with no message. `com8 inbox NAME` shows the older mail. A name claimed
-from now on has that record from its claim, and its first pull hands over all
-the mail sent to it.
+at once with no message. `com8 inbox NAME` shows the older mail. A `com8 move`
+does not carry this notice: on the device a name arrives at, the older mail
+counts as delivered and is not announced again. A name claimed from now on has
+that record from its claim, and its first pull hands over all the mail sent to
+it.
 
 The daemon refuses a pull for a name not claimed on this device as a local
 identity (a proxy included), for a boxed identity, for one whose seat has the
