@@ -93,21 +93,23 @@ left, so pull again at once. A name with mail in its inbox and no record of what
 it has read, because it was claimed before it ever pulled, is not handed that
 older mail. Its unread mail starts at its first pull, whatever becomes of that
 call, and every answer carries `earlier`, the number of older messages, until a
-caller has acknowledged one; a first answer with nothing else to hand over comes
-at once with no message. `com8 inbox NAME` shows the older mail. A name claimed
-from now on has that record from its claim, and its first pull hands over all
-the mail sent to it.
+caller has acknowledged one, or until that mail is handed over instead; a first
+answer with nothing else to hand over comes at once with no message.
+`com8 inbox NAME` shows the older mail. A name claimed from now on has that
+record from its claim, and its first pull hands over all the mail sent to it.
 
 A `com8 move` takes with it a name's record of what it has read, as it stands
 when the name leaves the device. With a record, a notice of older mail that was
 still open is not carried: that mail counts as delivered on the new device and
-is not announced again. A name moved without a record arrives without one. Its
-first pull on the new device is a first pull like any other: the mail it brought
-is announced as older mail and not handed over as a whole history, and mail that
-arrived there meanwhile is handed over. If mail had already been delivered to
-the name on the new device, the mail it brings arrives unread and is handed
-over. A session that holds such a name is pushed all of its mail, as before, and
-mail it was pushed is not announced later as older mail.
+is not announced again. A name moved without a record arrives without one. If it
+already has older mail set aside on the new device, what it brings arrives
+unread and is handed over. Its first pull on the new device is a first pull like
+any other: the mail it brought is announced as older mail and not handed over as
+a whole history, and mail that arrived there meanwhile is handed over. If mail
+had already been delivered to the name on the new device, the mail it brings
+arrives unread and is handed over. A session that holds such a name is pushed
+all of its mail, as before, and mail it was pushed is not announced later as
+older mail.
 
 The daemon refuses a pull for a name not claimed on this device as a local
 identity (a proxy included), for a boxed identity, for one whose seat has the

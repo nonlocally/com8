@@ -752,14 +752,19 @@ class Com8:
         if not lk.acquire(blocking=False):
             return  # a drain for this name is already in flight
         try:
+            with self.mu:
+                ent = self.identities.get(name) or {}
+            if ent.get("kind") != "local":
+                # No longer claimed here: a push that a tick or a send began
+                # before the name left (a move's depart, a release) delivers
+                # nothing from here, so the record a move carried stays true.
+                return
             with self.mail_mu:
                 lines = self._inbox_lines(name)
                 cur = self._read_cursor(name)
                 notice = self._notice_ahead(name, cur)
             if cur >= len(lines):
                 return
-            with self.mu:
-                ent = self.identities.get(name) or {}
             if ent.get("boxed"):
                 # A boxed agent's published socket IS its session socket.
                 if probe(ent["sock"]) == "live":

@@ -62,6 +62,20 @@ def some(to_sock, *args, **kwargs):
     return deliver(to_sock, *args, **kwargs)
 com8.cc_peer.deliver = some
 """
+# For a daemon started by start_changed_daemon: every push for the reader, from a send, a tick or a link, waits at
+# its start until the file named here exists. A push that a tick or a send began while the name was claimed here
+# then runs after it has gone.
+LATE_DRAIN = """
+import os
+gate = %r
+drain = com8.Com8._deliver_pending
+def late(self, name, sess=None):
+    if name == "reader":
+        while not os.path.exists(gate):
+            time.sleep(0.05)
+    return drain(self, name, sess)
+com8.Com8._deliver_pending = late
+"""
 # For a daemon started by start_changed_daemon: every identity's seat relay is on, and the keyboard it types into
 # writes each text it is given to the file named here, one JSON line each.
 RELAY_TO = """
@@ -1072,6 +1086,22 @@ class PullTest(unittest.TestCase):
         answer = self.pull_answer(seconds=20)
         self.assertEqual([message["text"] for message in answer["messages"]], ["new"])
         self.assertNotIn("earlier", answer)
+
+    def test_a_push_that_runs_after_the_name_has_left_here_delivers_nothing(self):
+        typed, gate = self.temp / "typed.jsonl", self.temp / "go"
+        self.start_changed_daemon(RELAY_TO % str(typed) + LATE_DRAIN % str(gate))
+        # The send stores the message and starts its push, which waits at the gate; so do the ticks.
+        sender = subprocess.Popen([COMM, "com8", "send", "reader", "pushed too late", "--from", "writer"], env=self.env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(sender.wait, 30)
+        inbox = self.temp / "state/com8/mail/reader/inbox.jsonl"
+        self.wait_for(lambda: self.lines_in(inbox) == 1, "the message was not stored")
+        self.com8("release", "reader")  # the name leaves here, as a move's depart does
+        gate.write_text("go")
+        sender.wait(30)
+        time.sleep(3)  # the held ticks have run by now
+        self.assertEqual(self.lines_in(typed), 0, "mail was pushed for a name no longer claimed here: " +
+                         (typed.read_text() if typed.exists() else ""))
 
     def test_a_relay_that_typed_the_older_mail_a_moved_name_brought_ends_its_notice(self):
         typed = self.temp / "typed.jsonl"
