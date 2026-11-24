@@ -164,6 +164,10 @@ fs.writeFileSync(state,JSON.stringify(job));
   const asked = fs.existsSync(path.join(home, "codex-calls"))
     ? fs.readFileSync(path.join(home, "codex-calls"), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
   const question = (a) => (a.length === 1 && a[0] === "--version") || (a[0] === "plugin" && (a[1] === "list" || (a[1] === "marketplace" && a[2] === "list")));
+  // The full uninstall asks Codex for its marketplaces. If the stand-in never heard that, another codex answered it,
+  // and an empty record would pass the check below.
+  assert(asked.some((a) => JSON.stringify(a) === JSON.stringify(["plugin", "marketplace", "list", "--json"])),
+    "the stand-in codex never heard the uninstall's question, so another codex may have answered it: " + JSON.stringify(asked));
   assert(asked.every(question), "the installer asked Codex, which this test never registered, to change something: " + JSON.stringify(asked));
 
   // Render both platform definitions; no service manager is invoked here.
