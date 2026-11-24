@@ -560,6 +560,18 @@ class Com8:
     def cursor_path(self, name):
         return os.path.join(self.mail_dir(name), ".cursor")
 
+    def earlier_path(self, name):
+        return os.path.join(self.mail_dir(name), ".earlier")
+
+    def _read_earlier(self, name):
+        """How many messages were in `name`'s inbox before its first pull and
+        have not been reported to a caller that acknowledged; None if none."""
+        try:
+            with open(self.earlier_path(name)) as f:
+                return int(f.read().strip() or 0) or None
+        except (OSError, ValueError):
+            return None
+
     def _read_cursor(self, name):
         try:
             with open(self.cursor_path(name)) as f:
@@ -1200,15 +1212,17 @@ class Com8:
         Until then the read cursor does not move: mail that was written to a
         caller which then went away, stopped, or could not pass it on is
         handed over again by the next pull. So a message can be handed over
-        twice, and is never counted as delivered unseen. An acknowledgement
-        says that the caller has the mail, not that anybody has read it.
+        twice, and is never counted as delivered before its caller has it. An
+        acknowledgement says that the caller has the mail, not that anybody
+        has read it: what the caller does with it afterwards is its own.
 
         One answer carries at most PULL_BATCH_LINES messages and about
         PULL_BATCH_CHARS of the inbox, and always at least one message; its
         `more` counts the unread messages left for the next pull. A name with
         no record of what it has read, and mail already in its inbox, is not
-        handed that older mail: its first answer carries no message and says
-        in `earlier` how many there are; `com8 inbox` shows them.
+        handed that older mail: its unread mail starts at its first pull, and
+        every answer says in `earlier` how many older messages there are until
+        a caller has acknowledged one; `com8 inbox` shows them.
 
         While a pull waits, a space is written every few seconds and the
         connection is looked at. A caller has gone, which ends its wait, when
@@ -1319,6 +1333,13 @@ class Com8:
                     answer(closed)
                     gone.append(True)
                     return False
+                # A caller that arrives while the holder is being handed mail
+                # waits on the name's lock. It has to know before that wait
+                # that it came second, or it would take the name as soon as
+                # the holder had acknowledged and gone.
+                with self._pull_mu:
+                    first = self._pullers.get(name)
+                    behind = behind or (first is not None and first is not me)
                 with lk:
                     refusal = self._pull_refusal(name)
                     if refusal:
@@ -1337,27 +1358,29 @@ class Com8:
                     if mine:
                         with self.mail_mu:
                             lines = self._inbox_lines(name)
-                            fresh = not os.path.isfile(self.cursor_path(name))
-                            cur = self._read_cursor(name)
-                            if fresh and not lines:
-                                # Nothing to pass over: its first mail is unread mail.
+                            if not os.path.isfile(self.cursor_path(name)):
+                                # No record of what this name has read: its
+                                # unread mail starts here, whatever becomes of
+                                # this caller. Mail already in the inbox is not
+                                # handed over; how much there is is kept until
+                                # a caller has acknowledged being told.
                                 os.makedirs(self.mail_dir(name), exist_ok=True)
-                                self._write_cursor(name, 0)
-                                fresh = False
+                                if lines:
+                                    _atomic_write(self.earlier_path(name), str(len(lines)))
+                                self._write_cursor(name, len(lines))
+                            cur = self._read_cursor(name)
+                            earlier = self._read_earlier(name)
                         batch = None
-                        if fresh:
-                            # No record of what this name has read, and mail in
-                            # its inbox: start from here, and say so.
-                            upto = len(lines)
-                            batch = {"ok": True, "name": name, "messages": [], "more": 0,
-                                     "earlier": upto,
-                                     "note": "%d earlier message(s) for %s were not handed over, because this "
-                                             "is its first pull; `com8 inbox %s` shows them. Mail that arrives "
-                                             "from now on is handed over." % (upto, name, name)}
-                        elif cur < len(lines):
+                        if cur < len(lines) or earlier:
                             messages, upto = self._pull_batch(lines, cur)
                             batch = {"ok": True, "name": name, "messages": messages,
                                      "more": len(lines) - upto}
+                            if earlier:
+                                batch["earlier"] = earlier
+                                batch["note"] = ("%d earlier message(s) for %s were not handed over, because "
+                                                 "they were there before its first pull; `com8 inbox %s` shows "
+                                                 "them. Mail that arrived after that is handed over."
+                                                 % (earlier, name, name))
                         if batch is not None:
                             # The name's lock is kept until the acknowledgement:
                             # neither a push nor a move may change what these
@@ -1369,6 +1392,11 @@ class Com8:
                                     if upto > self._read_cursor(name):
                                         self._write_cursor(name, upto)
                                         self._pull_cursor[name] = upto
+                                    if earlier:
+                                        try:
+                                            os.unlink(self.earlier_path(name))
+                                        except OSError:
+                                            pass
                             # Not acknowledged: nothing is counted as delivered.
                             # The name is given up before its lock is: a caller
                             # that waited on the lock must find the name free,
@@ -5198,16 +5226,18 @@ def _wait_args(args, pull):
     more than 0 and at most a day. A plain wait takes any finite number, and
     passes over an option it does not know and a second name, as it always
     has."""
-    to, names, rest = 60.0, [], list(args)
+    to, timed, names, rest = 60.0, False, [], list(args)
     while rest:
         a = rest.pop(0)
         if a == "--timeout":
             try:
-                to = float(rest.pop(0))
+                given = float(rest.pop(0))
             except (IndexError, ValueError):
                 return None
-            if to != to or abs(to) == float("inf") or (pull and not 0 < to <= 86400):
+            if given != given or abs(given) == float("inf") or (pull and not 0 < given <= 86400):
                 return None
+            if not timed:   # of two, the first, as it always was
+                to, timed = given, True
         elif not a.startswith("-"):
             names.append(a)
         elif pull and a not in ("--unread", "--json", "--ack-on-stdin"):
@@ -5223,9 +5253,10 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
 
     The pull is at-least-once: mail that could not be printed, or that the
     program reading it could not pass on (--ack-on-stdin: that program writes
-    `ok` to this command's input once it has), is not acknowledged and is
-    handed over again. The command ends itself, with nothing taken, when
-    nobody is left to read what it prints."""
+    a line `ok` to this command's input after it has read the mail), is not
+    acknowledged and is handed over again; the command then exits with
+    status 3. The command ends itself, with nothing taken, when nobody is
+    left to read what it prints."""
     def refused(reply, code=1):
         if as_json:
             print(json.dumps(reply))
@@ -5285,6 +5316,14 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
                                                               % line[:200].decode("utf-8", "replace")})
         if not reply.get("ok"):
             return refused(reply)
+        if ack_on_stdin:
+            # Whatever was written to this command before it had printed
+            # anything cannot be about the mail it is going to print.
+            try:
+                while select.select([sys.stdin], [], [], 0)[0] and os.read(sys.stdin.fileno(), 4096):
+                    pass
+            except (OSError, ValueError):
+                pass
         try:
             if as_json:
                 sys.stdout.write(json.dumps(reply) + "\n")
@@ -5307,12 +5346,19 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
                 sys.stderr.write("%d more unread; pull again\n" % reply["more"])
         passed_on = True
         if ack_on_stdin:
-            passed_on = False
+            said, end = b"", time.monotonic() + 8.0
             try:
-                ready, _, _ = select.select([sys.stdin], [], [], 8.0)
-                passed_on = bool(ready) and os.read(sys.stdin.fileno(), 16).strip() == b"ok"
+                while b"\n" not in said and len(said) < 64:
+                    left = end - time.monotonic()
+                    if left <= 0 or not select.select([sys.stdin], [], [], left)[0]:
+                        break
+                    part = os.read(sys.stdin.fileno(), 64)
+                    if not part:
+                        break
+                    said += part
             except (OSError, ValueError):
                 pass
+            passed_on = b"\n" in said and said.split(b"\n", 1)[0].strip() == b"ok"
         if passed_on:
             try:
                 s.sendall(b'{"ack": true}\n')
@@ -5320,8 +5366,10 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
                 while s.recv(4096):   # the daemon closes once it has counted the mail as delivered
                     pass
             except OSError:
-                pass
-        return 0
+                passed_on = False
+        # 3: the mail was printed and is not counted as delivered; the next
+        # pull hands it over again.
+        return 0 if passed_on else 3
     finally:
         s.close()
 
@@ -5364,7 +5412,8 @@ def cli_call(argv):
                                              a.get("state") or "-", seat))
         return 0 if r.get("ok") else 1
     if op == "wait":
-        usage = "usage: communicate com8 wait <name> [--unread [--ack-on-stdin]] [--timeout SEC] [--json]\n"
+        usage = ("usage: communicate com8 wait <name> [--unread [--ack-on-stdin]] [--timeout SEC] [--json]\n"
+                 "  --unread: exit 3 = mail was printed and not acknowledged; it is handed over again\n")
         pull = "--unread" in args
         parsed = _wait_args(args, pull)
         if parsed is None:

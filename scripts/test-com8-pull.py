@@ -62,28 +62,40 @@ class PullTest(unittest.TestCase):
             self.env.pop(key, None)
         (self.temp / "sessions").mkdir()
         self.waiters = []
+        # Registered before the start, and run last to first: a start that fails half way may have left a daemon.
+        self.addCleanup(shutil.rmtree, self.temp, ignore_errors=True)
+        self.addCleanup(self.stop_daemon)
+        self.addCleanup(self.end_waiters)
         self.com8("start")
         self.com8("claim", "reader")
         self.com8("claim", "writer")
 
-    def tearDown(self):
+    def end_waiters(self):
         for waiter in self.waiters:
             self.end_waiter(waiter)
-        self.stop_daemon()
-        shutil.rmtree(self.temp, ignore_errors=True)
 
     def stop_daemon(self):
+        """Stop this fixture's own daemon, found by the pid it wrote, and do not return while it runs."""
         try:
             daemon = int((self.temp / "state/com8/daemon.pid").read_text().strip())
         except (OSError, ValueError):
             daemon = None
-        subprocess.run([COMM, "com8", "stop"], env=self.env, capture_output=True, timeout=20)
+        try:
+            subprocess.run([COMM, "com8", "stop"], env=self.env, capture_output=True, timeout=20)
+        except subprocess.TimeoutExpired:
+            pass
         # The stop is asked for, not waited for: a daemon still on its way out writes into the fixture.
         deadline = time.monotonic() + 15
-        while daemon and time.monotonic() < deadline:
+        while daemon:
             try:
-                os.kill(daemon, 0)
+                os.kill(daemon, 0)  # signal 0: is it still there?
             except OSError:
+                break
+            if time.monotonic() > deadline:
+                try:
+                    os.kill(daemon, signal.SIGKILL)  # it did not stop when asked
+                except OSError:
+                    pass  # it went just now
                 break
             time.sleep(0.05)
 
@@ -198,7 +210,9 @@ class PullTest(unittest.TestCase):
                            "sys.argv = [com8.__file__, 'daemon']\ncom8.main()\n" % (str(ROOT / "lib"), change))
         daemon = subprocess.Popen([sys.executable, str(wrapper)], env=self.env, stdout=subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL, start_new_session=True)
-        self.addCleanup(daemon.wait, 20)  # tearDown stops it
+        # Run before the fixture's own cleanups: stop it through its control socket, then collect it.
+        self.addCleanup(daemon.wait, 20)
+        self.addCleanup(self.stop_daemon)
         deadline = time.monotonic() + 20
         while self.run_com8("status").returncode != 0:
             self.assertLess(time.monotonic(), deadline, "the changed daemon did not start")
@@ -585,6 +599,7 @@ class PullTest(unittest.TestCase):
         proc = self.run_com8("wait", "reader", "--unread", "--timeout", "20", "--json", "--ack-on-stdin",
                              stdin=subprocess.DEVNULL)  # nobody says that the mail was passed on
         self.assertEqual([message["text"] for message in json.loads(proc.stdout)["messages"]], ["one"])
+        self.assertEqual(proc.returncode, 3)
         self.assertEqual(self.undelivered(), 1)
         self.assertEqual(self.pull(seconds=20), ["one"])
 
@@ -736,6 +751,107 @@ class PullTest(unittest.TestCase):
         self.assertFalse(answer["ok"])
         self.assertIn("pull again", answer["err"])
         self.assertEqual(waiter.returncode, 2)
+
+    # -- found by the confirmation of the fix round --
+
+    def test_a_duplicate_that_arrives_while_the_holder_is_being_handed_mail_is_refused(self):
+        self.send("one")
+        holder = self.open_pull()
+        self.assertEqual([message["text"] for message in self.read_answer(holder)["messages"]], ["one"])
+        duplicate = self.open_pull()  # it arrives between the answer and its acknowledgement
+        time.sleep(1.5)
+        self.acknowledge(holder)
+        answer = self.read_answer(duplicate, seconds=20)
+        self.assertFalse(answer["ok"], answer)
+        self.assertIn("already being waited on", answer["err"])
+        # The holder's next pull is an ordinary one.
+        self.send("two")
+        self.assertEqual(self.pull(seconds=10), ["two"])
+
+    def test_an_acknowledgement_on_another_connection_counts_for_nothing(self):
+        self.send("one")
+        holder = self.open_pull()
+        self.read_answer(holder)  # handed over, and the holder is silent
+        for forged in ({"ack": True}, {"op": "ack", "name": "reader"},
+                       {"op": "wait", "name": "reader", "unread": True, "ack": True, "timeout": 1}):
+            with self.subTest(forged=forged):
+                answer = self.control(forged, seconds=30)
+                self.assertFalse(answer and answer.get("ok"), answer)
+                self.assertEqual(self.undelivered(), 1)
+        self.acknowledge(holder)
+        self.assertEqual(self.undelivered(), 0)
+
+    def test_mail_that_arrives_after_an_unacknowledged_first_pull_is_still_handed_over(self):
+        self.send("old one")
+        self.send("old two")
+        (self.temp / "state/com8/mail/reader/.cursor").unlink(missing_ok=True)
+        first = self.open_pull()
+        self.assertEqual(self.read_answer(first)["earlier"], 2)
+        first.close()  # it went away with the notice, unacknowledged
+        self.send("new")
+        answer = self.pull_answer(seconds=20)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["new"])
+        self.assertEqual(answer["earlier"], 2)  # said again, and not grown by the new message
+        self.assertIn("com8 inbox reader", answer["note"])
+        # Acknowledged now: the notice is not repeated, and later mail is handed over as usual.
+        self.send("newer")
+        answer = self.pull_answer(seconds=20)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["newer"])
+        self.assertNotIn("earlier", answer)
+
+    def hold_with_ack_on_stdin(self):
+        held = subprocess.Popen([COMM, "com8", "wait", "reader", "--unread", "--timeout", "20", "--json",
+                                 "--ack-on-stdin"], env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+        self.waiters.append(held)
+        self.addCleanup(held.stdin.close)
+        return held
+
+    def test_a_program_is_told_by_the_exit_status_whether_its_mail_was_acknowledged(self):
+        for said, status, left in (("nope\n", 3, 1), (None, 3, 1), ("ok\n", 0, 0)):
+            with self.subTest(said=said):
+                self.send("for %r" % (said,))
+                held = self.hold_with_ack_on_stdin()
+                self.assertTrue(json.loads(held.stdout.readline())["messages"])
+                if said is None:
+                    held.stdin.close()
+                else:
+                    held.stdin.write(said)
+                    held.stdin.flush()
+                self.assertEqual(held.wait(20), status)
+                self.assertEqual(self.undelivered(), left)
+                if left:
+                    self.assertTrue(self.pull(seconds=20))  # handed over again, and cleared for the next case
+
+    def test_an_ok_written_before_the_mail_was_printed_acknowledges_nothing(self):
+        held = self.hold_with_ack_on_stdin()
+        held.stdin.write("ok\n")  # before there is anything to pass on
+        held.stdin.flush()
+        time.sleep(1.5)
+        self.send("one")
+        self.assertEqual([message["text"] for message in json.loads(held.stdout.readline())["messages"]], ["one"])
+        self.assertEqual(held.wait(20), 3)
+        self.assertEqual(self.undelivered(), 1)
+
+    def test_an_ok_that_arrives_in_two_writes_is_taken(self):
+        self.send("one")
+        held = self.hold_with_ack_on_stdin()
+        self.assertTrue(json.loads(held.stdout.readline())["messages"])
+        held.stdin.write("o")
+        held.stdin.flush()
+        time.sleep(0.5)
+        held.stdin.write("k\n")
+        held.stdin.flush()
+        self.assertEqual(held.wait(20), 0)
+        self.assertEqual(self.undelivered(), 0)
+
+    def test_of_two_timeouts_on_a_command_line_the_first_is_taken(self):
+        for unread in ((), ("--unread",)):
+            with self.subTest(unread=unread):
+                began = time.monotonic()
+                proc = self.run_com8("wait", "reader", *unread, "--timeout", "1", "--timeout", "30", "--json", timeout=60)
+                self.assertEqual(json.loads(proc.stdout).get("err"), "timeout", proc.stdout + proc.stderr)
+                self.assertLess(time.monotonic() - began, 15)
 
     # -- a plain wait is the one it was --
 
