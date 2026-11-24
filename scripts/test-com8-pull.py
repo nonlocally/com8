@@ -49,18 +49,18 @@ def init(self, *args, **kwargs):
     self.deliver_mu = Locks()
 com8.Com8.__init__ = init
 """
-# For a daemon started by start_changed_daemon: the reader's session takes four pushes, and then every push to it
-# fails as if the session had gone away.
-FOUR_PUSHES = """
+# For a daemon started by start_changed_daemon: the reader's session takes the number of pushes given here, and
+# then every push to it fails as if the session had gone away.
+PUSHES_THEN_GONE = """
 deliver = com8.cc_peer.deliver
 pushed = []
-def four(to_sock, *args, **kwargs):
+def some(to_sock, *args, **kwargs):
     if to_sock.endswith("reader-session.sock"):
-        if len(pushed) == 4:
+        if len(pushed) == %d:
             raise OSError("the session went away")
         pushed.append(to_sock)
     return deliver(to_sock, *args, **kwargs)
-com8.cc_peer.deliver = four
+com8.cc_peer.deliver = some
 """
 # For a daemon started by start_changed_daemon: every identity's seat relay is on, and the keyboard it types into
 # writes each text it is given to the file named here, one JSON line each.
@@ -1023,7 +1023,7 @@ class PullTest(unittest.TestCase):
         self.assertEqual(self.lines_in(box), 1)  # nor were they pushed
 
     def test_older_mail_a_push_delivered_before_its_session_went_is_not_announced(self):
-        self.start_changed_daemon(FOUR_PUSHES)
+        self.start_changed_daemon(PUSHES_THEN_GONE % 4)
         self.send("here one")
         self.send("here two")
         # Brought with no record, the three go first and are counted as older mail: then here one, here two.
@@ -1037,6 +1037,25 @@ class PullTest(unittest.TestCase):
         answer = self.pull_answer(seconds=20)
         self.assertEqual([message["text"] for message in answer["messages"]], ["here two"])
         self.assertNotIn("earlier", answer, "the three the name brought were pushed, and are announced as never handed over")
+
+    def test_older_mail_a_push_began_to_deliver_is_not_announced_after_the_name_arrives_again(self):
+        self.start_changed_daemon(PUSHES_THEN_GONE % 1)
+        self.assertTrue(self.control({"op": "arrive", "name": "reader", "staged": self.staged(), "cursor": None})["ok"])
+        cursor = self.temp / "state/com8/mail/reader/.cursor"
+        session, box = self.start_session()
+        self.wait_for(lambda: self.lines_in(box) == 1 and cursor.exists() and cursor.read_text().strip() == "1",
+                      "the session was not pushed one message")
+        session.terminate()
+        session.wait(10)
+        # The name arrives here once more, with a record: two messages it was handed on the other device. They go in
+        # before what is unread here, and the cursor moves past them, and past the count of older mail.
+        again = self.temp / "again-inbox.jsonl"
+        again.write_text("".join(json.dumps({"ts": 9.0 + number, "msg_id": "again-%d" % number, "from": "", "from_name": "writer",
+                                             "text": "handed over there %d" % number}) + "\n" for number in range(2)))
+        self.assertTrue(self.control({"op": "arrive", "name": "reader", "staged": str(again), "cursor": 2})["ok"])
+        answer = self.pull_answer(seconds=20)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["from before the move 1", "from before the move 2"])
+        self.assertNotIn("earlier", answer, "mail that was pushed or handed over elsewhere is announced as never handed over")
 
     def test_a_relay_that_typed_the_older_mail_a_moved_name_brought_ends_its_notice(self):
         typed = self.temp / "typed.jsonl"

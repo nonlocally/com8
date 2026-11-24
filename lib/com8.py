@@ -607,13 +607,18 @@ class Com8:
     def _count_delivered(self, name, upto, notice=None):
         """Count the inbox up to line `upto` as delivered by a push or the
         seat relay; the cursor never moves back. `notice` is what
-        `_notice_ahead` said as the delivery began: once the delivery reaches
-        it, the older mail it counted has been delivered and is no longer
-        announced. Caller holds the name's deliver lock."""
+        `_notice_ahead` said as the delivery began. Such a delivery begins
+        with the older mail the count stood for, so the count goes with its
+        first message: what is left of that mail is unread from then on, and
+        a pull hands it over. A count kept until the delivery reached it could
+        outlive the delivery, and a later `arrive` that moves the cursor past
+        it would make a pull announce mail that was handed over. The caller
+        passes None after the first message. Caller holds the name's deliver
+        lock."""
         with self.mail_mu:
             if upto > self._read_cursor(name):
                 self._write_cursor(name, upto)
-            if notice and upto >= notice:
+            if notice:
                 try:
                     os.unlink(self.earlier_path(name))
                 except OSError:
@@ -783,6 +788,7 @@ class Com8:
                     self._plant(name)
                     return
                 self._count_delivered(name, i + 1, notice)
+                notice = None
             self.log("drained", len(lines) - cur, "message(s) to live", name)
         finally:
             lk.release()
@@ -3033,6 +3039,7 @@ class Com8:
                 obj = {"text": lines[i].strip()}
             if not (obj.get("text") or "").strip():
                 self._count_delivered(name, i + 1, notice)
+                notice = None
                 continue
             try:
                 res = drv.send(seat, self._seat_wrap(obj, name))
@@ -3046,6 +3053,7 @@ class Com8:
                 self.log("seat submit unconfirmed for", name, "- holding")
                 break
             self._count_delivered(name, i + 1, notice)
+            notice = None
             typed += 1
         if typed:
             self.log("typed", typed, "message(s) into seat", seat, "for", name)
