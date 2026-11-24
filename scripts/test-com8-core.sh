@@ -34,14 +34,14 @@ for k in sys.argv[1:]:
 print(d)' "$@" 2>/dev/null; }
 
 # Wait until a field of `com8 status --json` reads a value: status_reads <value> <key>...
-# One status call probes every claimed socket in turn and waits a third of a second on each live one, so by
-# this point of the file it takes two to three seconds on any machine. A bound in seconds alone is then a
-# bound of two or three looks. This one is six looks, and no new look after 45 seconds; a look that the
-# daemon does not answer ends by the command's own limit of a minute.
+# It keeps looking until it has looked three times and 20 seconds have passed, whichever comes later, and
+# starts no look after a minute. A look that the daemon does not answer ends by the command's own limit of a
+# minute, so the wait then ends after that one look.
 status_reads() {
-  local want="$1" stop=$((SECONDS + 45)) st; shift
+  local want="$1" began=$SECONDS st; shift
   looks=0
-  while [ "$looks" -lt 6 ] && [ "$SECONDS" -lt "$stop" ]; do
+  while [ "$looks" -lt 3 ] || [ $((SECONDS - began)) -lt 20 ]; do
+    [ $((SECONDS - began)) -lt 60 ] || break
     looks=$((looks + 1))
     st="$("$COMM" com8 status --json 2>/dev/null)"
     [ "$(printf '%s' "$st" | jget "$@")" = "$want" ] && return 0
