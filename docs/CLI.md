@@ -77,8 +77,9 @@ read it.
 A program that passes the mail on runs the command with `--ack-on-stdin` and
 writes a line `ok` to its input after it has read the mail; anything written
 before the mail was printed is ignored. Without that line no acknowledgement is
-sent, and the command exits with status 3: the mail was printed, is not counted
-as delivered, and is handed over again. Once the acknowledgement has been sent
+sent, or sending it failed, and the command exits with status 3: the mail was
+printed, is not counted as delivered, and is handed over again. Once the
+acknowledgement has been sent
 the command exits 0, also when the daemon is slow to confirm it, since the mail
 may be counted by then. The MCP tool works this way, and
 does not write `ok` for a call its client has already cancelled. One gap
@@ -93,11 +94,17 @@ it has read, because it was claimed before it ever pulled, is not handed that
 older mail. Its unread mail starts at its first pull, whatever becomes of that
 call, and every answer carries `earlier`, the number of older messages, until a
 caller has acknowledged one; a first answer with nothing else to hand over comes
-at once with no message. `com8 inbox NAME` shows the older mail. A `com8 move`
-does not carry this notice: on the device a name arrives at, the older mail
-counts as delivered and is not announced again. A name claimed from now on has
-that record from its claim, and its first pull hands over all the mail sent to
-it.
+at once with no message. `com8 inbox NAME` shows the older mail. A name claimed
+from now on has that record from its claim, and its first pull hands over all
+the mail sent to it.
+
+A `com8 move` takes a name's record of what it has read with it. With a record,
+a notice of older mail that was still open is not carried: that mail counts as
+delivered on the new device and is not announced again. A name moved without a
+record arrives without one. Its first pull on the new device is a first pull
+like any other: the mail it brought is announced as older mail and not handed
+over as a whole history, and mail that arrived there meanwhile is handed over. A
+session that holds such a name is pushed all of its mail, as before.
 
 The daemon refuses a pull for a name not claimed on this device as a local
 identity (a proxy included), for a boxed identity, for one whose seat has the

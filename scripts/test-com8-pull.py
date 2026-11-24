@@ -522,27 +522,6 @@ class PullTest(unittest.TestCase):
         self.acknowledge(behind)
         self.assertEqual(self.undelivered(), 0)
 
-    def test_a_caller_that_trickles_instead_of_acknowledging_is_given_up_in_time(self):
-        self.send("one")
-        slow = self.open_pull()
-        self.read_answer(slow)
-        began = time.monotonic()
-        try:
-            # A byte every three and a half milliseconds, never a whole acknowledgement. The pace is kept by
-            # looking at the clock, not by sleeping: a sleep that overruns leaves a gap, and a daemon that
-            # only limits each read would then give up by luck.
-            due = began
-            while time.monotonic() - began < 40:
-                if time.monotonic() >= due:
-                    slow.sendall(b"x")
-                    due += 0.0035
-        except OSError:
-            pass  # the daemon has closed the connection
-        # Ten seconds are allowed. A daemon that limited each read and not the whole would go on until it had
-        # read four thousand bytes, a little over fourteen seconds at this pace.
-        self.assertLess(time.monotonic() - began, 12)
-        self.assertEqual(self.undelivered(), 1)
-
     def test_mail_handed_over_just_before_the_daemon_was_killed_is_handed_over_again(self):
         self.send("one")
         caller = self.open_pull()
@@ -911,6 +890,80 @@ class PullTest(unittest.TestCase):
                 self.assertEqual(json.loads(proc.stdout).get("err"), "timeout", proc.stdout + proc.stderr)
                 self.assertLess(time.monotonic() - began, 15)
 
+    # -- a name that is moved here from another device --
+
+    def staged(self, count=3):
+        """The inbox a name brings with it from the device it left."""
+        path = self.temp / "staged-inbox.jsonl"
+        path.write_text("".join(json.dumps({"ts": 1.0 + number, "msg_id": "moved-%d" % number, "from": "", "from_name": "writer",
+                                            "text": "from before the move %d" % number}) + "\n" for number in range(count)))
+        return str(path)
+
+    def test_a_name_moved_here_with_no_record_of_what_it_read_starts_like_any_first_pull(self):
+        self.assertTrue(self.control({"op": "arrive", "name": "reader", "staged": self.staged(), "cursor": None})["ok"])
+        self.send("new")
+        answer = self.pull_answer(seconds=20)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["new"])
+        self.assertEqual(answer["earlier"], 3)  # announced, and not handed over as a whole history
+        self.assertEqual(len(self.com8("inbox", "reader").splitlines()), 4)
+        self.send("newer")
+        answer = self.pull_answer(seconds=20)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["newer"])
+        self.assertNotIn("earlier", answer)
+
+    def test_the_command_that_brings_a_name_here_says_whether_there_was_a_record(self):
+        staged = self.staged()
+        self.assertEqual(json.loads(self.com8("arrive", "reader", "--staged", staged))["ok"], True)  # no --cursor: no record
+        answer = self.pull_answer(seconds=20)
+        self.assertEqual((answer["messages"], answer["earlier"]), ([], 3))
+
+    def test_a_name_moved_here_with_a_record_keeps_it(self):
+        for cursor, handed in ((2, ["from before the move 2"]), (0, ["from before the move %d" % number for number in range(3)])):
+            with self.subTest(cursor=cursor):
+                self.com8("claim", "mover%d" % cursor)
+                self.assertTrue(self.control({"op": "arrive", "name": "mover%d" % cursor, "staged": self.staged(), "cursor": cursor})["ok"])
+                proc = self.run_com8("wait", "mover%d" % cursor, "--unread", "--timeout", "20", "--json")
+                answer = json.loads(proc.stdout)
+                self.assertEqual([message["text"] for message in answer["messages"]], handed)
+                self.assertNotIn("earlier", answer)
+
+    def test_a_moved_name_with_no_record_is_still_pushed_all_its_mail_when_a_session_holds_it(self):
+        self.assertTrue(self.control({"op": "arrive", "name": "reader", "staged": self.staged(), "cursor": None})["ok"])
+        # A session for the name: a listener with a session record, as a client's session has.
+        box = self.temp / "session-box.jsonl"
+        session = subprocess.Popen([sys.executable, str(ROOT / "lib/cc_peer.py"), "mailbox", "--socket", str(self.temp / "socks/reader-session.sock"),
+                                    "--name", "reader", "--sessions-dir", str(self.temp / "sessions"), "--mailbox", str(box)],
+                                   env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(session.wait, 10)
+        self.addCleanup(session.terminate)  # this test's own child, by its handle
+        deadline = time.monotonic() + 30
+        while self.undelivered() != 0:
+            self.assertLess(time.monotonic(), deadline, "the mail a moved name brought was not pushed to its session")
+            time.sleep(0.3)
+        self.assertEqual(len(box.read_text().splitlines()), 3)
+        # Pushed mail is not announced later as mail that was never handed over.
+        session.terminate()
+        session.wait(10)
+        self.send("after the session")
+        answer = self.pull_answer(seconds=20)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["after the session"])
+        self.assertNotIn("earlier", answer)
+
+    def test_older_mail_a_push_was_part_way_through_is_handed_over_and_not_announced(self):
+        self.assertTrue(self.control({"op": "arrive", "name": "reader", "staged": self.staged(), "cursor": None})["ok"])
+        # As a push leaves things that delivered the first of the three and then lost its session.
+        (self.temp / "state/com8/mail/reader/.cursor").write_text("1")
+        answer = self.pull_answer(seconds=20)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["from before the move 1", "from before the move 2"])
+        self.assertNotIn("earlier", answer)
+
+    def test_a_move_is_told_whether_the_name_has_a_record_of_what_it_read(self):
+        self.assertEqual(self.control({"op": "premove", "name": "reader"})["cursor"], 0)  # claimed here: a record from the start
+        (self.temp / "state/com8/mail/reader/.cursor").unlink()
+        self.assertIsNone(self.control({"op": "premove", "name": "reader"})["cursor"])
+        self.send("one")
+        self.assertEqual(self.pull(seconds=20), [])  # and its first pull is a first look: nothing is handed over
+
     # -- a plain wait is the one it was --
 
     def test_a_plain_wait_takes_the_timeouts_it_always_took(self):
@@ -953,6 +1006,61 @@ class PullTest(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("usage: communicate com8 wait", proc.stderr)
                 self.assertNotIn("Traceback", proc.stderr)
+
+
+class Trickle:
+    """A caller's connection for `_acknowledged`, with a clock of its own: every read hands over the next byte
+    of `said`, or an `x` when that has run out, and takes `step` seconds of that clock. Nothing here waits."""
+
+    def __init__(self, step, said=b""):
+        self.now, self.step, self.said, self.reads, self.limits = 0.0, step, said, 0, []
+
+    def clock(self):
+        return self.now
+
+    def settimeout(self, seconds):
+        self.limits.append(seconds)
+
+    def recv(self, size):
+        self.now += self.step
+        self.reads += 1
+        byte, self.said = self.said[:1] or b"x", self.said[1:]
+        return byte
+
+
+class AcknowledgementTest(unittest.TestCase):
+    """How long a caller has to acknowledge, without a daemon and without waiting: the time is the fake clock's."""
+
+    def setUp(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        self.addCleanup(sys.path.remove, str(ROOT / "lib"))
+        import com8
+        self.acknowledged = com8._acknowledged
+
+    def test_bytes_that_keep_coming_do_not_stretch_the_time_to_acknowledge(self):
+        # A byte every five milliseconds and never a whole line. Ten seconds are allowed in all; a wait that
+        # only limited each read would go on until it had read four thousand bytes, twenty seconds of this.
+        caller = Trickle(0.005)
+        self.assertFalse(self.acknowledged(caller, 10.0, caller.clock))
+        self.assertLessEqual(caller.now, 10.0 + caller.step)
+        self.assertGreater(caller.now, 9.9)  # and it was given the whole of its time
+        self.assertTrue(all(0 < limit <= 10.0 for limit in caller.limits))
+
+    def test_an_acknowledgement_that_arrives_in_pieces_within_the_time_is_taken(self):
+        caller = Trickle(0.5, b'{"ack": true}\n')
+        self.assertTrue(self.acknowledged(caller, 10.0, caller.clock))
+        self.assertLess(caller.now, 10.0)
+
+    def test_an_acknowledgement_that_is_whole_only_after_the_time_is_not_taken(self):
+        caller = Trickle(1.0, b'{"ack": true}\n')  # fourteen bytes, one a second
+        self.assertFalse(self.acknowledged(caller, 10.0, caller.clock))
+        self.assertLessEqual(caller.now, 11.0)
+
+    def test_anything_but_a_true_acknowledgement_is_not_one(self):
+        for said in (b'{"ack": 1}\n', b'{"ack": "true"}\n', b'ack\n', b'[true]\n', b'{"ack": false}\n', b'\n'):
+            with self.subTest(said=said):
+                caller = Trickle(0.01, said)
+                self.assertFalse(self.acknowledged(caller, 10.0, caller.clock))
 
 
 def run(names):

@@ -219,6 +219,29 @@ def _atomic_write(path, data):
     os.replace(tmp, path)
 
 
+def _acknowledged(conn, seconds, clock=time.monotonic):
+    """Whether the caller on `conn` answers `{"ack": true}` within `seconds`.
+
+    The time is for the whole answer. However its bytes arrive, the wait ends
+    then: a caller that keeps sending without ever finishing a line does not
+    stretch it. `clock` is the test's own when a test supplies one."""
+    end, said = clock() + seconds, b""
+    try:
+        while b"\n" not in said and len(said) < 4096:
+            left = end - clock()
+            if left <= 0:
+                break   # however much it has said, it has not acknowledged in time
+            conn.settimeout(left)
+            part = conn.recv(4096)
+            if not part:
+                break
+            said += part
+        reply = json.loads(said.split(b"\n", 1)[0].decode("utf-8", "replace"))
+        return isinstance(reply, dict) and reply.get("ack") is True
+    except (OSError, ValueError):
+        return False
+
+
 class NegativeAck(Exception):
     """The far com8 answered with a well-formed refusal ({"ok": false}).
     Retrying is pointless — the envelope must be dead-lettered, not requeued,
@@ -737,6 +760,13 @@ class Com8:
                 with self.mail_mu:
                     if i + 1 > self._read_cursor(name):
                         self._write_cursor(name, i + 1)
+            with self.mail_mu:
+                # Whatever a pull would have announced as older mail that was
+                # never handed over has now been pushed.
+                try:
+                    os.unlink(self.earlier_path(name))
+                except OSError:
+                    pass
             self.log("drained", len(lines) - cur, "message(s) to live", name)
         finally:
             lk.release()
@@ -1267,22 +1297,8 @@ class Com8:
                 return "closed"
 
         def acknowledged():
-            end, said = time.monotonic() + self.PULL_ACK_S, b""
-            try:
-                while b"\n" not in said and len(said) < 4096:
-                    left = end - time.monotonic()
-                    if left <= 0:
-                        break   # however much it has said, it has not acknowledged in time
-                    conn.settimeout(left)
-                    part = conn.recv(4096)
-                    if not part:
-                        break
-                    said += part
-                reply = json.loads(said.split(b"\n", 1)[0].decode("utf-8", "replace"))
-                if isinstance(reply, dict) and reply.get("ack") is True:
-                    return True
-            except (OSError, ValueError):
-                pass
+            if _acknowledged(conn, self.PULL_ACK_S):
+                return True
             gone.append(True)
             return False
 
@@ -1377,6 +1393,15 @@ class Com8:
                                 self._write_cursor(name, min(start, len(lines)))
                             cur = self._read_cursor(name)
                             earlier = self._read_earlier(name)
+                            if earlier and earlier > cur:
+                                # Mail the count stood for is still unread: a
+                                # push was part way through it. It is handed
+                                # over, not announced as set aside.
+                                earlier = None
+                                try:
+                                    os.unlink(self.earlier_path(name))
+                                except OSError:
+                                    pass
                         batch = None
                         if cur < len(lines) or earlier:
                             messages, upto = self._pull_batch(lines, cur)
@@ -1496,7 +1521,10 @@ class Com8:
         live = bool(sess and probe(sess["messagingSocketPath"]) == "live")
         with self.mail_mu:
             lines = len(self._inbox_lines(name))
-            cur = self._read_cursor(name)
+            # None: nothing here records what this name has read (it was
+            # claimed before such a record was kept, and was never pushed to
+            # or pulled for). 0 is a record of nothing read.
+            cur = self._read_cursor(name) if os.path.isfile(self.cursor_path(name)) else None
         return {"ok": True, "name": name, "live": live,
                 "session": ({"pid": sess.get("pid"), "kind": sess.get("kind")}
                             if sess else None),
@@ -1533,7 +1561,14 @@ class Com8:
         merge RECOMPOSES the file: target-delivered, then origin-delivered
         (cursor covers both — a resumed session never re-receives acted-on
         mail), then every undelivered line after the cursor so store->wake
-        delivers it. Dedup by msg_id; atomic rewrite."""
+        delivers it. Dedup by msg_id; atomic rewrite.
+
+        A cursor of None says that the origin kept no record of what the name
+        had read. If nothing was delivered to it here either, it arrives as a
+        name without a record: the mail it brings goes first and no cursor is
+        kept. A session is then pushed all of it, as before. A pull takes it
+        as the older mail of a first pull and announces it; the count written
+        here is what `_serve_pull` finishes a first look from."""
         with self.mu:
             have = (name in self.identities
                     and self.identities[name].get("kind") == "local")
@@ -1554,6 +1589,7 @@ class Com8:
                         continue
         except OSError as e:
             return {"ok": False, "err": "staged inbox unreadable: %s" % e}
+        unrecorded = cursor is None
         cursor = max(0, min(int(cursor or 0), len(entries)))
         # Hold the per-name deliver lock across the recompose: _deliver_pending
         # releases mail_mu mid-delivery (holding only this lock), then advances
@@ -1586,17 +1622,29 @@ class Com8:
                              if e.get("msg_id") and e["msg_id"] not in existing_ids]
                 tcur = self._read_cursor(name)
                 tcur = max(0, min(tcur, len(existing)))
+                # No record there and nothing delivered here: no record.
+                first = unrecorded and tcur == 0
+                if first:
+                    fresh_del, fresh_und = fresh_del + fresh_und, []
                 merged = (existing[:tcur] + fresh_del
                           + existing[tcur:] + fresh_und)
                 os.makedirs(self.mail_dir(name), exist_ok=True)
                 _atomic_write(self.inbox_path(name),
                               "".join(json.dumps(e) + "\n" for e in merged))
-                self._write_cursor(name, tcur + len(fresh_del))
+                if first:
+                    if fresh_del:
+                        _atomic_write(self.earlier_path(name), str(len(fresh_del)))
+                    try:
+                        os.unlink(self.cursor_path(name))
+                    except OSError:
+                        pass
+                else:
+                    self._write_cursor(name, tcur + len(fresh_del))
                 for e in fresh_del + fresh_und:
                     seen.add(e["msg_id"])
         finally:
             lk.release()
-        if fresh_und or len(existing) > tcur:
+        if fresh_und or len(existing) > tcur or (first and fresh_del):
             threading.Thread(target=self._safe_deliver, args=(name,),
                              daemon=True).start()
         self.log("arrived:", name, "merged", len(fresh_del), "delivered +",
@@ -4988,7 +5036,8 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
         report.append("agent     : %s%s" % (name, " (LIVE - fork)" if pre.get("live") else ""))
         report.append("transcript: %s" % (transcript or "(none - mailbox-only identity)"))
         report.append("workspace : %s" % (ws_path or "(none recorded)"))
-        report.append("mailbox   : %s lines, cursor %s" % (pre.get("lines"), pre.get("cursor")))
+        report.append("mailbox   : %s lines, %s" % (pre.get("lines"), "no record of what was read"
+                                                     if pre.get("cursor") is None else "cursor %s" % pre["cursor"]))
         report.append("target    : %s via %s" % (dev, addr))
         report.append("mode      : %s" % ("fork -> %s" % as_name if fork else "move (depart+arrive)"))
         return {"ok": True, "lines": report, "dry": True}
@@ -5097,9 +5146,11 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
                              "%s:%s" % (addr, staged)]).returncode
         if rc != 0:
             return {"ok": False, "err": ("mailbox rsync failed (mail stays at origin; " "identity already departed)\n"), "lines": report}
-        rc, out, err = _ssh_run(addr, "%s com8 arrive %s --staged %s --cursor %s"
-                                % (_shq(rcomm), _shq(target_name), _shq(staged),
-                                   int(pre.get("cursor") or 0)), timeout=60)
+        # Without --cursor the name arrives as one with no record of what it
+        # has read; a release that does not know that takes it as 0.
+        record = "" if pre.get("cursor") is None else " --cursor %d" % int(pre["cursor"])
+        rc, out, err = _ssh_run(addr, "%s com8 arrive %s --staged %s%s"
+                                % (_shq(rcomm), _shq(target_name), _shq(staged), record), timeout=60)
         try:
             merged = json.loads(out.splitlines()[-1]) if out else merged
         except Exception:
@@ -5768,8 +5819,9 @@ def cli_call(argv):
         if not name or staged is None:
             sys.stderr.write("usage: communicate com8 arrive <name> --staged <inbox.jsonl> [--cursor N]\n")
             return 1
+        # No --cursor: the name had no record of what it had read.
         r = _call({"op": "arrive", "name": name, "staged": staged,
-                   "cursor": cursor or 0})
+                   "cursor": cursor})
         print(json.dumps(r))
         return 0 if r.get("ok") else 1
     if op == "move":
