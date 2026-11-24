@@ -236,6 +236,8 @@ def _acknowledged(conn, seconds, clock=time.monotonic):
             if not part:
                 break
             said += part
+        if b"\n" not in said:
+            return False   # not a whole line: the caller closed, or its time ran out first
         reply = json.loads(said.split(b"\n", 1)[0].decode("utf-8", "replace"))
         return isinstance(reply, dict) and reply.get("ack") is True
     except (OSError, ValueError):
@@ -1573,8 +1575,17 @@ class Com8:
             p = self._ensure_proxy(name, device)
             if p is None:
                 return {"ok": False, "err": "proxy rebind failed for %s" % name}
+        # What the name has read as it stops being local here, for the move to
+        # carry. A push or a pull that was handing it mail holds the name's
+        # deliver lock, so it has finished once that lock is had; after the
+        # release no other can start here.
+        with self.mail_mu:
+            lk = self.deliver_mu.setdefault(name, threading.Lock())
+        with lk:
+            with self.mail_mu:
+                cursor = self._read_cursor(name) if os.path.isfile(self.cursor_path(name)) else None
         self.log("departed:", name, "-> proxy home", device)
-        return {"ok": True, "name": name, "proxied_to": device}
+        return {"ok": True, "name": name, "proxied_to": device, "cursor": cursor}
 
     def _do_arrive(self, name, staged, cursor):
         """Claim `name` here (idempotent vs the auto-claim race) and merge a
@@ -1644,7 +1655,13 @@ class Com8:
                              if e.get("msg_id") and e["msg_id"] not in existing_ids]
                 fresh_und = [e for e in entries[cursor:]
                              if e.get("msg_id") and e["msg_id"] not in existing_ids]
-                tcur = self._read_cursor(name)
+                if os.path.isfile(self.cursor_path(name)):
+                    tcur = self._read_cursor(name)
+                else:
+                    # No cursor yet; a count of older mail here is the record a
+                    # first look would make from it. Merged after that mail, what
+                    # arrives keeps the count true.
+                    tcur = self._read_earlier(name) or 0
                 tcur = max(0, min(tcur, len(existing)))
                 # No record there, nothing delivered here, and mail brought: no
                 # record. (Without a record the brought mail is all in
@@ -5155,6 +5172,7 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
             _ssh_run(addr, "printf '%s\\n' %s >> %s"
                      % ("%s", _shq(rec), _shq("%s/%s.jsonl" % (rdir, sid))))
 
+    dep = {}
     if not fork:
         # 3. depart: atomically release + proxy home=dev. From here, new mail
         #    routes over the link (the target auto-claims on first delivery).
@@ -5171,9 +5189,12 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
                              "%s:%s" % (addr, staged)]).returncode
         if rc != 0:
             return {"ok": False, "err": ("mailbox rsync failed (mail stays at origin; " "identity already departed)\n"), "lines": report}
-        # Without --cursor the name arrives as one with no record of what it
-        # has read; a release that does not know that takes it as 0.
-        record = "" if pre.get("cursor") is None else " --cursor %d" % int(pre["cursor"])
+        # The record is the one depart reported as the name left (premove's
+        # for an origin that does not report it). Without --cursor the name
+        # arrives as one with no record of what it has read; a release that
+        # does not know that takes it as 0.
+        held = dep["cursor"] if "cursor" in dep else pre.get("cursor")
+        record = "" if held is None else " --cursor %d" % int(held)
         rc, out, err = _ssh_run(addr, "%s com8 arrive %s --staged %s%s"
                                 % (_shq(rcomm), _shq(target_name), _shq(staged), record), timeout=60)
         try:

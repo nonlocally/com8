@@ -1057,6 +1057,22 @@ class PullTest(unittest.TestCase):
         self.assertEqual([message["text"] for message in answer["messages"]], ["from before the move 1", "from before the move 2"])
         self.assertNotIn("earlier", answer, "mail that was pushed or handed over elsewhere is announced as never handed over")
 
+    def test_a_name_moved_here_without_a_record_and_then_with_one_keeps_its_older_mail_set_aside(self):
+        # Moved here without a record: three messages, counted as older mail, and no cursor yet.
+        self.assertTrue(self.control({"op": "arrive", "name": "reader", "staged": self.staged(), "cursor": None})["ok"])
+        # It arrives once more, with a record of three messages it was handed on another device.
+        again = self.temp / "again-inbox.jsonl"
+        again.write_text("".join(json.dumps({"ts": 9.0 + number, "msg_id": "again-%d" % number, "from": "", "from_name": "writer",
+                                             "text": "handed over there %d" % number}) + "\n" for number in range(3)))
+        self.assertTrue(self.control({"op": "arrive", "name": "reader", "staged": str(again), "cursor": 3})["ok"])
+        answer = self.pull_answer(seconds=20)
+        self.assertEqual(answer["messages"], [], "mail set aside here, or handed over there, was handed over")
+        self.assertEqual(answer.get("earlier"), 3)
+        self.send("new")
+        answer = self.pull_answer(seconds=20)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["new"])
+        self.assertNotIn("earlier", answer)
+
     def test_a_relay_that_typed_the_older_mail_a_moved_name_brought_ends_its_notice(self):
         typed = self.temp / "typed.jsonl"
         self.start_changed_daemon(RELAY_TO % str(typed))
@@ -1202,6 +1218,23 @@ class Flood:
         return b"x" * size
 
 
+class Said:
+    """A caller's connection that says `said` in one piece and then closes. A fourth read is an error of its own."""
+
+    def __init__(self, said):
+        self.said, self.reads = said, 0
+
+    def settimeout(self, seconds):
+        pass
+
+    def recv(self, size):
+        self.reads += 1
+        if self.reads > 3:
+            raise AssertionError("read on past the end of the connection")
+        part, self.said = self.said, b""
+        return part
+
+
 class AcknowledgementTest(unittest.TestCase):
     """How long a caller has to acknowledge, without a daemon and without waiting: the time is the fake clock's."""
 
@@ -1239,6 +1272,12 @@ class AcknowledgementTest(unittest.TestCase):
         caller = Flood()
         self.assertFalse(self.acknowledged(caller, 10.0, lambda: 0.0))  # a clock that stands still: only the limit stops it
         self.assertLessEqual(caller.taken, 4096)
+
+    def test_an_acknowledgement_whose_line_never_ends_is_not_one(self):
+        # Whole, but without the end of its line: the caller closed, or its time ran out first.
+        self.assertFalse(self.acknowledged(Said(b'{"ack": true}'), 10.0, lambda: 0.0))
+        caller = Trickle(0.8, b'{"ack": true}\n')  # the closing brace comes at 10.4 s, after the ten allowed
+        self.assertFalse(self.acknowledged(caller, 10.0, caller.clock))
 
     def test_anything_but_a_true_acknowledgement_is_not_one(self):
         for said in (b'{"ack": 1}\n', b'{"ack": "true"}\n', b'ack\n', b'[true]\n', b'{"ack": false}\n', b'\n'):
