@@ -69,20 +69,29 @@ the mail. Mail written to a caller that then went away, was stopped or could not
 print it is not acknowledged, and the next pull hands it over again; so does the
 first pull after a daemon that was killed between the two. A message can
 therefore arrive twice, with the same `msg_id`, and none is counted as delivered
-unseen. An acknowledgement says that the calling program has the mail, not that
-anybody has read it. A program that passes the mail on runs the command with
-`--ack-on-stdin` and writes `ok` to its input once it has; without that line
-nothing is acknowledged. The MCP tool does this, and does not write `ok` for a
-call its client has cancelled.
+before the calling program has it. An acknowledgement says that the calling
+program has the mail, not that anybody has read it.
+
+A program that passes the mail on runs the command with `--ack-on-stdin` and
+writes a line `ok` to its input after it has read the mail; anything written
+before the mail was printed is ignored. Without that line nothing is
+acknowledged, and the command exits with status 3: the mail was printed, is not
+counted as delivered, and is handed over again. The MCP tool works this way, and
+does not write `ok` for a call its client has already cancelled. One gap
+remains there: a call that is cancelled in the moment after its answer reached
+the tool server, tens of milliseconds as a rule, has been acknowledged and is
+not handed over again. `com8 inbox` still shows that mail.
 
 One answer carries at most 100 messages and about a megabyte of the inbox, and
 always at least one message. `more` in the answer counts the unread messages
 left, so pull again at once. A name with mail in its inbox and no record of what
 it has read, because it was claimed before it ever pulled, is not handed that
-older mail: its first pull answers at once with no message and with `earlier`,
-the number of older messages, which `com8 inbox NAME` shows. A name claimed from
-now on has that record from its claim, and its first pull hands over all the mail
-sent to it.
+older mail. Its unread mail starts at its first pull, whatever becomes of that
+call, and every answer carries `earlier`, the number of older messages, until a
+caller has acknowledged one; a first answer with nothing else to hand over comes
+at once with no message. `com8 inbox NAME` shows the older mail. A name claimed
+from now on has that record from its claim, and its first pull hands over all
+the mail sent to it.
 
 The daemon refuses a pull for a name not claimed on this device as a local
 identity (a proxy included), for a boxed identity, for one whose seat has the
@@ -99,14 +108,17 @@ its connection, took nothing of a write for 2 seconds, did not take a whole
 answer within 30 seconds, or did not acknowledge within 10 seconds. A holder that
 is stopped but still connected keeps the name until mail arrives for it, which it
 then fails to acknowledge, or until its own wait ends. A caller that was waiting
-behind such a holder is then handed the mail. The command ends itself, with nothing taken, when nobody is left to
-read what it prints, and a signal sent to it ends the pull.
+behind such a holder is then handed the mail. The command ends itself, with
+nothing taken, when nobody is left to read what it prints, and a signal sent to
+it ends the pull.
 
 The control socket has no proof of who holds a name: any process of this user may
 pull for a local identity when nobody else is, as it may read its inbox or
 release it. Pulling another identity's mail makes that agent miss it. Through MCP
-a pull is accepted only for a name claimed through the same server. A pull lasts
-at most a day, and a plain wait through MCP at most 600 seconds.
+a pull is accepted only for a name claimed through the same server. A claim of a
+name that is already claimed succeeds, so this stops a mistaken pull, not a
+deliberate one. A pull lasts at most a day, and a plain wait through MCP at most
+600 seconds.
 
 A sender is told `routed: live` when its mail was pushed to a session by the time
 the send returned, and `routed: inbox` otherwise, also when a waiting pull has

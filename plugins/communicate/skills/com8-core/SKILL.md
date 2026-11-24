@@ -147,14 +147,17 @@ sent between two waits is missed. Pull only for your own identity; through MCP,
 claim it with `com8_claim` in this session first. Pulling another identity's
 mail makes that agent miss it, while `com8 inbox` reads without taking anything.
 
-A pull is at-least-once: mail counts as delivered once the caller has
-acknowledged it, and mail from a wait that was cancelled or cut short is handed
-over again, so tell a repeat by its `msg_id`. One answer carries at most 100
-messages; when its `more` is not 0, pull again at once. On the first pull of a
-name that already had mail, `earlier` says how many older messages were not
-handed over, and `com8 inbox NAME` shows them. Keep one such wait running per
-name: a second is refused. A pull is also refused for a name not claimed here
-and for an identity whose mail is pushed to a session, a container or a seat.
+A pull is at-least-once: mail counts as delivered once the program that called
+the pull has it, and mail from a wait that was cancelled or cut short before
+that is handed over again, so tell a repeat by its `msg_id`. Through MCP a call
+cancelled just after its answer reached the tool server is the exception: that
+mail is not handed over again, and `com8 inbox NAME` still shows it. One answer
+carries at most 100 messages; when its `more` is not 0, pull again at once. For
+a name that had mail before its first pull, `earlier` says how many older
+messages were not handed over, and `com8 inbox NAME` shows them. Keep one such
+wait running per name: a second is refused. A pull is also refused for a name
+not claimed here and for an identity whose mail is pushed to a session, a
+container or a seat.
 
 Stored, submitted, and replied are different evidence. Messages can persist while
 its execution is absent. A socket write or Codex queue receipt does not prove
