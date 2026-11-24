@@ -595,6 +595,30 @@ class Com8:
         except (OSError, ValueError):
             return None
 
+    def _notice_ahead(self, name, cur):
+        """The count of older mail that a delivery starting at `cur` hands
+        over: `.earlier` when it is ahead of the cursor, as it is for the mail
+        a name moved here without a record brought with it; else None. A cursor at or past the
+        count means that mail was set aside by a first pull: delivering later
+        mail does not hand it to anybody. Caller holds mail_mu."""
+        earlier = self._read_earlier(name)
+        return earlier if earlier and earlier > cur else None
+
+    def _count_delivered(self, name, upto, notice=None):
+        """Count the inbox up to line `upto` as delivered by a push or the
+        seat relay; the cursor never moves back. `notice` is what
+        `_notice_ahead` said as the delivery began: once the delivery reaches
+        it, the older mail it counted has been delivered and is no longer
+        announced. Caller holds the name's deliver lock."""
+        with self.mail_mu:
+            if upto > self._read_cursor(name):
+                self._write_cursor(name, upto)
+            if notice and upto >= notice:
+                try:
+                    os.unlink(self.earlier_path(name))
+                except OSError:
+                    pass
+
     def _read_cursor(self, name):
         try:
             with open(self.cursor_path(name)) as f:
@@ -724,6 +748,7 @@ class Com8:
             with self.mail_mu:
                 lines = self._inbox_lines(name)
                 cur = self._read_cursor(name)
+                notice = self._notice_ahead(name, cur)
             if cur >= len(lines):
                 return
             with self.mu:
@@ -740,7 +765,7 @@ class Com8:
                 # The seat relay: a surface that cannot be mailboxed (codex,
                 # a REPL) still has a KEYBOARD. If this identity is bound to
                 # a live local seat, deliver by typing.
-                self._deliver_via_seat(name, ent, lines, cur)
+                self._deliver_via_seat(name, ent, lines, cur, notice)
                 return
             to_sock = sess.get("messagingSocketPath")
             for i in range(cur, len(lines)):
@@ -757,16 +782,7 @@ class Com8:
                     self.log("deliver to", name, "failed (hold):", e)
                     self._plant(name)
                     return
-                with self.mail_mu:
-                    if i + 1 > self._read_cursor(name):
-                        self._write_cursor(name, i + 1)
-            with self.mail_mu:
-                # Whatever a pull would have announced as older mail that was
-                # never handed over has now been pushed.
-                try:
-                    os.unlink(self.earlier_path(name))
-                except OSError:
-                    pass
+                self._count_delivered(name, i + 1, notice)
             self.log("drained", len(lines) - cur, "message(s) to live", name)
         finally:
             lk.release()
@@ -1564,11 +1580,13 @@ class Com8:
         delivers it. Dedup by msg_id; atomic rewrite.
 
         A cursor of None says that the origin kept no record of what the name
-        had read. If nothing was delivered to it here either, it arrives as a
-        name without a record: the mail it brings goes first and no cursor is
-        kept. A session is then pushed all of it, as before. A pull takes it
-        as the older mail of a first pull and announces it; the count written
-        here is what `_serve_pull` finishes a first look from."""
+        had read. If it brings mail and nothing was delivered to it here, it
+        arrives as a name without a record: the mail it brings goes first and
+        no cursor is kept. A session is then pushed all of it, as before. A
+        pull takes it as the older mail of a first pull and announces it; the
+        count written here is what `_serve_pull` finishes a first look from.
+        Otherwise the record here stands: mail waiting here is not older mail,
+        and what the name brings arrives unread."""
         with self.mu:
             have = (name in self.identities
                     and self.identities[name].get("kind") == "local")
@@ -1622,8 +1640,10 @@ class Com8:
                              if e.get("msg_id") and e["msg_id"] not in existing_ids]
                 tcur = self._read_cursor(name)
                 tcur = max(0, min(tcur, len(existing)))
-                # No record there and nothing delivered here: no record.
-                first = unrecorded and tcur == 0
+                # No record there, nothing delivered here, and mail brought: no
+                # record. (Without a record the brought mail is all in
+                # fresh_und at this point.)
+                first = unrecorded and tcur == 0 and bool(fresh_und)
                 if first:
                     fresh_del, fresh_und = fresh_del + fresh_und, []
                 merged = (existing[:tcur] + fresh_del
@@ -2978,12 +2998,13 @@ class Com8:
                     '"<your reply>" --from %s]' % (frm, name))
         return out
 
-    def _deliver_via_seat(self, name, ent, lines, cur):
+    def _deliver_via_seat(self, name, ent, lines, cur, notice=None):
         """The mail↔seat last mile: type held mail into the identity's bound
         seat. Only an IDLE pane is typed into — a busy agent is never poked
         mid-stream; mail holds for the next tick. The cursor advances only
-        after a confirmed submit (at-least-once, same as the socket path).
-        Caller holds the per-name deliver lock."""
+        after a confirmed submit (at-least-once, same as the socket path);
+        `notice` is the push's, see `_count_delivered`. Caller holds the
+        per-name deliver lock."""
         seat = ent.get("seat")
         if not seat or not str(seat).startswith("%"):
             return   # no seat, or a remote seat handle — not ours to type
@@ -3011,9 +3032,7 @@ class Com8:
             except Exception:
                 obj = {"text": lines[i].strip()}
             if not (obj.get("text") or "").strip():
-                with self.mail_mu:
-                    if i + 1 > self._read_cursor(name):
-                        self._write_cursor(name, i + 1)
+                self._count_delivered(name, i + 1, notice)
                 continue
             try:
                 res = drv.send(seat, self._seat_wrap(obj, name))
@@ -3026,9 +3045,7 @@ class Com8:
                 # cursor past mail we cannot prove landed.
                 self.log("seat submit unconfirmed for", name, "- holding")
                 break
-            with self.mail_mu:
-                if i + 1 > self._read_cursor(name):
-                    self._write_cursor(name, i + 1)
+            self._count_delivered(name, i + 1, notice)
             typed += 1
         if typed:
             self.log("typed", typed, "message(s) into seat", seat, "for", name)

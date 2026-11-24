@@ -200,6 +200,44 @@ assert r.get("ok"), r
 assert any("workspace" in l.lower() for l in r.get("lines") or []), r
 PYEOF
 
+echo "== a move tells the target whether the name has a record of what it read"
+python3 - "$HERE" "$T" <<'PYEOF' && ok "_move_run passes --cursor only for a name with a record" || bad "_move_run's arrive command"
+import os, sys
+sys.path.insert(0, os.path.join(sys.argv[1], "lib"))
+import com8
+mailbox = os.path.join(sys.argv[2], "origin-inbox.jsonl")
+with open(mailbox, "w") as f:
+    f.write('{"msg_id": "m1", "text": "one"}\n')
+com8._find_transcript = lambda name: None
+class Copied:
+    returncode = 0
+com8.subprocess.run = lambda *a, **k: Copied()  # the rsync of the mailbox: nothing is copied anywhere
+for cursor, record in ((None, None), (0, " --cursor 0"), (2, " --cursor 2")):
+    sent = []
+    def fake_ssh(target, script, timeout=30):
+        sent.append(script)
+        return (0, "H:/home/u\nC:/usr/bin/communicate\nS:/home/u/.st", "")
+    com8._ssh_run = fake_ssh
+    def caller(req, cursor=cursor):
+        op = req.get("op")
+        if op == "premove":
+            return {"ok": True, "live": False, "mailbox": mailbox, "lines": 1, "cursor": cursor}
+        if op == "status":
+            return {"ok": True, "links": {"dev": {"addr": "u@dev"}}}
+        return {"ok": True}
+    r = com8._move_run(caller, "agent1", "dev", addr="u@dev")
+    assert r.get("ok"), r
+    arrive = [script for script in sent if " com8 arrive " in script]
+    assert len(arrive) == 1, sent
+    if record is None:
+        assert "--cursor" not in arrive[0], arrive[0]  # the target takes the name as one without a record
+    else:
+        assert arrive[0].endswith(record), arrive[0]
+    shown = com8._move_run(caller, "agent1", "dev", addr="u@dev", dry=True)["lines"]
+    said = [line for line in shown if line.startswith("mailbox")]
+    assert said and said[0].endswith("no record of what was read" if cursor is None else "cursor %d" % cursor), shown
+PYEOF
+
 acomm com8 stop >/dev/null 2>&1; bcomm com8 stop >/dev/null 2>&1
 echo
 echo "pass=$pass fail=$fail"

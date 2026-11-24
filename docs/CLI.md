@@ -103,8 +103,11 @@ a notice of older mail that was still open is not carried: that mail counts as
 delivered on the new device and is not announced again. A name moved without a
 record arrives without one. Its first pull on the new device is a first pull
 like any other: the mail it brought is announced as older mail and not handed
-over as a whole history, and mail that arrived there meanwhile is handed over. A
-session that holds such a name is pushed all of its mail, as before.
+over as a whole history, and mail that arrived there meanwhile is handed over. If
+mail had already been delivered to the name on the new device, the mail it
+brings arrives unread and is handed over. A session that holds such a name is
+pushed all of its mail, as before, and mail it was pushed is not announced later
+as older mail.
 
 The daemon refuses a pull for a name not claimed on this device as a local
 identity (a proxy included), for a boxed identity, for one whose seat has the

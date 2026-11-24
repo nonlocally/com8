@@ -49,6 +49,39 @@ def init(self, *args, **kwargs):
     self.deliver_mu = Locks()
 com8.Com8.__init__ = init
 """
+# For a daemon started by start_changed_daemon: the reader's session takes four pushes, and then every push to it
+# fails as if the session had gone away.
+FOUR_PUSHES = """
+deliver = com8.cc_peer.deliver
+pushed = []
+def four(to_sock, *args, **kwargs):
+    if to_sock.endswith("reader-session.sock"):
+        if len(pushed) == 4:
+            raise OSError("the session went away")
+        pushed.append(to_sock)
+    return deliver(to_sock, *args, **kwargs)
+com8.cc_peer.deliver = four
+"""
+# For a daemon started by start_changed_daemon: every identity's seat relay is on, and the keyboard it types into
+# writes each text it is given to the file named here, one JSON line each.
+RELAY_TO = """
+import json
+typed = %r
+via_seat = com8.Com8._deliver_via_seat
+def relayed(self, name, ent, *rest):
+    return via_seat(self, name, dict(ent, seat="%%9", seat_relay=True), *rest)
+com8.Com8._deliver_via_seat = relayed
+class Keyboard:
+    def is_agent_seat(self, seat):
+        return True
+    def state(self, seat):
+        return "idle"
+    def send(self, seat, text):
+        with open(typed, "a") as f:
+            f.write(json.dumps(text) + "\\n")
+        return {"ok": True}
+com8.Com8._seat_drv = lambda self: Keyboard()
+"""
 
 
 class PullTest(unittest.TestCase):
@@ -220,6 +253,26 @@ class PullTest(unittest.TestCase):
 
     def undelivered(self):
         return json.loads(self.com8("status", "--json"))["identities"]["reader"]["inbox"]["undelivered"]
+
+    def start_session(self):
+        """A session for the reader: a listener with a session record, as a client's session has. Returns it and
+        the file in which it keeps what it is pushed, one line per message."""
+        box = self.temp / "session-box.jsonl"
+        session = subprocess.Popen([sys.executable, str(ROOT / "lib/cc_peer.py"), "mailbox", "--socket", str(self.temp / "socks/reader-session.sock"),
+                                    "--name", "reader", "--sessions-dir", str(self.temp / "sessions"), "--mailbox", str(box)],
+                                   env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(session.wait, 10)
+        self.addCleanup(session.terminate)  # this test's own child, by its handle
+        return session, box
+
+    def wait_for(self, condition, failure, seconds=30):
+        deadline = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, failure)
+            time.sleep(0.3)
+
+    def lines_in(self, path):
+        return len(path.read_text().splitlines()) if path.exists() else 0
 
     def test_mail_that_arrived_before_the_pull_is_handed_over_at_once(self):
         self.send("one")
@@ -929,13 +982,7 @@ class PullTest(unittest.TestCase):
 
     def test_a_moved_name_with_no_record_is_still_pushed_all_its_mail_when_a_session_holds_it(self):
         self.assertTrue(self.control({"op": "arrive", "name": "reader", "staged": self.staged(), "cursor": None})["ok"])
-        # A session for the name: a listener with a session record, as a client's session has.
-        box = self.temp / "session-box.jsonl"
-        session = subprocess.Popen([sys.executable, str(ROOT / "lib/cc_peer.py"), "mailbox", "--socket", str(self.temp / "socks/reader-session.sock"),
-                                    "--name", "reader", "--sessions-dir", str(self.temp / "sessions"), "--mailbox", str(box)],
-                                   env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(session.wait, 10)
-        self.addCleanup(session.terminate)  # this test's own child, by its handle
+        session, box = self.start_session()
         deadline = time.monotonic() + 30
         while self.undelivered() != 0:
             self.assertLess(time.monotonic(), deadline, "the mail a moved name brought was not pushed to its session")
@@ -955,6 +1002,80 @@ class PullTest(unittest.TestCase):
         (self.temp / "state/com8/mail/reader/.cursor").write_text("1")
         answer = self.pull_answer(seconds=20)
         self.assertEqual([message["text"] for message in answer["messages"]], ["from before the move 1", "from before the move 2"])
+        self.assertNotIn("earlier", answer)
+
+    def test_a_push_of_later_mail_leaves_the_notice_of_older_mail_that_nobody_was_handed(self):
+        for text in ("old one", "old two", "old three"):
+            self.send(text)
+        (self.temp / "state/com8/mail/reader/.cursor").unlink(missing_ok=True)
+        first = self.open_pull()
+        self.assertEqual(self.read_answer(first)["earlier"], 3)
+        first.close()  # not acknowledged: the notice stays open
+        session, box = self.start_session()
+        self.send("pushed to the session")
+        self.wait_for(lambda: self.lines_in(box) == 1 and self.undelivered() == 0, "the new message was not pushed")
+        session.terminate()
+        session.wait(10)
+        self.send("after the session went")
+        answer = self.pull_answer(seconds=20)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["after the session went"])
+        self.assertEqual(answer.get("earlier"), 3, "old one to three were never handed to anybody, and are no longer announced")
+        self.assertEqual(self.lines_in(box), 1)  # nor were they pushed
+
+    def test_older_mail_a_push_delivered_before_its_session_went_is_not_announced(self):
+        self.start_changed_daemon(FOUR_PUSHES)
+        self.send("here one")
+        self.send("here two")
+        # Brought with no record, the three go first and are counted as older mail: then here one, here two.
+        self.assertTrue(self.control({"op": "arrive", "name": "reader", "staged": self.staged(), "cursor": None})["ok"])
+        cursor = self.temp / "state/com8/mail/reader/.cursor"
+        session, box = self.start_session()
+        self.wait_for(lambda: self.lines_in(box) == 4 and cursor.exists() and cursor.read_text().strip() == "4",
+                      "the session was not pushed four messages")
+        session.terminate()
+        session.wait(10)
+        answer = self.pull_answer(seconds=20)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["here two"])
+        self.assertNotIn("earlier", answer, "the three the name brought were pushed, and are announced as never handed over")
+
+    def test_a_relay_that_typed_the_older_mail_a_moved_name_brought_ends_its_notice(self):
+        typed = self.temp / "typed.jsonl"
+        self.start_changed_daemon(RELAY_TO % str(typed))
+        self.assertTrue(self.control({"op": "arrive", "name": "reader", "staged": self.staged(), "cursor": None})["ok"])
+        self.wait_for(lambda: self.lines_in(typed) == 3 and self.undelivered() == 0, "the relay did not type the mail the name brought")
+        self.assertFalse((self.temp / "state/com8/mail/reader/.earlier").exists(),
+                         "mail the relay typed is still counted as older mail that was never handed over")
+
+    def test_a_relay_that_typed_only_later_mail_leaves_the_notice_of_older_mail(self):
+        for text in ("old one", "old two", "old three"):
+            self.send(text)
+        (self.temp / "state/com8/mail/reader/.cursor").unlink(missing_ok=True)
+        first = self.open_pull()
+        self.assertEqual(self.read_answer(first)["earlier"], 3)
+        first.close()  # not acknowledged: the notice stays open
+        typed = self.temp / "typed.jsonl"
+        self.start_changed_daemon(RELAY_TO % str(typed))
+        self.send("typed by the relay")
+        self.wait_for(lambda: self.lines_in(typed) == 1 and self.undelivered() == 0, "the relay did not type the new message")
+        self.assertIn("typed by the relay", typed.read_text())
+        self.assertEqual((self.temp / "state/com8/mail/reader/.earlier").read_text().strip(), "3")
+
+    def test_a_name_moved_here_with_no_record_and_no_mail_keeps_the_mail_that_waits_here(self):
+        self.send("waiting one")
+        self.send("waiting two")
+        empty = self.temp / "empty-inbox.jsonl"
+        empty.write_text("")
+        self.assertTrue(self.control({"op": "arrive", "name": "reader", "staged": str(empty), "cursor": None})["ok"])
+        answer = self.pull_answer(seconds=20)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["waiting one", "waiting two"])
+        self.assertNotIn("earlier", answer)
+
+    def test_a_name_moved_here_with_no_record_after_mail_was_delivered_here_is_handed_what_it_brings(self):
+        self.send("delivered here")
+        self.assertEqual(self.pull(seconds=20), ["delivered here"])
+        self.assertTrue(self.control({"op": "arrive", "name": "reader", "staged": self.staged(), "cursor": None})["ok"])
+        answer = self.pull_answer(seconds=20)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["from before the move %d" % number for number in range(3)])
         self.assertNotIn("earlier", answer)
 
     def test_a_move_is_told_whether_the_name_has_a_record_of_what_it_read(self):
@@ -1028,6 +1149,40 @@ class Trickle:
         return byte
 
 
+class Closed:
+    """A caller's connection that is closed: every read returns nothing. A fourth read is an error of its own,
+    so that a loop that does not see the end fails here instead of spinning."""
+
+    def __init__(self):
+        self.reads = 0
+
+    def settimeout(self, seconds):
+        pass
+
+    def recv(self, size):
+        self.reads += 1
+        if self.reads > 3:
+            raise AssertionError("read on past the end of the connection")
+        return b""
+
+
+class Flood:
+    """A caller's connection that sends bytes without end and never a newline. Past 64 KiB a read is an error of
+    its own, so that a loop with no limit fails here instead of reading for ever."""
+
+    def __init__(self):
+        self.taken = 0
+
+    def settimeout(self, seconds):
+        pass
+
+    def recv(self, size):
+        if self.taken >= 1 << 16:
+            raise AssertionError("read on without a limit")
+        self.taken += size
+        return b"x" * size
+
+
 class AcknowledgementTest(unittest.TestCase):
     """How long a caller has to acknowledge, without a daemon and without waiting: the time is the fake clock's."""
 
@@ -1055,6 +1210,16 @@ class AcknowledgementTest(unittest.TestCase):
         caller = Trickle(1.0, b'{"ack": true}\n')  # fourteen bytes, one a second
         self.assertFalse(self.acknowledged(caller, 10.0, caller.clock))
         self.assertLessEqual(caller.now, 11.0)
+
+    def test_a_caller_that_closed_its_connection_has_not_acknowledged_and_is_read_once(self):
+        caller = Closed()
+        self.assertFalse(self.acknowledged(caller, 10.0, lambda: 0.0))  # a clock that stands still: only the end stops it
+        self.assertEqual(caller.reads, 1)
+
+    def test_a_caller_that_never_ends_its_line_is_read_no_further_than_four_kilobytes(self):
+        caller = Flood()
+        self.assertFalse(self.acknowledged(caller, 10.0, lambda: 0.0))  # a clock that stands still: only the limit stops it
+        self.assertLessEqual(caller.taken, 4096)
 
     def test_anything_but_a_true_acknowledgement_is_not_one(self):
         for said in (b'{"ack": 1}\n', b'{"ack": "true"}\n', b'ack\n', b'[true]\n', b'{"ack": false}\n', b'\n'):
