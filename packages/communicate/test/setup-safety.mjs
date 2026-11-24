@@ -38,7 +38,7 @@ if sys.argv[1:] == ["queue", "--help"]:
 raise SystemExit("fixture codex only answers queue --help")
 `;
 
-const onPath = (name) => process.env.PATH.split(path.delimiter).map((dir) => path.join(dir, name)).find((file) => {
+const onPath = (name, PATH = process.env.PATH) => PATH.split(path.delimiter).map((dir) => path.join(dir, name)).find((file) => {
   try { fs.accessSync(file, fs.constants.X_OK); return true; } catch { return false; }
 });
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -50,6 +50,24 @@ const gone = async (pid) => {
   return false;
 };
 
+// The system's tools for every case's PATH, without a provider CLI installed among them. On Linux, `npm install -g`
+// can put codex in /usr/bin, where the installer would find it and run it against the case's home. The first case
+// builds it, inside the test's cleanup.
+const PROVIDER_CLIS = ["claude", "codex"];
+const systemBin = path.join(temp, "system-bin");
+function systemTools() {
+  if (fs.existsSync(systemBin)) return systemBin;
+  fs.mkdirSync(systemBin);
+  for (const dir of ["/usr/bin", "/bin"]) {
+    for (const name of fs.readdirSync(dir)) {
+      const link = path.join(systemBin, name);
+      if (PROVIDER_CLIS.includes(name) || fs.lstatSync(link, { throwIfNoEntry: false })) continue;
+      fs.symlinkSync(path.join(dir, name), link);
+    }
+  }
+  return systemBin;
+}
+
 function sandbox(name) {
   const home = path.join(temp, name), bin = path.join(home, "bin");
   fs.mkdirSync(bin, { recursive: true });
@@ -58,11 +76,12 @@ function sandbox(name) {
   fs.symlinkSync(process.execPath, path.join(bin, "node"));
   for (const tool of ["python3", "bash"]) fs.symlinkSync(onPath(tool), path.join(bin, tool));
   fs.writeFileSync(path.join(bin, "claude"), FAKE_CLAUDE, { mode: 0o755 });
-  const env = { HOME: home, PATH: [bin, "/usr/bin", "/bin"].join(path.delimiter), TMPDIR: os.tmpdir(),
+  const env = { HOME: home, PATH: [bin, systemTools()].join(path.delimiter), TMPDIR: os.tmpdir(),
     COMMUNICATE_DATA: path.join(home, "data"), COMM_STATE: path.join(home, "state"),
     CLAUDE_CONFIG_DIR: path.join(home, ".claude"), XDG_CONFIG_HOME: path.join(home, ".config"),
     XDG_RUNTIME_DIR: path.join(home, "runtime"), COM8_SOCK_DIR: path.join(home, "sockets"),
     COM8_SESSIONS_DIR: path.join(home, "sessions"), COMM_BUS_PORT: "0" };
+  assert.equal(onPath("codex", env.PATH), undefined, "a codex on this case's PATH would be found and run by the installer");
   const run = (args, ok = true) => {
     const result = spawnSync(process.execPath, [com8, ...args], { env, encoding: "utf8", timeout: 90000 });
     assert.equal(result.status === 0, ok, `com8 ${args.join(" ")}\n${result.stdout}${result.stderr}`);
