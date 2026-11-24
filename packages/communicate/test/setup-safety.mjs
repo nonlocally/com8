@@ -76,12 +76,17 @@ function sandbox(name) {
   fs.symlinkSync(process.execPath, path.join(bin, "node"));
   for (const tool of ["python3", "bash"]) fs.symlinkSync(onPath(tool), path.join(bin, tool));
   fs.writeFileSync(path.join(bin, "claude"), FAKE_CLAUDE, { mode: 0o755 });
+  // The bus asks tailscale for this device's names. A stand-in that knows none answers, as on a machine without
+  // Tailscale, and writes down each call beside itself. The bus runs the installed app by its full path only when
+  // no tailscale is on the PATH.
+  fs.writeFileSync(path.join(bin, "tailscale"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.calls\"\nexit 1\n", { mode: 0o755 });
   const env = { HOME: home, PATH: [bin, systemTools()].join(path.delimiter), TMPDIR: os.tmpdir(),
     COMMUNICATE_DATA: path.join(home, "data"), COMM_STATE: path.join(home, "state"),
     CLAUDE_CONFIG_DIR: path.join(home, ".claude"), XDG_CONFIG_HOME: path.join(home, ".config"),
     XDG_RUNTIME_DIR: path.join(home, "runtime"), COM8_SOCK_DIR: path.join(home, "sockets"),
     COM8_SESSIONS_DIR: path.join(home, "sessions"), COMM_BUS_PORT: "0" };
   assert.equal(onPath("codex", env.PATH), undefined, "a codex on this case's PATH would be found and run by the installer");
+  assert.equal(onPath("tailscale", env.PATH), path.join(bin, "tailscale"), "this case's PATH would reach a tailscale other than its stand-in");
   const run = (args, ok = true) => {
     const result = spawnSync(process.execPath, [com8, ...args], { env, encoding: "utf8", timeout: 90000 });
     assert.equal(result.status === 0, ok, `com8 ${args.join(" ")}\n${result.stdout}${result.stderr}`);
@@ -103,11 +108,23 @@ try {
     const bus = (...args) => {
       const result = spawnSync(cli, ["bus", ...args], { env: box.env, encoding: "utf8", timeout: 60000 });
       assert.equal(result.status, 0, `bus ${args.join(" ")}\n${result.stdout}${result.stderr}`);
+      return result.stdout;
     };
     const record = { env: box.env, cli, pids: [] };
     fixtureBuses.push(record);
     bus("--hub", "local", "create", "photonics");
-    bus("--hub", "local", "register", "self", "--bus", "photonics", "--kind", "codex", "--session", thread);
+    const tailscaleCalls = () => {
+      const file = path.join(box.bin, "tailscale.calls");
+      return fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean) : [];
+    };
+    const callsBefore = tailscaleCalls().length;
+    const registered = JSON.parse(bus("--hub", "local", "register", "self", "--bus", "photonics", "--kind", "codex", "--session", thread));
+    assert(tailscaleCalls().slice(callsBefore).includes("status --json"),
+      "the registration never asked this case's tailscale stand-in, so another tailscale may have answered");
+    // The stand-in knows no names, so a name in the registration came from another tailscale.
+    assert(registered.device_metadata, "the registration returned no device details to check");
+    assert.deepEqual(Object.keys(registered.device_metadata).filter((key) => key.startsWith("tailscale_")), [],
+      "the registration recorded Tailscale names that this case's stand-in does not know");
     const worker = JSON.parse(fs.readFileSync(path.join(box.busDir, "worker.json"))).pid;
     const broker = JSON.parse(fs.readFileSync(path.join(box.busDir, "server.json"))).pid;
     record.pids.push(worker, broker);
