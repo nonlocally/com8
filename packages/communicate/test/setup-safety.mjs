@@ -42,6 +42,12 @@ const onPath = (name, PATH = process.env.PATH) => PATH.split(path.delimiter).map
   try { fs.accessSync(file, fs.constants.X_OK); return true; } catch { return false; }
 });
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+// A process is the one the test started only while its pid has the same start time and command. The system can
+// hand a pid to another process once ours has stopped, and that process must never be signalled.
+const identity = (pid) => {
+  const result = spawnSync("ps", ["-o", "lstart=,command=", "-p", String(pid)], { encoding: "utf8" });
+  return result.status === 0 ? result.stdout.trim() : "";
+};
 const gone = async (pid) => {
   for (let i = 0; i < 60; i++) {
     if (!alive(pid)) return true;
@@ -127,8 +133,10 @@ try {
       "the registration recorded Tailscale names that this case's stand-in does not know");
     const worker = JSON.parse(fs.readFileSync(path.join(box.busDir, "worker.json"))).pid;
     const broker = JSON.parse(fs.readFileSync(path.join(box.busDir, "server.json"))).pid;
-    record.pids.push(worker, broker);
+    record.pids.push(...[worker, broker].map((pid) => ({ pid, identity: identity(pid) })));
     assert(alive(worker) && alive(broker), "fixture bus did not start");
+    assert(record.pids.every((entry) => entry.identity),
+      "ps could not read the bus processes' start time and command, so the cleanup could not tell them from reused pids");
 
     const preview = box.run(["uninstall", "--dry-run"]);
     assert.match(preview.stdout, /would stop the bus worker/, "dry-run did not preview stopping the bus");
@@ -209,7 +217,9 @@ try {
 } finally {
   for (const { env, cli, pids } of fixtureBuses) {
     spawnSync(cli, ["bus", "stop"], { env, encoding: "utf8", timeout: 15000 });
-    for (const pid of pids) if (alive(pid)) process.kill(pid, "SIGTERM");
+    for (const { pid, identity: started } of pids) {
+      if (started && identity(pid) === started) { try { process.kill(pid, "SIGTERM"); } catch {} }
+    }
   }
   fs.rmSync(temp, { recursive: true, force: true });
 }
