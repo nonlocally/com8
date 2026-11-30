@@ -726,6 +726,26 @@ class PullTest(unittest.TestCase):
         self.acknowledge(slow)
         self.assertEqual(self.undelivered(), 0)
 
+    def test_a_caller_too_slow_to_take_one_answer_in_the_time_allowed_is_given_up(self):
+        # Here one answer has three seconds to be written, not thirty. This caller keeps reading at a pace that
+        # would take nine seconds for this answer, so no single write waits on it for long.
+        self.start_changed_daemon("com8.Com8.PULL_ANSWER_S = 3.0")
+        self.send_long("z" * 3000000)
+        slow = self.open_pull()
+        slow.settimeout(20)
+        began, parts, size = time.monotonic(), [], 0
+        while not parts or b"\n" not in parts[-1]:
+            part = slow.recv(1 << 16)
+            if not part:
+                break  # the daemon gave up on it
+            parts.append(part)
+            size += len(part)
+            time.sleep(max(0.0, 9.0 * min(1.0, size / 3000000) - (time.monotonic() - began)))
+        self.assertFalse(any(b"\n" in part for part in parts), "the whole answer was written after its time had run out")
+        self.assertLess(size, 3000000)
+        self.assertEqual(self.undelivered(), 1)
+        self.assertEqual([len(text) for text in self.pull(seconds=30)], [3000000])
+
     # -- what a pull takes as unread --
 
     def test_the_first_pull_of_a_name_with_older_mail_starts_from_now_and_says_so(self):

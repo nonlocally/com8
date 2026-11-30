@@ -1446,7 +1446,9 @@ class Com8:
                             # The name's lock is kept until the acknowledgement:
                             # neither a push nor a move may change what these
                             # line numbers mean in between. That is at most
-                            # PULL_ANSWER_S + PULL_ACK_S, and a moment as a rule.
+                            # PULL_ANSWER_S, PULL_WRITE_S for the write under
+                            # way as that time ends, and PULL_ACK_S: about 42
+                            # seconds, and a moment as a rule.
                             handed = answer(batch) and acknowledged()
                             if handed:
                                 with self.mail_mu:
