@@ -628,16 +628,33 @@ class PullTest(unittest.TestCase):
         # A second caller waits behind a holder that stays silent, and acknowledges before it was handed anything.
         # Once the holder has had PULL_ACK_S it is gone, but the second caller must not take the name on that
         # account and be handed the mail, let alone count it as delivered.
-        self.start_changed_daemon("com8.Com8.PULL_ACK_S = 5.0")
         self.send("one")
         holder = self.open_pull()
         self.read_answer(holder)  # handed over, and the holder stays silent
         queued = self.open_pull()
         time.sleep(0.5)  # it waits behind the holder by now
         queued.sendall(b'{"ack": true}\n')
-        answer = self.read_answer(queued, seconds=20)
+        answer = self.read_answer(queued, seconds=30)
         self.assertFalse(answer and answer.get("ok"), answer)
         self.assertIn("nothing to acknowledge", answer["err"])
+        self.assertEqual(self.undelivered(), 1)
+        holder.close()
+        self.assertEqual(self.pull(seconds=30), ["one"])
+        self.assertEqual(self.undelivered(), 0)
+
+    def test_a_caller_that_closes_its_side_while_waiting_behind_the_holder_is_refused(self):
+        # A second caller waits behind a holder that stays silent, and closes its sending side: it could never
+        # acknowledge. Once the holder has had PULL_ACK_S it is gone, but the second caller must not take the name
+        # on that account and be handed mail it cannot acknowledge.
+        self.send("one")
+        holder = self.open_pull()
+        self.read_answer(holder)  # handed over, and the holder stays silent
+        queued = self.open_pull()
+        time.sleep(0.5)  # it waits behind the holder by now
+        queued.shutdown(socket.SHUT_WR)
+        answer = self.read_answer(queued, seconds=30)
+        self.assertFalse(answer and answer.get("ok"), answer)
+        self.assertIn("closed its side", answer["err"])
         self.assertEqual(self.undelivered(), 1)
         holder.close()
         self.assertEqual(self.pull(seconds=30), ["one"])
