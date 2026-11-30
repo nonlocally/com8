@@ -106,9 +106,12 @@ answer with nothing else to hand over comes at once with no message.
 record from its claim, and its first pull hands over all the mail sent to it.
 
 A `com8 move` takes with it a name's record of what it has read, as it stands
-when the name leaves the device. With a record, a notice of older mail that was
-still open is not carried: that mail counts as delivered on the new device and
-is not announced again. A name moved without a record arrives without one. If it
+when the name leaves the device. A push or a pull that is handing the name mail
+at that moment is let finish first, for up to 45 seconds; if one is still going
+then, the name has not left and the move says so, so it can be tried again.
+With a record, a notice of older mail that was still open is not carried: that
+mail counts as delivered on the new device and is not announced again. A name
+moved without a record arrives without one. If it
 already has older mail set aside on the new device, what it brings arrives
 unread and is handed over. Its first pull on the new device is a first pull like
 any other: the mail it brought is announced as older mail and not handed over as

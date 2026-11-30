@@ -96,6 +96,21 @@ class Keyboard:
         return {"ok": True}
 com8.Com8._seat_drv = lambda self: Keyboard()
 """
+# For a daemon started by start_changed_daemon after RELAY_TO: the keyboard waits before it types until the file named
+# second exists, and writes the file named first as it begins to wait. The name's lock is held all that while, as a
+# long push holds it.
+HELD_KEYBOARD = """
+import os
+waiting, gate = %r, %r
+typing = Keyboard.send
+def held(self, seat, text):
+    with open(waiting, "w") as f:
+        f.write("waiting")
+    while not os.path.exists(gate):
+        time.sleep(0.05)
+    return typing(self, seat, text)
+Keyboard.send = held
+"""
 # For a pull run by run_changed_pull: every write to its output fails with the error given here, as when the program
 # reading it went away after the command last looked and before it printed (BrokenPipeError).
 FAILING_OUTPUT = """
@@ -1190,6 +1205,28 @@ class PullTest(unittest.TestCase):
         answer = self.pull_answer(seconds=20)
         self.assertEqual([message["text"] for message in answer["messages"]], ["from before the move %d" % number for number in range(3)])
         self.assertNotIn("earlier", answer)
+
+    def test_a_depart_that_cannot_have_the_name_in_time_leaves_it_here_and_says_so(self):
+        typed, waiting, gate = self.temp / "typed.jsonl", self.temp / "waiting", self.temp / "go"
+        # The relay holds the name's lock until the gate opens, and a depart waits two seconds for it here.
+        self.start_changed_daemon(RELAY_TO % str(typed) + HELD_KEYBOARD % (str(waiting), str(gate))
+                                  + "com8.Com8.DEPART_WAIT_S = 2.0\n")
+        self.com8("link", "elsewhere", "--sock", str(self.temp / "elsewhere.sock"))
+        sender = subprocess.Popen([COMM, "com8", "send", "reader", "typed as the name moves", "--from", "writer"],
+                                  env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(sender.wait, 30)
+        self.addCleanup(gate.write_text, "go")  # the relay is let go before anything else is ended
+        self.wait_for(waiting.exists, "the relay did not begin to type")
+        answer = json.loads(self.run_com8("depart", "reader", "elsewhere", timeout=40).stdout)
+        self.assertFalse(answer["ok"], answer)
+        self.assertIn("has not left", answer["err"])
+        saved = json.loads((self.temp / "state/com8/identities.json").read_text())["reader"]
+        self.assertEqual(saved.get("kind"), "local", "the name left although its depart failed")
+        gate.write_text("go")
+        self.wait_for(lambda: self.lines_in(typed) == 1 and self.undelivered() == 0, "the relay did not type the message")
+        answer = json.loads(self.com8("depart", "reader", "elsewhere"))
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual(answer["cursor"], 1)  # the record the name leaves with: the message was typed
 
     def test_a_move_is_told_whether_the_name_has_a_record_of_what_it_read(self):
         self.assertEqual(self.control({"op": "premove", "name": "reader"})["cursor"], 0)  # claimed here: a record from the start

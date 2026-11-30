@@ -1564,33 +1564,48 @@ class Com8:
                 "lines": lines, "cursor": cur, "seat": ent.get("seat"),
                 "workspace": ent.get("workspace")}
 
+    # How long a depart waits for the name's deliver lock: longer than a pull
+    # holds it (about 42 seconds), and short enough to answer within the 60
+    # seconds a move waits for depart.
+    DEPART_WAIT_S = 45.0
+
     def _do_depart(self, name, device):
         """Atomically release the local claim and rebind the name as a proxy
-        homed at `device` — the address survives the move. Requires the link."""
+        homed at `device` — the address survives the move. Requires the link.
+
+        The name's deliver lock is had before anything changes and kept until
+        the name has left: a push or a pull that is handing the name mail has
+        finished by then, and none starts here after it, so the record
+        reported is the one the name leaves with. A depart that cannot have
+        the lock within DEPART_WAIT_S, as when a long push holds it, changes
+        nothing and says so."""
         with self.mu:
             linked = device in self.links
         if not linked:
             return {"ok": False, "err": "device not linked: %s" % device}
-        with self.claim_mu:
-            with self.mu:
-                ent = self.identities.get(name)
-            if not ent or ent.get("kind") != "local":
-                return {"ok": False, "err": "%s is not a local identity" % name}
-            r = self._do_release(name)
-            if not r.get("ok"):
-                return {"ok": False, "err": "release: %s" % r.get("err")}
-            p = self._ensure_proxy(name, device)
-            if p is None:
-                return {"ok": False, "err": "proxy rebind failed for %s" % name}
-        # What the name has read as it stops being local here, for the move to
-        # carry. A push or a pull that was handing it mail holds the name's
-        # deliver lock, so it has finished once that lock is had; after the
-        # release no other can start here.
         with self.mail_mu:
             lk = self.deliver_mu.setdefault(name, threading.Lock())
-        with lk:
+        if not lk.acquire(timeout=self.DEPART_WAIT_S):
+            return {"ok": False, "err": ("%s was still being handed mail here after %gs, so it has not left "
+                                         "this device; try again" % (name, self.DEPART_WAIT_S))}
+        try:
+            with self.claim_mu:
+                with self.mu:
+                    ent = self.identities.get(name)
+                if not ent or ent.get("kind") != "local":
+                    return {"ok": False, "err": "%s is not a local identity" % name}
+                r = self._do_release(name)
+                if not r.get("ok"):
+                    return {"ok": False, "err": "release: %s" % r.get("err")}
+                p = self._ensure_proxy(name, device)
+                if p is None:
+                    return {"ok": False, "err": "proxy rebind failed for %s" % name}
+            # What the name has read as it stops being local here, for the
+            # move to carry.
             with self.mail_mu:
                 cursor = self._read_cursor(name) if os.path.isfile(self.cursor_path(name)) else None
+        finally:
+            lk.release()
         self.log("departed:", name, "-> proxy home", device)
         return {"ok": True, "name": name, "proxied_to": device, "cursor": cursor}
 
@@ -5889,7 +5904,10 @@ def cli_call(argv):
         if len(args) < 2:
             sys.stderr.write("usage: communicate com8 depart <name> <device>\n")
             return 1
-        r = _call({"op": "depart", "name": args[0], "device": args[1]})
+        # As long as a move waits for it: a depart may wait for the name's
+        # mail to be handed over, and a shorter wait here could report a
+        # failure for a name that then leaves.
+        r = _call({"op": "depart", "name": args[0], "device": args[1]}, timeout=60.0)
         print(json.dumps(r))
         return 0 if r.get("ok") else 1
     if op == "arrive":
