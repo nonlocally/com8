@@ -13,6 +13,10 @@ const fakeHome = mkdtempSync(path.join(os.tmpdir(), "comm-setup-home-"));
 const data = path.join(fakeHome, "data");
 mkdirSync(path.join(fakeHome, ".claude"), { recursive: true });
 mkdirSync(path.join(fakeHome, "bin"));
+// Codex is no client in this test. A stand-in first on PATH keeps the machine's codex from running: it writes down
+// each call beside itself and refuses it.
+const codexGuard = () => writeFileSync(path.join(fakeHome, "bin", "codex"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.calls\"\necho \"codex is no client in this test\" >&2\nexit 1\n", { mode: 0o755 });
+codexGuard();
 const pluginVersion = JSON.parse(readFileSync(path.join(pkgDir, "vendor/plugins/communicate/.claude-plugin/plugin.json"), "utf8")).version;
 writeFileSync(path.join(fakeHome, "bin", "claude"), `#!/usr/bin/env python3
 import json, os, pathlib, sys
@@ -91,6 +95,8 @@ const cachedMcp = spawnSync("node", [path.join(pkgDir, "test/mcp-smoke.mjs")], {
   encoding: "utf8", env: { ...env, COMM_MCP_TEST_DESCRIPTOR: path.join(cached, ".mcp.json"), COMM_MCP_TEST_DATA: data, COMM_MCP_TEST_PINNED_HOME: fakeHome }, timeout: 45000,
 });
 if (cachedMcp.status !== 0) die("cached plugin MCP escaped release: " + cachedMcp.stdout + cachedMcp.stderr);
+// The nested run put its own stand-in codex in the same folder; put this test's back.
+codexGuard();
 const cachedCli = spawnSync("bash", [path.join(cached, "bin/communicate"), "agents"], { env, encoding: "utf8", timeout: 15000 });
 if (cachedCli.status !== 0) die("cached plugin CLI escaped release: " + cachedCli.stderr);
 
@@ -123,6 +129,8 @@ const s2 = JSON.parse(readFileSync(sp, "utf8"));
 if (s2.extraKnownMarketplaces?.communicate || s2.enabledPlugins?.["communicate@communicate"]) die("uninstall left keys");
 if (s2.sentinel !== "keep-me" || !s2.enabledPlugins["existing@mkt"]) die("uninstall damaged unrelated keys");
 if (!existsSync(path.join(data, "current"))) die("uninstall should keep payload without --purge");
+const codexCalls = path.join(fakeHome, "bin", "codex.calls");
+if (existsSync(codexCalls)) die("a step ran codex, which this test never registered: " + readFileSync(codexCalls, "utf8").trim());
 
 rmSync(fakeHome, { recursive: true, force: true });
 console.log("PASS: setup-smoke — dry-run inert, settings merge/backup, standalone dependency graph, stabilized MCP/bus, uninstall restores");

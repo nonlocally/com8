@@ -55,6 +55,126 @@ qualification limits. These commands require release 0.5 or later
   uncertainty about consumption.
 - **Replied:** a response correlated to the request arrived.
 
+A session with a socket has its mail pushed, and the identity's read cursor moves
+when the socket accepts it. An agent without one pulls: `com8 wait NAME --unread`
+hands over the mail the identity has not been given yet, or waits for the next
+message. A plain `com8 wait` returns only mail that arrives after it starts and
+moves nothing.
+
+A pull is at-least-once. The daemon writes the unread mail to the caller and
+counts it as delivered, moving the read cursor, only when the caller has
+acknowledged it on the same connection; `undelivered` in `com8 status` falls
+then, as it does for pushed mail. The command acknowledges after it has printed
+the mail. Mail written to a caller that then went away, was stopped or could not
+print it is not acknowledged, and the next pull hands it over again; so does the
+first pull after a daemon that was killed between the two. A message can
+therefore arrive twice, with the same `msg_id`, and none is counted as delivered
+before the calling program has it (the older mail of a name's first pull, below,
+is set aside at that pull and no longer counts as undelivered). An
+acknowledgement says that the calling program has the mail, not that anybody has
+read it.
+
+Without `--json` the command prints each message as `FROM: TEXT`. A character
+the output cannot carry, such as a lone surrogate or a byte of another encoding
+that a sender passed on undecoded, is printed as its backslash escape, for
+example `\ud800`; `--json` prints JSON escapes. A command that cannot print its
+mail exits with status 1 and says why on standard error, unless nobody is left
+to read what it prints.
+
+An answer that hands mail over says in `more` how many messages are left unread,
+and so does one that times out. A daemon started before this release, which an
+upgrade leaves running until it is restarted, takes a pull for a plain wait and
+answers without `more`. The command then prints and acknowledges nothing of that
+answer, exits with status 2 and says to restart the daemon (`com8 stop`, then
+`com8 start`); through MCP the call fails with the same words. The command can
+tell only once that daemon answers: when new mail arrives, or when the wait
+times out. After the restart, a name with no record of what it has read is not
+handed the mail that arrived before it: `earlier` counts it, and
+`com8 inbox NAME` shows it.
+
+A program that passes the mail on runs the command with `--ack-on-stdin` and
+writes a line `ok` to its input within 8 seconds after the mail was printed.
+What is already on that input when the command begins to print is discarded,
+but an `ok` written while the mail is still being printed counts: the program
+writes it only once it has read the whole answer. Without that line in time no
+acknowledgement is sent, or sending it failed, and the command exits with status
+3: the mail was printed, is not counted as delivered, and is handed over again.
+Once the acknowledgement has been sent the command exits 0, also when the daemon
+is slow to confirm it, since the mail may be counted by then.
+The MCP tool works this way, and does not write `ok` for a call that has already
+ended: cancelled by its client, past the tool's own time limit, or cut off
+because the client closed the server's input or the server is exiting. One gap
+remains there: a call that ends in one of these ways in the moment after its
+answer reached the tool server, tens of milliseconds as a rule, may have been
+acknowledged, and then its mail is not handed over again. `com8 inbox` still
+shows that mail.
+
+One answer carries at most 100 messages and about a megabyte of the inbox, but
+at least one message while any is unread, however long that message is. `more`
+in the answer counts the unread messages left, so pull again at once. A name
+claimed with an empty inbox has a record of what it has read from its claim, so
+its first pull hands over all the mail sent to it since. A name with no such
+record and mail already in its inbox, such as one that was sent mail under an
+earlier release, is not handed that older mail. Its unread mail starts at its
+first pull, whatever becomes of that call, and every answer carries `earlier`,
+the number of older messages, until a caller has acknowledged one, or until that
+mail is handed over instead; an answer with nothing else to hand over comes at
+once with no message. `com8 inbox NAME` shows the older mail.
+
+A `com8 move` takes with it a name's record of what it has read, as it stands
+when the name leaves the device. A push or a pull that is handing the name mail
+at that moment is let finish first, for up to 45 seconds; if one is still going
+then, the name has not left and the move says so, so it can be tried again.
+With a record, a notice of older mail that was still open is not carried: that
+mail counts as delivered on the new device and is not announced again, there or
+on the device it left when a move brings the name back with a record. If the
+move fails after the name has left, the device it left keeps the notice, for the
+name claimed there again. A name moved without a record arrives without one. If
+it already has older mail set aside on the new device, what it brings arrives
+unread and is handed over. Its first pull on the new device is a first pull like
+any other: the mail it brought is announced as older mail and not handed over as
+a whole history, and mail that arrived there meanwhile is handed over. If mail
+had already been delivered to the name on the new device, the mail it brings
+arrives unread and is handed over. A session that holds such a name is pushed
+all of its mail, as before, and mail it was pushed is not announced later as
+older mail.
+
+The daemon refuses a pull for a name not claimed on this device as a local
+identity (a proxy included), for a boxed identity, for one whose seat has the
+keyboard relay on, and for a name whose session record names a running process
+with a socket file: their mail goes elsewhere. The check is repeated while a pull
+waits and ends it. A name whose session is down for a moment is not refused, and
+the mail held for that session can be pulled in the gap.
+
+One caller at a time pulls for a name. A second caller is refused: at once when
+the holder ends its wait in the ordinary way, and otherwise after about 12 to 17
+seconds, or when its own timeout ends if that is sooner. A caller that arrives
+while the holder is being handed mail first waits for that to end, whatever its
+own timeout, which can take about 42 seconds. The command itself gives up after
+its timeout plus 30 seconds without an answer, so with a timeout under about 12
+seconds it can give up first: it says that com8 did not answer, exits with
+status 1, and nothing is handed to it after that. A later call takes the name
+when nobody holds it. The second caller takes the holder's place only if the
+holder is found gone in that time: it closed its connection, took nothing of a
+write for 2 seconds, did not take a whole answer within 30 seconds, or did not
+acknowledge within 10 seconds. A holder that is stopped but still connected
+keeps the name until mail arrives for it, which it then fails to acknowledge, or
+until its own wait ends. A caller that was waiting behind such a holder is then
+handed the mail. The command ends itself, with nothing taken, when nobody is
+left to read what it prints, and a signal sent to it ends the pull.
+
+The control socket has no proof of who holds a name: any process of this user may
+pull for a local identity when nobody else is, as it may read its inbox or
+release it. Pulling another identity's mail makes that agent miss it. Through MCP
+a pull is accepted only for a name claimed through the same server. A claim of a
+name that is already claimed succeeds, so this stops a mistaken pull, not a
+deliberate one. A pull lasts at most a day, and a plain wait through MCP at most
+600 seconds.
+
+A sender is told `routed: live` when its mail was pushed to a session by the time
+the send returned, and `routed: inbox` otherwise, also when a waiting pull has
+already taken it.
+
 Not every transport implements every level. Legacy weak reply fallbacks are not
 strong correlation. Codex queue success does not establish wake or consumption by
 the exact session. Screen capture is execution observation, not an agent reply.

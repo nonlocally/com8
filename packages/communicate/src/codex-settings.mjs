@@ -15,7 +15,9 @@ const samePath = (a, b) => canonical(a) === canonical(b);
 async function withConfig(operation) {
   assertManagedPath(settingsPath());
   mkdirSync(path.dirname(settingsPath()), { recursive: true, mode: 0o700 });
-  const child = spawn("codex", ["app-server"], { cwd: home(), stdio: ["pipe", "pipe", "ignore"] });
+  // The environment is passed on by name: some Node versions give a child started without `env` the process's real
+  // environment, not a process.env its caller replaced.
+  const child = spawn("codex", ["app-server"], { cwd: home(), env: process.env, stdio: ["pipe", "pipe", "ignore"] });
   const pending = new Map();
   let sequence = 0, failure;
   const fail = (error) => { failure = error; for (const p of pending.values()) p.reject(error); pending.clear(); };

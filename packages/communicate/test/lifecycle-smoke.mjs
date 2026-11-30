@@ -31,6 +31,16 @@ if (a[0]==='plugin' && a[1]==='list') {
  console.log(JSON.stringify([{id:'communicate@communicate',scope:'user',enabled:true,version:JSON.parse(fs.readFileSync(p)).version}]));
 }
 `, { mode: 0o755 });
+// Codex is no client here. Its stand-in is first on PATH, so the codex installed on the machine is never run: it
+// answers the read-only questions as a client with nothing registered, writes down every call, and refuses the rest.
+fs.writeFileSync(path.join(home, "bin/codex"), `#!/usr/bin/env node
+const fs=require('node:fs'),path=require('node:path'),a=process.argv.slice(2);
+fs.appendFileSync(path.join(process.env.HOME,'codex-calls'),JSON.stringify(a)+'\\n');
+if(a.length===1&&a[0]==='--version'){console.log('codex-cli 0.0.0-fixture');process.exit(0);}
+if(a[0]==='plugin'&&a[1]==='marketplace'&&a[2]==='list'){console.log('[]');process.exit(0);}
+if(a[0]==='plugin'&&a[1]==='list'){console.log(JSON.stringify({installed:[],available:[]}));process.exit(0);}
+process.exit(1);
+`, { mode: 0o755 });
 const env = { ...process.env, HOME: home, COMMUNICATE_DATA: data, COMM_STATE: state,
   CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex"),
   XDG_CONFIG_HOME: path.join(home, ".config"), PATH: path.join(home, "bin") + path.delimiter + process.env.PATH };
@@ -149,6 +159,16 @@ fs.writeFileSync(state,JSON.stringify(job));
   fs.appendFileSync(path.join(next, "vendor/lib/com8.py"), "\n# tampered fixture\n");
   run(nextCli, ["setup", "--no-clients"], false);
   assert(target() === second, "tampered payload was activated");
+
+  // Codex was never registered, so the installer may ask it questions but never ask it to change anything.
+  const asked = fs.existsSync(path.join(home, "codex-calls"))
+    ? fs.readFileSync(path.join(home, "codex-calls"), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
+  const question = (a) => (a.length === 1 && a[0] === "--version") || (a[0] === "plugin" && (a[1] === "list" || (a[1] === "marketplace" && a[2] === "list")));
+  // The full uninstall asks Codex for its marketplaces. If the stand-in never heard that, another codex answered it,
+  // and an empty record would pass the check below.
+  assert(asked.some((a) => JSON.stringify(a) === JSON.stringify(["plugin", "marketplace", "list", "--json"])),
+    "the stand-in codex never heard the uninstall's question, so another codex may have answered it: " + JSON.stringify(asked));
+  assert(asked.every(question), "the installer asked Codex, which this test never registered, to change something: " + JSON.stringify(asked));
 
   // Render both platform definitions; no service manager is invoked here.
   const mac = serviceDefinition("darwin", "/tmp/python & tools/python3", "fixture");
