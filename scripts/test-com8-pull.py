@@ -268,7 +268,10 @@ class PullTest(unittest.TestCase):
             conn.settimeout(seconds)
             conn.connect(str(self.temp / "state/com8/com8.sock"))
             conn.sendall((json.dumps(request) + "\n").encode())
-            conn.shutdown(socket.SHUT_WR)
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass  # the daemon may have answered and closed already: macOS then refuses the shutdown
             return self.read_answer(conn, seconds)
 
     def open_pull(self, seconds=60, **more):
