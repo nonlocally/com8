@@ -111,6 +111,23 @@ def held(self, seat, text):
     return typing(self, seat, text)
 Keyboard.send = held
 """
+# For a daemon started by start_changed_daemon: a message for "newcomer" is stored the moment that name is listed as
+# claimed here, as a send that finds the name claimed stores it, before the claim goes any further.
+SENT_AS_CLAIMED = """
+class Listed(dict):
+    def __setitem__(self, name, entry):
+        dict.__setitem__(self, name, entry)
+        if name == "newcomer" and entry.get("kind") == "local":
+            daemons[0]._store(name, {"ts": time.time(), "msg_id": "sent-as-claimed", "from": "",
+                                     "from_name": "writer", "text": "sent as the name was claimed"})
+daemons = []
+start = com8.Com8.__init__
+def init(self, *args, **kwargs):
+    start(self, *args, **kwargs)
+    daemons.append(self)
+    self.identities = Listed()
+com8.Com8.__init__ = init
+"""
 # For a pull run by run_changed_pull: every write to its output fails with the error given here, as when the program
 # reading it went away after the command last looked and before it printed (BrokenPipeError).
 FAILING_OUTPUT = """
@@ -798,6 +815,14 @@ class PullTest(unittest.TestCase):
         proc = self.run_com8("wait", "newcomer", "--unread", "--timeout", "20", "--json")
         answer = json.loads(proc.stdout)
         self.assertEqual([message["text"] for message in answer["messages"]], ["sent before the first pull"])
+        self.assertNotIn("earlier", answer)
+
+    def test_mail_stored_as_a_name_is_claimed_is_handed_to_its_first_pull(self):
+        self.start_changed_daemon(SENT_AS_CLAIMED)
+        self.com8("claim", "newcomer")
+        proc = self.run_com8("wait", "newcomer", "--unread", "--timeout", "20", "--json")
+        answer = json.loads(proc.stdout)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["sent as the name was claimed"])
         self.assertNotIn("earlier", answer)
 
     def test_unread_is_true_or_false_and_nothing_else(self):

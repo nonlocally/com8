@@ -2025,17 +2025,21 @@ class Com8:
                 srv = self.bind_unix(sock)
             except OSError as e:
                 return {"ok": False, "err": str(e)}
+            os.makedirs(self.path("mail", name), exist_ok=True)
+            with self.mail_mu:
+                # A name with no mail yet has read all of it: recorded, so that
+                # its first pull hands over whatever arrives from here on. The
+                # record comes before the name is listed as claimed, from when
+                # a send may store mail for it: mail stored between an empty
+                # look and a later record would leave the name without one, and
+                # its first pull would set that mail aside as older mail.
+                if not os.path.isfile(self.cursor_path(name)) and not self._inbox_lines(name):
+                    self._write_cursor(name, 0)
             ent = {"sock": sock, "claimed_at": time.time(), "_srv": srv,
                    "kind": "local"}
             ent.update(self._blank_axes())
             with self.mu:
                 self.identities[name] = ent
-            os.makedirs(self.path("mail", name), exist_ok=True)
-            with self.mail_mu:
-                # A name with no mail yet has read all of it: recorded, so that
-                # its first pull hands over whatever arrives from here on.
-                if not os.path.isfile(self.cursor_path(name)) and not self._inbox_lines(name):
-                    self._write_cursor(name, 0)
             self._seed_seen(name)
             self._plant(name)
             threading.Thread(target=self._identity_server, args=(name, srv),
