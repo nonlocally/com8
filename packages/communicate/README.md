@@ -62,7 +62,8 @@ the interactive shell.
 
 ```sh
 com8 setup --guided                             # choose clients and optional dependencies
-com8 setup --claude                             # register an existing client only
+com8 setup --claude                             # register an existing client; a registered Antigravity copy is refreshed too
+com8 setup --antigravity                        # install the plugin in Antigravity CLI (only when named)
 com8 setup --service                             # per-user launchd or systemd --user service
 com8 setup --dry-run                             # show every change without making it
 /path/to/new-release/bin/com8 update             # activate a newer release

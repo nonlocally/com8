@@ -30,7 +30,7 @@ case "$cmd" in
     cat <<'EOF'
 COM8 — persistent agent identities, communication, and execution
 
-  com8 setup [--claude|--codex|--no-clients] [--service] [--dry-run]
+  com8 setup [--claude|--codex|--antigravity|--no-clients] [--service] [--dry-run]
   com8 setup --guided              choose clients, dependencies, profiles and bus
   com8 setup --model               configure a named model connection during setup
   com8 setup --install-missing [--claude|--codex|--no-clients]

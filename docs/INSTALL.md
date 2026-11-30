@@ -23,7 +23,7 @@ You can also install from the [COM8 0.6.1 release archive](https://github.com/no
 | Launch the archive | macOS or Linux; Node.js 20 or later; Bash |
 | COM8 runtime | Python 3.9 or later; guided setup can install it when missing |
 | Terminal seats and spawned executions | tmux; included in guided dependency checks when either client is selected, even without a terminal profile |
-| Agent sessions | Claude Code CLI and/or Codex CLI; guided setup offers missing clients, with login separately selected; see [Clients](#clients) |
+| Agent sessions | Claude Code CLI and/or Codex CLI; guided setup offers missing clients, with login separately selected; see [Clients](#clients). Antigravity CLI is optional and never installed by setup |
 | Other devices | SSH; Tailscale optional |
 | Optional profiles | Bash 4+ and fzf; tmux for terminal, jq and SSH for mesh; see [PROFILES.md](PROFILES.md) |
 
@@ -102,8 +102,9 @@ downloads. `update` remains the explicit release activation command.
 |---|---|
 | `--guided` | Choose features interactively and review the installation plan. |
 | `--install-missing` | Permit installation of missing dependencies for the selected features after confirmation, or with `--yes`. |
-| `--claude`, `--codex` | Select clients for plugin registration. In configuration-only setup, neither flag means attempt both existing CLIs. |
-| `--no-clients` | Install the CLI only; register clients later with `com8 setup --claude` or `--codex`. |
+| `--claude`, `--codex` | Select clients for plugin registration. In configuration-only setup, with none of `--claude`, `--codex` and `--antigravity`, setup attempts both existing CLIs; with any of them, it attempts Claude Code and Codex only when they are named. |
+| `--antigravity` | Install the plugin in Antigravity CLI. It is registered only when named; plain setup does not add it. In configuration-only setup; guided setup does not offer it yet. See [Antigravity CLI](#antigravity-cli). |
+| `--no-clients` | Install the CLI only; register clients later with `com8 setup --claude`, `--codex` or `--antigravity`. |
 | `--terminal`, `--mesh` | Select owned profiles and check their required tools. |
 | `--ghostty` | Explicitly select Ghostty, its configured font, and the terminal profile on macOS. |
 | `--model` | Configure a named model connection (0.5 and later) with a hidden key prompt. Requires a terminal; automation uses `com8 model add --key-file` or `--key-stdin`. |
@@ -234,6 +235,120 @@ Avoid concurrent edits to client configuration while setup, rollback, or removal
 is running. Changes already present are checked before replacement; client CLI
 commands do not provide a transaction spanning all registration changes.
 
+### Antigravity CLI
+
+`com8 setup --antigravity` installs the `communicate` plugin with
+`agy plugin install`. Start a new Antigravity session afterwards. Antigravity CLI
+keeps its own copy of a plugin, under `~/.gemini/config/plugins`, made by
+following any symbolic links in it, and does not look at the source again. Five
+things follow.
+
+- The copy starts the installed release by absolute path, so the MCP server it
+  runs is the current one after every update. Its skills and version are the
+  copy's own, so once the plugin is registered, every later `com8 setup` and
+  `com8 update` without `--no-clients` installs the copy again, and `com8
+  rollback` installs the previous release's. A dry run of setup or update
+  shows that step, what the real run would do if the copy had been changed,
+  and that it skips a plugin store that has become a symbolic link;
+  `com8 rollback --dry-run` does not show it.
+- Setup records what was there before: nothing, or another `communicate` plugin
+  and whether it was enabled. That plugin is kept aside, under `client-backups`
+  in the data folder, and `com8 uninstall --antigravity` or a full
+  `com8 uninstall` puts it back, enabled or disabled as it was. It is kept as
+  Antigravity copies a plugin: a symbolic link in it is kept as the file or
+  folder it points to, so the copy needs nothing outside it. No copy could put
+  back a plugin with a link that points nowhere or loops, or with anything that
+  is neither a file nor a folder, so such a plugin is refused. A copy that this
+  installation itself left in Antigravity, from a setup whose record is gone, is
+  recognised by the data folder its server names, as an absolute path, and is
+  not taken for it. Unless it holds nothing but files of COM8's plugin, it is
+  kept aside all the same, so a wrong guess leaves a copy behind and never loses
+  the plugin. If you put the earlier plugin back yourself, uninstall finds
+  it back and only sets its enablement as it was; if a put-back that did not
+  finish left only a part of it, uninstall puts it back whole. If its kept
+  copy has been deleted, uninstall says so: it removes COM8's copy, and leaves
+  any other plugin where it is. A plugin Antigravity had disabled stays
+  disabled across a reinstall, so setup enables it.
+- What you change afterwards is kept. A copy you disabled is not changed by
+  `com8 setup --antigravity` or `com8 uninstall --antigravity` until you enable
+  it again. A copy you replaced is yours: uninstall leaves it, ends ownership,
+  and says where the plugin from before setup is kept. After a step that did
+  not finish, the exceptions below apply; they drop nothing but COM8's own
+  plugin and parts of it, and parts of the plugin from before setup, which
+  stays kept whole. If you removed the copy, uninstall still puts back what was
+  there before setup.
+- A command that does not name this client is never stopped by it. If its CLI is
+  missing, its plugin list cannot be read, its store is a symbolic link, the
+  copy is no longer what setup left, or a step fails, an update, a rollback and
+  a full uninstall say so and go on. `com8 uninstall --purge` still refuses
+  while the registration remains, as it does for the other clients.
+- Before any command changes the client, the registration is written, saying
+  which copies of COM8's plugin the client may then hold, and whether the
+  plugin from before setup is being put back. A command that cannot write it
+  leaves the client as it is. A step that succeeds or is undone replaces it. If
+  a step fails and the plugin cannot be put back either, or the command is cut
+  off, it stays. A failed step's message says so and where the plugin from
+  before setup is kept; a command that is cut off prints nothing, and
+  `com8 doctor` shows that a step did not finish. The next
+  `com8 setup --antigravity`, update or uninstall then takes COM8's own copies
+  as its to replace, enabled or not,
+  including a copy the client did not finish while installing it or putting it
+  back. It also takes for COM8's a plugin that carries a version COM8 was
+  installing or putting back, or whose server names this data folder, such as
+  a copy of COM8's plugin that you edited. That is a guess, so the command
+  keeps a copy of such a plugin under `client-backups` and says where, unless
+  every file in it is a file of COM8's plugin of some release this installation
+  has staged: then it keeps no copy and says that. Any other plugin is yours:
+  an update leaves it and setup refuses it. The one exception is the plugin from
+  before setup, put back by hand or partly back after a put-back that did not
+  finish: an update leaves it, `com8 setup --antigravity` replaces it again,
+  keeping it aside and recorded, and uninstall puts it back whole.
+  If the installer's ledger itself cannot be written, the message says that
+  too.
+
+A rollback to a release from before Antigravity CLI was supported ends the
+registration, since that release has no plugin for it and could not remove the
+record itself. It changes the client before it makes the older release current,
+so a rollback cut off in that step leaves `com8` the release that can finish it:
+run the rollback again, or `com8 uninstall --antigravity`. One cut off after
+that step leaves the client as that step left it and the registration in
+place, where the older release cannot see it; the newer release's own `com8`,
+`src/com8.mjs` in its folder under the data folder, ends it with
+`uninstall --antigravity`. A rollback that fails in a later step keeps the
+registration. If the client holds
+COM8's copy, enabled or not, or nothing, what was there before setup is put
+back; if it already holds that plugin, only its
+enablement is set as it was, and if a step that did not finish left a part of
+it, it is put back whole; a plugin you replaced it with stays. If the client
+cannot be looked at, or putting back fails, the plugin is left where it is, and
+the message says where the plugin from before setup is kept and how to remove
+COM8's copy; if the plugin Antigravity held could not be put back either, it
+says to check `agy plugin list`. A full `com8 uninstall` of a release that
+supports Antigravity CLI lists what COM8 set aside under `client-backups` and no
+registration needs any more, each as an earlier plugin: plugins from before
+setup, copies of a plugin taken for COM8's by a guess, copies of COM8's own
+plugin left by a command that was cut off, and what is left of a copy whose
+removal stopped part way. They are yours to remove. What a command cut off
+while it was making a copy leaves, named `antigravity-unfinished-` and a
+suffix, is listed the same way, and the next command that keeps or drops a copy
+removes it.
+
+Guided setup and setup with `--bus` do not take `--antigravity`, and with no
+client chosen they leave an installed copy as it is. Run `com8 setup
+--antigravity` afterwards to refresh it.
+
+An Antigravity session has no socket that COM8 can push to. It receives mail by
+waiting for it: see the `communicate-antigravity` skill, and
+[CLI.md](CLI.md) for what `com8 wait --unread` promises. Installation, update,
+rollback and removal were last run against Antigravity CLI 1.5.15, in a home of
+its own, before COM8 changed how it copies the plugin it keeps aside. The plugin
+folder passes Antigravity CLI 1.5.20's own `agy plugin validate` with no errors.
+The failure paths (a step that fails, a restore that fails, a plugin list
+that cannot be read, a command that is cut off, a copy left unfinished) are
+tested with a stand-in for the CLI that fails on purpose. Whether Antigravity
+CLI itself can leave an unfinished copy has not been measured. The plugin's
+tools ask for approval in a session as any MCP tool does.
+
 ## The daemon
 
 `com8 start` runs an unmanaged daemon for the current login. `com8 setup --service`
@@ -260,6 +375,7 @@ If you installed optional profiles, remove their configuration separately with
 com8 rollback --dry-run
 com8 rollback
 com8 uninstall --claude                 # remove only this client's registration
+com8 uninstall --antigravity            # the same for Antigravity CLI
 com8 uninstall                          # remove owned integrations, service, executable links
 com8 uninstall --purge                  # also delete retained release payloads
 ```

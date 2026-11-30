@@ -1,0 +1,21 @@
+{
+  "name": "communicate",
+  "version": "0.6.1",
+  "description": "COM8: durable agent identities, native Claude/Codex messaging, shared buses and explicit terminal seats.",
+  "author": {
+    "name": "Aadarsh Agarwal",
+    "url": "https://github.com/aadarwal"
+  },
+  "license": "MIT",
+  "keywords": [
+    "agents",
+    "messaging",
+    "routing",
+    "codex",
+    "cross-session",
+    "bus",
+    "registration",
+    "discovery"
+  ],
+  "repository": "https://github.com/nonlocally/com8"
+}

@@ -10,7 +10,9 @@ you already use and describe what you want done.
 Use it to get a second opinion on a change, investigate different parts of a
 problem in parallel, or compare approaches before choosing one. Claude Code and
 Codex are the supported clients; collaborators can run on your computer or on
-other devices you explicitly connect.
+other devices you explicitly connect. An Antigravity CLI session can take part
+through a plugin and a mailbox it waits on; see
+[docs/INSTALL.md](docs/INSTALL.md#antigravity-cli).
 
 ## Install
 

@@ -77,6 +77,25 @@ if (!existsSync(path.join(data, "current", "vendor", "plugins", ".claude-plugin"
 // The packaged MCP launcher must never depend on a registry or old checkout.
 const mcp = JSON.parse(readFileSync(path.join(data, "current", "vendor", "plugins", "communicate", ".mcp.json"), "utf8"));
 if (JSON.stringify(mcp).includes("npx") || JSON.stringify(mcp).includes("repo-path")) die("packaged MCP can escape its installed artifact");
+// The same holds for the descriptor Antigravity CLI reads, and it keeps what an agent that waits for mail needs.
+const vendored = path.join(data, "current", "vendor", "plugins", "communicate");
+const server = (root, file) => JSON.parse(readFileSync(path.join(root, file), "utf8")).mcpServers.communicate;
+const stamped = (root, kind) => JSON.parse(readFileSync(path.join(root, kind, "plugin.json"), "utf8")).version;
+const waits = (config) => config.tools?.com8_wait?.background === "always" && config.timeoutSeconds < 0;
+const packagedAgy = server(vendored, "mcp_config.json");
+if (JSON.stringify(packagedAgy).includes("npx") || JSON.stringify(packagedAgy).includes("repo-path")) die("packaged Antigravity MCP can escape its installed artifact");
+if (JSON.stringify([packagedAgy.command, packagedAgy.args]) !== JSON.stringify([mcp.mcpServers.communicate.command, mcp.mcpServers.communicate.args]))
+  die("the packaged Antigravity MCP launcher is not the packaged launcher");
+if (!waits(packagedAgy)) die("packaged Antigravity MCP lost its wait settings");
+if (stamped(vendored, ".antigravity-plugin") !== pluginVersion) die("packaged Antigravity plugin does not carry the release's plugin version");
+// The copy a client is pointed at starts the installed release by absolute path, with its environment.
+const projected = path.join(marketPath, "communicate");
+const projectedMcp = server(projected, ".mcp.json"), projectedAgy = server(projected, "mcp_config.json");
+if (JSON.stringify([projectedAgy.command, projectedAgy.args, projectedAgy.env]) !== JSON.stringify([projectedMcp.command, projectedMcp.args, projectedMcp.env]))
+  die("projected Antigravity MCP does not start the installed release as the other clients' does");
+if (!path.isAbsolute(projectedAgy.command) || projectedAgy.env.COMMUNICATE_DATA !== data) die("projected Antigravity MCP is not pinned to this installation");
+if (!waits(projectedAgy)) die("projected Antigravity MCP lost its wait settings");
+if (stamped(projected, ".antigravity-plugin") !== installedVersion) die("projected Antigravity plugin does not carry the installed version");
 // payload CLI actually runs
 const agents = spawnSync(path.join(data, "current", "vendor", "bin", "communicate"), ["agents"], { encoding: "utf8", env });
 if (agents.status !== 0) die("payload CLI failed: " + agents.stderr);
