@@ -88,7 +88,9 @@ answers without `more`. The command then prints and acknowledges nothing of that
 answer, exits with status 2 and says to restart the daemon (`com8 stop`, then
 `com8 start`); through MCP the call fails with the same words. The command can
 tell only once that daemon answers: when new mail arrives, or when the wait
-times out.
+times out. After the restart, a name with no record of what it has read is not
+handed the mail that arrived before it: `earlier` counts it, and
+`com8 inbox NAME` shows it.
 
 A program that passes the mail on runs the command with `--ack-on-stdin` and
 writes a line `ok` to its input within 8 seconds after the mail was printed.

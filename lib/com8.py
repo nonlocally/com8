@@ -5383,7 +5383,12 @@ def _say(text):
     """Write `text` to standard error, and never fail: a pull that has printed
     its mail goes on to acknowledge it whatever has become of standard error,
     closed or with its reader gone. After a failure standard error is the
-    null device, so that the interpreter does not fail on it as it exits."""
+    null device, so that the interpreter does not fail on it as it exits.
+    An interpreter started with no standard error has none to write to, and
+    its descriptor 2 may since belong to another file, such as the pull's own
+    connection: nothing is written and descriptor 2 is left alone."""
+    if sys.stderr is None:
+        return
     try:
         sys.stderr.write(text)
         sys.stderr.flush()
@@ -5508,7 +5513,9 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
             return refused({"ok": False, "name": name,
                             "err": "the com8 daemon running here predates the pull of unread mail and answered a "
                                    "plain wait, so nothing was handed over or taken; restart it (com8 stop, then "
-                                   "com8 start) and pull again"}, 2)
+                                   "com8 start) and pull again. For a name with no record of what it has read, "
+                                   "mail from before the restart is then counted in earlier, and com8 inbox "
+                                   "shows it"}, 2)
         if not reply.get("ok"):
             return refused(reply)
         if ack_on_stdin:

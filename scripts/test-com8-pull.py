@@ -1364,6 +1364,19 @@ class PullTest(unittest.TestCase):
                 self.assertEqual((proc.returncode, len(proc.stdout.splitlines())), (0, 100))
                 self.assertEqual(self.undelivered(), left)
 
+    def test_a_pull_run_by_an_interpreter_started_with_no_stderr_still_acknowledges_what_it_printed(self):
+        # Started with descriptor 2 closed, the interpreter has no standard error, and the pull's own connection
+        # can take descriptor 2. Saying how many messages are left must leave that connection alone. Run without
+        # the bash wrapper, which keeps a file of its own open there.
+        for number in range(150):
+            self.send_long("message %d" % number)
+        pull = [sys.executable, str(ROOT / "lib/com8.py"), "call", "wait", "reader", "--unread", "--timeout", "5"]
+        for printed, left in ((100, 50), (50, 0)):
+            proc = subprocess.run(["bash", "-c", 'exec "$@" 2>&-', "bash", *pull], env=self.env,
+                                  stdout=subprocess.PIPE, text=True, timeout=40)
+            self.assertEqual((proc.returncode, len(proc.stdout.splitlines())), (0, printed))
+            self.assertEqual(self.undelivered(), left)
+
     # -- a plain wait is the one it was --
 
     def test_a_plain_wait_takes_the_timeouts_it_always_took(self):
