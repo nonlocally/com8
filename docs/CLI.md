@@ -82,28 +82,31 @@ mail exits with status 1 and says why on standard error, unless nobody is left
 to read what it prints.
 
 A program that passes the mail on runs the command with `--ack-on-stdin` and
-writes a line `ok` to its input after it has read the mail; anything written
-before the mail was printed is ignored. Without that line no acknowledgement is
-sent, or sending it failed, and the command exits with status 3: the mail was
-printed, is not counted as delivered, and is handed over again. Once the
-acknowledgement has been sent
-the command exits 0, also when the daemon is slow to confirm it, since the mail
-may be counted by then. The MCP tool works this way, and
-does not write `ok` for a call its client has already cancelled. One gap
-remains there: a call that is cancelled in the moment after its answer reached
-the tool server, tens of milliseconds as a rule, has been acknowledged and is
-not handed over again. `com8 inbox` still shows that mail.
+writes a line `ok` to its input within 8 seconds after the mail was printed;
+anything written before the mail was printed is ignored. Without that line in
+time no acknowledgement is sent, or sending it failed, and the command exits
+with status 3: the mail was printed, is not counted as delivered, and is handed
+over again. Once the acknowledgement has been sent the command exits 0, also
+when the daemon is slow to confirm it, since the mail may be counted by then.
+The MCP tool works this way, and does not write `ok` for a call that has already
+ended: cancelled by its client, past the tool's own time limit, or cut off
+because the client closed the server's input or the server is exiting. One gap
+remains there: a call that ends in one of these ways in the moment after its
+answer reached the tool server, tens of milliseconds as a rule, may have been
+acknowledged, and then its mail is not handed over again. `com8 inbox` still
+shows that mail.
 
-One answer carries at most 100 messages and about a megabyte of the inbox, and
-always at least one message. `more` in the answer counts the unread messages
-left, so pull again at once. A name with mail in its inbox and no record of what
-it has read, because it was claimed before it ever pulled, is not handed that
-older mail. Its unread mail starts at its first pull, whatever becomes of that
-call, and every answer carries `earlier`, the number of older messages, until a
-caller has acknowledged one, or until that mail is handed over instead; a first
-answer with nothing else to hand over comes at once with no message.
-`com8 inbox NAME` shows the older mail. A name claimed from now on has that
-record from its claim, and its first pull hands over all the mail sent to it.
+One answer carries at most 100 messages and about a megabyte of the inbox, but
+at least one message while any is unread, however long that message is. `more`
+in the answer counts the unread messages left, so pull again at once. A name
+claimed with an empty inbox has a record of what it has read from its claim, so
+its first pull hands over all the mail sent to it since. A name with no such
+record and mail already in its inbox, such as one that was sent mail under an
+earlier release, is not handed that older mail. Its unread mail starts at its
+first pull, whatever becomes of that call, and every answer carries `earlier`,
+the number of older messages, until a caller has acknowledged one, or until that
+mail is handed over instead; an answer with nothing else to hand over comes at
+once with no message. `com8 inbox NAME` shows the older mail.
 
 A `com8 move` takes with it a name's record of what it has read, as it stands
 when the name leaves the device. A push or a pull that is handing the name mail
@@ -130,15 +133,17 @@ the mail held for that session can be pulled in the gap.
 
 One caller at a time pulls for a name. A second caller is refused: at once when
 the holder ends its wait in the ordinary way, and otherwise after about 12 to 17
-seconds. A later call takes the name when nobody holds it. The second caller
-takes the holder's place only if the holder is found gone in that time: it closed
-its connection, took nothing of a write for 2 seconds, did not take a whole
-answer within 30 seconds, or did not acknowledge within 10 seconds. A holder that
-is stopped but still connected keeps the name until mail arrives for it, which it
-then fails to acknowledge, or until its own wait ends. A caller that was waiting
-behind such a holder is then handed the mail. The command ends itself, with
-nothing taken, when nobody is left to read what it prints, and a signal sent to
-it ends the pull.
+seconds, or when its own timeout ends if that is sooner. A caller that arrives
+while the holder is being handed mail first waits for that to end, whatever its
+own timeout, which can take about 42 seconds. A later call takes the name when
+nobody holds it. The second caller takes the holder's place only if the holder
+is found gone in that time: it closed its connection, took nothing of a write
+for 2 seconds, did not take a whole answer within 30 seconds, or did not
+acknowledge within 10 seconds. A holder that is stopped but still connected
+keeps the name until mail arrives for it, which it then fails to acknowledge, or
+until its own wait ends. A caller that was waiting behind such a holder is then
+handed the mail. The command ends itself, with nothing taken, when nobody is
+left to read what it prints, and a signal sent to it ends the pull.
 
 The control socket has no proof of who holds a name: any process of this user may
 pull for a local identity when nobody else is, as it may read its inbox or

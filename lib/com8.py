@@ -1219,7 +1219,7 @@ class Com8:
     PULL_ANSWER_S = 30.0     # how long the whole of one answer may take to write
     PULL_ACK_S = 10.0        # how long a caller has to acknowledge what it was handed
     PULL_BATCH_LINES = 100   # one answer hands over at most this many messages
-    PULL_BATCH_CHARS = 1 << 20   # and about this much of the inbox, but always one message
+    PULL_BATCH_CHARS = 1 << 20   # and about this much of the inbox, but at least one unread message
 
     def _pull_refusal(self, name):
         """Why `name`'s mail may not be pulled now, or None.
@@ -1276,12 +1276,15 @@ class Com8:
         has read it: what the caller does with it afterwards is its own.
 
         One answer carries at most PULL_BATCH_LINES messages and about
-        PULL_BATCH_CHARS of the inbox, and always at least one message; its
-        `more` counts the unread messages left for the next pull. A name with
-        no record of what it has read, and mail already in its inbox, is not
-        handed that older mail: its unread mail starts at its first pull, and
-        every answer says in `earlier` how many older messages there are until
-        a caller has acknowledged one; `com8 inbox` shows them.
+        PULL_BATCH_CHARS of the inbox, but at least one message while any is
+        unread; its `more` counts the unread messages left for the next pull.
+        A name claimed with an empty inbox has a record of what it has read
+        from its claim. A name with no record of what it has read, and mail
+        already in its inbox, is not handed that older mail: its unread mail
+        starts at its first pull, and every answer says in `earlier` how many
+        older messages there are until a caller has acknowledged one, or that
+        mail is handed over instead; `com8 inbox` shows them. Such an answer
+        may carry no message.
 
         While a pull waits, a space is written every few seconds and the
         connection is looked at. A caller has gone, which ends its wait, when
@@ -1552,9 +1555,10 @@ class Com8:
         live = bool(sess and probe(sess["messagingSocketPath"]) == "live")
         with self.mail_mu:
             lines = len(self._inbox_lines(name))
-            # None: nothing here records what this name has read (it was
-            # claimed before such a record was kept, and was never pushed to
-            # or pulled for). 0 is a record of nothing read.
+            # None: nothing here records what this name has read (it was sent
+            # mail before such a record was kept, or moved here without one,
+            # and was never pushed to or pulled for since). 0 is a record of
+            # nothing read.
             cur = self._read_cursor(name) if os.path.isfile(self.cursor_path(name)) else None
         return {"ok": True, "name": name, "live": live,
                 "session": ({"pid": sess.get("pid"), "kind": sess.get("kind")}
