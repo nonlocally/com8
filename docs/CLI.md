@@ -91,12 +91,14 @@ tell only once that daemon answers: when new mail arrives, or when the wait
 times out.
 
 A program that passes the mail on runs the command with `--ack-on-stdin` and
-writes a line `ok` to its input within 8 seconds after the mail was printed;
-anything written before the mail was printed is ignored. Without that line in
-time no acknowledgement is sent, or sending it failed, and the command exits
-with status 3: the mail was printed, is not counted as delivered, and is handed
-over again. Once the acknowledgement has been sent the command exits 0, also
-when the daemon is slow to confirm it, since the mail may be counted by then.
+writes a line `ok` to its input within 8 seconds after the mail was printed.
+What is already on that input when the command begins to print is discarded,
+but an `ok` written while the mail is still being printed counts: the program
+writes it only once it has read the whole answer. Without that line in time no
+acknowledgement is sent, or sending it failed, and the command exits with status
+3: the mail was printed, is not counted as delivered, and is handed over again.
+Once the acknowledgement has been sent the command exits 0, also when the daemon
+is slow to confirm it, since the mail may be counted by then.
 The MCP tool works this way, and does not write `ok` for a call that has already
 ended: cancelled by its client, past the tool's own time limit, or cut off
 because the client closed the server's input or the server is exiting. One gap
@@ -146,10 +148,13 @@ One caller at a time pulls for a name. A second caller is refused: at once when
 the holder ends its wait in the ordinary way, and otherwise after about 12 to 17
 seconds, or when its own timeout ends if that is sooner. A caller that arrives
 while the holder is being handed mail first waits for that to end, whatever its
-own timeout, which can take about 42 seconds. A later call takes the name when
-nobody holds it. The second caller takes the holder's place only if the holder
-is found gone in that time: it closed its connection, took nothing of a write
-for 2 seconds, did not take a whole answer within 30 seconds, or did not
+own timeout, which can take about 42 seconds. The command itself gives up after
+its timeout plus 30 seconds without an answer, so with a timeout under about 12
+seconds it can give up first: it says that com8 did not answer, exits with
+status 1, and nothing is handed to it after that. A later call takes the name
+when nobody holds it. The second caller takes the holder's place only if the
+holder is found gone in that time: it closed its connection, took nothing of a
+write for 2 seconds, did not take a whole answer within 30 seconds, or did not
 acknowledge within 10 seconds. A holder that is stopped but still connected
 keeps the name until mail arrives for it, which it then fails to acknowledge, or
 until its own wait ends. A caller that was waiting behind such a holder is then
