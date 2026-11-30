@@ -134,7 +134,7 @@ def getpass_user():
 # The daemon's code version, surfaced in status so a stale running daemon is
 # detectable (a git pull or npm upgrade never restarts a KeepAlive'd daemon —
 # without this field nothing can even say the code on disk moved on).
-COM8_VERSION = "0.6.1"
+COM8_VERSION = "0.7.0"
 # Resolve once at module load. A running daemon must continue to report its
 # actual code even after the installer's /current symlink changes underneath it.
 COM8_SOURCE_FILE = os.path.realpath(__file__)
@@ -1432,6 +1432,18 @@ class Com8:
                     refusal = self._pull_refusal(name)
                     if refusal:
                         return answer({"ok": False, "err": refusal, "name": name})
+                    # The wait for the lock can be long, behind a holder that
+                    # is being handed mail: look at the caller again before it
+                    # may take the name. One that has spoken has acknowledged
+                    # mail it was never handed, and one that has closed its
+                    # side could never acknowledge.
+                    state = caller()
+                    if state == "spoke":
+                        return answer(spoke)
+                    if state == "closed":
+                        answer(closed)
+                        gone.append(True)
+                        return False
                     with self._pull_mu:
                         holder = self._pullers.get(name)
                         if holder is None:

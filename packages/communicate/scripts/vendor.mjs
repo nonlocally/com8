@@ -62,6 +62,12 @@ done
 data=\${COMMUNICATE_DATA:-$HOME/.local/share/communicate}
 exec bash "$data/current/vendor/plugins/communicate/bin/communicate-mcp"`] };
 writeFileSync(mcpPath, JSON.stringify(mcp, null, 2) + "\n");
+// Antigravity CLI reads its own descriptor. It starts the same launcher; its other settings (the wait that runs
+// in the background, the tools offered without a search) are kept as they are.
+const agyPath = path.join(vendor, "plugins/communicate/mcp_config.json");
+const agy = JSON.parse(readFileSync(agyPath, "utf8"));
+Object.assign(agy.mcpServers.communicate, { command: mcp.mcpServers.communicate.command, args: mcp.mcpServers.communicate.args });
+writeFileSync(agyPath, JSON.stringify(agy, null, 2) + "\n");
 for (const file of ["bin/communicate", "bin/com8", "bin/com8-boxed-init",
   "plugins/communicate/bin/communicate", "plugins/communicate/bin/communicate-mcp"])
   chmodSync(path.join(vendor, file), 0o755);
@@ -78,7 +84,7 @@ const pluginContent = createHash("sha256").update(commit);
 for (const file of [...walk(vendor), ...walk(path.join(pkgDir, "src"))].sort())
   pluginContent.update(path.relative(pkgDir, file)).update("\0").update(readFileSync(file)).update("\0");
 const pluginVersion = `${pkg.version}+${pluginContent.digest("hex").slice(0, 12)}`;
-for (const kind of [".claude-plugin", ".codex-plugin"]) {
+for (const kind of [".claude-plugin", ".codex-plugin", ".antigravity-plugin"]) {
   const file = path.join(vendor, "plugins/communicate", kind, "plugin.json");
   const plugin = JSON.parse(readFileSync(file, "utf8"));
   plugin.version = pluginVersion;

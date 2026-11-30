@@ -64,7 +64,16 @@ try {
   assert.equal(removeIntegration(created),false,'unowned projection file was deleted');
   fs.rmSync(path.join(created.root,'user-note'));
   assert(removeIntegration(created)); assert(removeIntegration(created));
-  console.log('PASS: killed installer diagnostics, explicit lock recovery, replacement-lock ownership, failed projection cleanup and repeat setup');
+  // A retained release from before the Antigravity descriptor existed is still projected, for a rollback to it.
+  const older = path.join(temp,'older-release'); fs.mkdirSync(older);
+  fs.cpSync(path.join(pkg,'vendor'),path.join(older,'vendor'),{recursive:true});
+  fs.rmSync(path.join(older,'vendor/plugins/communicate/mcp_config.json'));
+  fs.rmSync(path.join(older,'vendor/plugins/communicate/.antigravity-plugin'),{recursive:true});
+  const rolledBack = buildIntegration(older);
+  assert(rolledBack.created,'a release without the Antigravity descriptor could not be projected');
+  assert(!fs.existsSync(path.join(rolledBack.root,'plugins/communicate/mcp_config.json')),'a descriptor the release never had was invented');
+  assert(removeIntegration(rolledBack));
+  console.log('PASS: killed installer diagnostics, explicit lock recovery, replacement-lock ownership, failed projection cleanup, repeat setup and an older release');
 } finally {
   child?.kill('SIGKILL');
   process.env = prior;

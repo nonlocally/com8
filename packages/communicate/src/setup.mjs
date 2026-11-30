@@ -12,6 +12,8 @@ import { home, dataRoot, currentLink, ledgerPath, readJson, writeJson, hash, lin
 import { communicateCli } from "./paths.mjs";
 import { buildIntegration, removeIntegration } from "./integration.mjs";
 import { readCodexSettings, writeCodexSettings } from "./codex-settings.mjs";
+import { antigravityStore, antigravityRun, antigravityPlan, antigravityUninstall, antigravityLeave, antigravityShipped,
+  antigravityStatus, antigravityLeftovers } from "./antigravity.mjs";
 import { inspectBus, busSummary, busStateDir, stopBus } from "./bus-setup.mjs";
 
 const pkgDir = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -26,10 +28,11 @@ const clientExec = (command, args) => spawnSync(command, args, { encoding: "utf8
 const hasCodex = () => clientExec("codex", ["--version"]).status === 0;
 
 function parseFlags(argv) {
-  const f = { claude: false, codex: false, dryRun: false, uninstall: false, purge: false, yes: false, service: false, noClients: false, serviceInherit: [] };
+  const f = { claude: false, codex: false, antigravity: false, dryRun: false, uninstall: false, purge: false, yes: false, service: false, noClients: false, serviceInherit: [] };
   for (const a of argv) {
     if (a === "--claude") f.claude = true;
     else if (a === "--codex") f.codex = true;
+    else if (a === "--antigravity") f.antigravity = true;
     else if (a === "--dry-run") f.dryRun = true;
     else if (a === "--uninstall") f.uninstall = true;
     else if (a === "--purge") f.purge = true;
@@ -45,11 +48,13 @@ function parseFlags(argv) {
     else if (a === "-y" || a === "--yes") f.yes = true;
     else throw new Error(`unknown flag: ${a}`);
   }
-  if (f.noClients && (f.claude || f.codex)) throw new Error("--no-clients cannot be combined with --claude or --codex");
+  if (f.noClients && (f.claude || f.codex || f.antigravity)) throw new Error("--no-clients cannot be combined with --claude, --codex or --antigravity");
   if (f.service && f.noService) throw new Error("--service and --no-service cannot be combined");
-  f.selective = f.claude || f.codex;
-  if (f.purge && f.selective) throw new Error("--purge requires full uninstall; do not combine it with --claude or --codex");
-  if (!f.noClients && !f.claude && !f.codex) { f.claude = true; f.codex = true; }
+  f.selective = f.claude || f.codex || f.antigravity;
+  if (f.purge && f.selective) throw new Error("--purge requires full uninstall; do not combine it with --claude, --codex or --antigravity");
+  // With no client named, setup registers Claude Code and Codex. Antigravity CLI is registered when it is named;
+  // once it is, every later setup, update and full uninstall includes it (see runSetup).
+  if (!f.noClients && !f.selective) { f.claude = true; f.codex = true; }
   if (f.purge && !f.uninstall) throw new Error("--purge only applies to uninstall; identity state is always preserved");
   return f;
 }
@@ -445,6 +450,8 @@ function remainingAfterUninstall() {
   const claudeDir = path.dirname(settingsPath());
   const backups = existsSync(claudeDir) ? readdirSync(claudeDir).filter((name) => name.startsWith("settings.json.communicate-backup-")).length : 0;
   if (backups) lines.push(`${backups} private Claude settings backup${backups === 1 ? "" : "s"} remain in ${claudeDir} (settings.json.communicate-backup-*)`);
+  const kept = antigravityLeftovers(readJson(ledgerPath()).clients?.antigravity);
+  if (kept.length) lines.push(`${kept.length} earlier Antigravity plugin${kept.length === 1 ? "" : "s"} that COM8 set aside and no longer uses remain${kept.length === 1 ? "s" : ""} in ${path.dirname(kept[0])}`);
   return lines;
 }
 
@@ -456,14 +463,16 @@ function showDefaultPlan(f) {
   log(`  - stage COM8 ${pkg.version} in ${dataRoot()} and make it current`);
   if (f.claude) log(executable("claude") ? `  - register COM8 with Claude Code (${settingsPath()})` : "  - skip Claude Code: its CLI is not on PATH");
   if (f.codex) log(executable("codex") ? `  - register COM8 with Codex (${codexHome()})` : "  - skip Codex: its CLI is not on PATH");
+  if (f.antigravity || saved.clients?.antigravity) log(executable("agy") ? `  - install the COM8 plugin in Antigravity CLI (${antigravityStore()})` : "  - skip Antigravity CLI: agy is not on PATH");
   log(!f.noService && (f.service || saved.service) ? "  - refresh the installed daemon service" : "  - leave the daemon service unchanged");
-  log("Preview without changes: com8 setup --dry-run. Choose clients with --claude, --codex or --no-clients, or run com8 setup in a terminal for guided setup.");
+  log("Preview without changes: com8 setup --dry-run. Choose clients with --claude, --codex, --antigravity or --no-clients, or run com8 setup in a terminal for guided setup.");
 }
 
 export async function runSetup(argv, { narratePlan = false } = {}) {
   const f = parseFlags(argv);
   if (!f.uninstall && f.claude) assertManagedPath(settingsPath());
   if (!f.uninstall && f.codex) assertManagedPath(path.join(codexHome(), "config.toml"));
+  if (!f.uninstall && f.antigravity) assertManagedPath(antigravityStore());
   if (narratePlan && !f.dryRun && !f.uninstall) showDefaultPlan(f);
   if (f.dryRun) {
     if (f.uninstall) {
@@ -474,10 +483,12 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       if (!f.selective) await uninstallService(saved.service, true);
     } else {
       stabilize(true);
-      const integration = (f.claude || f.codex) ? buildIntegration(pkgDir, { dry: true }) : null;
+      const saved = readJson(ledgerPath());
+      const antigravity = f.antigravity || (!f.noClients && !!saved.clients?.antigravity);
+      const integration = (f.claude || f.codex || antigravity) ? buildIntegration(pkgDir, { dry: true }) : null;
       if (f.claude) claudeInstall(true, integration);
       if (f.codex) await codexInstall(true, integration);
-      const saved = readJson(ledgerPath());
+      if (antigravity) antigravityPlan(integration, saved.clients?.antigravity, { named: f.antigravity, log });
       if (!f.noService && (f.service || saved.service)) await installService(true, undefined, saved.service, { inherit: f.serviceInherit });
     }
     return;
@@ -492,6 +503,19 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       }
       if (f.codex && saved.clients.codex && await codexUninstall(false, saved.clients.codex)) {
         delete saved.clients.codex; writeJson(ledgerPath(), saved);
+      }
+      // Named, or part of a full uninstall; --no-clients leaves every client alone. Its record changes in `saved` only
+      // once the ledger holds the change: when a write fails, the rest of the uninstall goes on from the record the
+      // ledger still holds, and a later write keeps it.
+      const recordAntigravity = (record) => {
+        const next = { ...saved, clients: { ...saved.clients } };
+        if (record) next.clients.antigravity = record; else delete next.clients.antigravity;
+        writeJson(ledgerPath(), next);
+        if (record) saved.clients.antigravity = record; else delete saved.clients.antigravity;
+      };
+      if ((f.antigravity || (!f.selective && !f.noClients)) && saved.clients.antigravity &&
+          antigravityUninstall(saved.clients.antigravity, { named: f.antigravity, log, integrations: saved.integrations, save: recordAntigravity })) {
+        delete saved.clients.antigravity; writeJson(ledgerPath(), saved);
       }
       if (!f.selective && await uninstallService(saved.service)) { delete saved.service; writeJson(ledgerPath(), saved); }
       // An uninstalled machine must not keep polling a hub or delivering messages.
@@ -556,13 +580,22 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
     if (claudeBefore) checkClaudeOwnership(saved.clients.claude, claudeBefore);
     const codexBefore = f.codex ? await snapshotCodex() : null;
     if (f.codex && codexBefore) checkCodexOwnership(saved.clients.codex, codexBefore);
+    // The client keeps a copy of the plugin, so a copy that is owned follows every setup and update. Null when
+    // the client is left alone in this run: not asked for, its CLI missing, or, when it was not named, changed.
+    // Its record is written as the client changes, not only at the end: `saved` is what the ledger holds until then.
+    const saveAntigravity = (record) => {
+      if (record) saved.clients.antigravity = record; else delete saved.clients.antigravity;
+      writeJson(ledgerPath(), saved);
+    };
+    const antigravity = f.antigravity || (!f.noClients && !!saved.clients.antigravity)
+      ? antigravityRun(saved.clients.antigravity, { named: f.antigravity, log, save: saveAntigravity, integrations: saved.integrations }) : null;
     const dest = stabilize(false);
     // Completed staging is owned even if activation later fails. Keep it
     // inspectable and purgeable without claiming it is the active release.
     saved.releases = [...new Set([...saved.releases, dest])];
     writeJson(ledgerPath(), saved);
     const next = structuredClone(saved);
-    const integration = (f.claude || f.codex) ? buildIntegration(dest) : saved.integration;
+    const integration = (f.claude || f.codex || antigravity) ? buildIntegration(dest) : saved.integration;
     if (integration && !saved.integrations.some((item) => item.root === integration.root)) {
       saved.integrations.push(integration);
       writeJson(ledgerPath(), saved);
@@ -599,6 +632,11 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
           next.clients.codex.ownedSettings = await readCodexSettings();
         }
       }
+      if (antigravity) {
+        // What was there before the first setup is recorded once and put back by uninstall.
+        const held = antigravity.install(integration);
+        if (held) next.clients.antigravity = held; else delete next.clients.antigravity;
+      }
       mkdirSync(bins, { recursive: true });
       for (const file of linksBefore.keys()) {
         rmSync(file, { force: true });
@@ -617,6 +655,8 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
         if (!next.integrations.some((item) => item.root === integration.root)) next.integrations.push(integration);
       }
       writeJson(ledgerPath(), next);
+      // The ledger is saved: this run's copy of what the client held is not needed, unless it is the original's.
+      antigravity?.settle(next.clients.antigravity);
       log(`current -> ${dest}`);
       log(`CLI: ${path.join(bins, "com8")} (add ${bins} to PATH if needed)`);
       log(serviceChanged ? "durable daemon service installed" : "daemon service unchanged; use com8 start or com8 setup --service when needed");
@@ -640,6 +680,8 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
         writeSettings(now, false, "restore plugin settings after failed activation");
       }
       if (codexChanged) recoveryFailures.push(...await restoreCodex(codexBefore));
+      // The ledger on disk is `saved`: the new one was never written. The step records what it leaves there.
+      if (antigravity) recoveryFailures.push(...antigravity.recover());
       if (!recoveryFailures.length && integration?.created && !saved.integrations.some((item) => item.root === integration.root)) removeIntegration(integration);
       throw new Error(`Activation failed; previous payload restored. ${error.message}${recoveryFailures.length ? " Client registry recovery needs attention: " + recoveryFailures.join("; ") : ""}`);
     }
@@ -670,8 +712,29 @@ export async function runRollback(argv = []) {
       checkCodexOwnership(saved.clients.codex, codexBefore);
     }
     const integration = Object.keys(saved.clients || {}).length ? buildIntegration(saved.previous) : null;
-    let codexChanged = false, claudeChanged = false;
+    // A release from before Antigravity CLI was supported has no plugin for it, and its code could never clear the
+    // record: the record ends with this rollback. Otherwise the owned copy follows the release. A rollback cannot
+    // name a client, so neither ever stops it.
+    const antigravityRecord = saved.clients?.antigravity;
+    const leaving = !!antigravityRecord && !antigravityShipped(integration);
+    // The ledger on disk keeps the record from before the rollback until the rollback is written; only the client's
+    // entry there is rewritten as the client changes.
+    const saveAntigravity = (record) => {
+      const disk = readJson(ledgerPath());
+      disk.clients ||= {};
+      if (record) disk.clients.antigravity = record; else delete disk.clients.antigravity;
+      writeJson(ledgerPath(), disk);
+    };
+    const antigravity = antigravityRecord && !leaving
+      ? antigravityRun(antigravityRecord, { named: false, log, save: saveAntigravity, integrations: saved.integrations }) : null;
+    let codexChanged = false, claudeChanged = false, left = null;
     try {
+      // The release being restored does not know this client and could not finish its record, so the client is changed
+      // while the current release, which can, is still the one `com8` runs: a rollback cut off in this step leaves it so.
+      if (leaving) {
+        left = antigravityLeave(antigravityRecord, { log, save: saveAntigravity, integrations: saved.integrations });
+        delete saved.clients.antigravity;
+      }
       switchCurrent(saved.previous);
       if (saved.clients?.claude) {
         claudeChanged = true;
@@ -684,6 +747,10 @@ export async function runRollback(argv = []) {
         saved.clients.codex.marketRoot = integration.root;
         saved.clients.codex.ownedSettings = await readCodexSettings();
       }
+      if (antigravity) {
+        const held = antigravity.install(integration);
+        if (held) saved.clients.antigravity = held; else delete saved.clients.antigravity;
+      }
       if (saved.service) saved.service = await installService(false, () => switchCurrent(from), saved.service);
       saved.current = saved.previous; saved.previous = from;
       if (integration) {
@@ -691,6 +758,9 @@ export async function runRollback(argv = []) {
         if (!saved.integrations.some((item) => item.root === integration.root)) saved.integrations.push(integration);
       }
       writeJson(ledgerPath(), saved);
+      // Only now that the ledger no longer needs them.
+      left?.settle(null);
+      antigravity?.settle(saved.clients?.antigravity);
       log(`rolled back to ${saved.current}; runtime state preserved`);
       if (legacy) log(`legacy Communicate ${priorPackage.version} restored; it has no combined com8 entry point. Use the retained new archive's bin/com8 for doctor, update, rollback or uninstall.`);
     } catch (error) {
@@ -705,6 +775,8 @@ export async function runRollback(argv = []) {
         writeSettings(now, false, "restore client settings after failed rollback");
       }
       if (codexChanged) failures.push(...await restoreCodex(codexBefore));
+      // The ledger on disk is still the one from before the rollback; each step records what it leaves there.
+      for (const step of [left, antigravity]) if (step) failures.push(...step.recover());
       if (!failures.length && integration?.created) removeIntegration(integration);
       throw new Error(`Rollback activation failed; original payload restored: ${error.message}${failures.length ? "; client registry recovery needs attention: " + failures.join("; ") : ""}`);
     }
@@ -755,6 +827,8 @@ export async function runDoctor() {
     } catch { rows.push(["codex plugin", "unknown (installed/enabled inspection unsupported or failed)"]); }
     rows.push(["codex marketplace", codexMarketplace()?.root || "not registered/unknown"]);
   } else rows.push(["codex plugin", "codex CLI not found"]);
+  const agyRecord = readJson(ledgerPath()).clients?.antigravity;
+  if (executable("agy") || agyRecord) rows.push(["antigravity plugin", antigravityStatus(agyRecord)]);
   if (executable("claude")) {
     const r = spawnSync("claude", ["plugin", "list", "--json"], { encoding: "utf8", timeout: 10000 });
     try { rows.push(["Claude cached version", JSON.parse(r.stdout).find((p) => p.id === PLUGIN_ID)?.version || "not installed"]); } catch {}

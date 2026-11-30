@@ -12,14 +12,15 @@ fail() { echo "  FAIL $*"; fails=$((fails+1)); }
 
 echo "1) manifest + skill lint"
 for f in plugins/.claude-plugin/marketplace.json plugins/communicate/.claude-plugin/plugin.json \
-         plugins/communicate/.codex-plugin/plugin.json .agents/plugins/marketplace.json; do
+         plugins/communicate/.codex-plugin/plugin.json plugins/communicate/.antigravity-plugin/plugin.json \
+         .agents/plugins/marketplace.json; do
   jq -e '.name=="communicate"' "$ROOT/$f" >/dev/null 2>&1 && ok "$f" || fail "$f invalid"
 done
 python3 - "$ROOT" <<'PY' && ok "package and plugin release versions agree" || fail "release version mismatch"
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 version = json.loads((root / "packages/communicate/package.json").read_text())["version"]
-for name in (".claude-plugin", ".codex-plugin"):
+for name in (".claude-plugin", ".codex-plugin", ".antigravity-plugin"):
     plugin = json.loads((root / "plugins/communicate" / name / "plugin.json").read_text())
     assert plugin["version"].split("+", 1)[0] == version, name
 market = json.loads((root / "plugins/.claude-plugin/marketplace.json").read_text())

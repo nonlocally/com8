@@ -77,7 +77,7 @@ try {
   const metadata = JSON.parse(fs.readFileSync(path.join(next, "package.json")));
   metadata.version = "0.3.1-fixture";
   fs.writeFileSync(path.join(next, "package.json"), JSON.stringify(metadata));
-  for (const kind of [".claude-plugin", ".codex-plugin"]) {
+  for (const kind of [".claude-plugin", ".codex-plugin", ".antigravity-plugin"]) {
     const p = path.join(next, "vendor/plugins/communicate", kind, "plugin.json");
     const plugin = JSON.parse(fs.readFileSync(p)); plugin.version = metadata.version;
     fs.writeFileSync(p, JSON.stringify(plugin));

@@ -74,8 +74,10 @@ export function buildIntegration(sourceRoot, { dry = false } = {}) {
   try {
     for (const folder of ['plugins', '.agents']) fs.cpSync(path.join(source, folder), path.join(temp, folder), { recursive: true });
     const plugin = path.join(temp, 'plugins/communicate');
-    for (const kind of ['.claude-plugin', '.codex-plugin']) {
+    for (const kind of ['.claude-plugin', '.codex-plugin', '.antigravity-plugin']) {
       const file = path.join(plugin, kind, 'plugin.json');
+      // A retained release from before Antigravity CLI was supported has no such manifest; a rollback projects it.
+      if (kind === '.antigravity-plugin' && !fs.existsSync(file)) continue;
       const contents = JSON.parse(fs.readFileSync(file)); contents.version = pluginVersion;
       fs.writeFileSync(file, JSON.stringify(contents, null, 2) + '\n');
     }
@@ -83,6 +85,13 @@ export function buildIntegration(sourceRoot, { dry = false } = {}) {
     mcp.mcpServers.communicate = { type: 'stdio', command: node,
       args: [absolute(path.join(currentLink(), 'src/cli.mjs')), 'serve'], env: environment };
     fs.writeFileSync(path.join(plugin, '.mcp.json'), JSON.stringify(mcp, null, 2) + '\n');
+    // Antigravity CLI's descriptor starts the same installed release; its own settings for the server are kept.
+    if (fs.existsSync(path.join(plugin, 'mcp_config.json'))) {
+      const agy = JSON.parse(fs.readFileSync(path.join(plugin, 'mcp_config.json')));
+      const { command, args, env } = mcp.mcpServers.communicate;
+      Object.assign(agy.mcpServers.communicate, { command, args, env });
+      fs.writeFileSync(path.join(plugin, 'mcp_config.json'), JSON.stringify(agy, null, 2) + '\n');
+    }
     const exported = Object.entries(environment).map(([key, value]) => `export ${key}=${shell(value)}`).join('\n');
     fs.writeFileSync(path.join(plugin, 'bin/communicate'), `#!/usr/bin/env bash\nset -euo pipefail\n${exported}\nexec ${shell(absolute(path.join(currentLink(), 'vendor/bin/communicate')))} "$@"\n`, { mode: 0o755 });
     fs.writeFileSync(path.join(plugin, 'bin/communicate-mcp'), `#!/usr/bin/env bash\nset -euo pipefail\n${exported}\nexec ${shell(node)} ${shell(absolute(path.join(currentLink(), 'src/cli.mjs')))} serve\n`, { mode: 0o755 });

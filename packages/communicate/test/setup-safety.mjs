@@ -38,10 +38,16 @@ if sys.argv[1:] == ["queue", "--help"]:
 raise SystemExit("fixture codex only answers queue --help")
 `;
 
-const onPath = (name) => process.env.PATH.split(path.delimiter).map((dir) => path.join(dir, name)).find((file) => {
+const onPath = (name, PATH = process.env.PATH) => PATH.split(path.delimiter).map((dir) => path.join(dir, name)).find((file) => {
   try { fs.accessSync(file, fs.constants.X_OK); return true; } catch { return false; }
 });
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+// A process is the one the test started only while its pid has the same start time and command. The system can
+// hand a pid to another process once ours has stopped, and that process must never be signalled.
+const identity = (pid) => {
+  const result = spawnSync("ps", ["-o", "lstart=,command=", "-p", String(pid)], { encoding: "utf8" });
+  return result.status === 0 ? result.stdout.trim() : "";
+};
 const gone = async (pid) => {
   for (let i = 0; i < 60; i++) {
     if (!alive(pid)) return true;
@@ -49,6 +55,24 @@ const gone = async (pid) => {
   }
   return false;
 };
+
+// The system's tools for every case's PATH, without a provider CLI installed among them. On Linux, `npm install -g`
+// can put codex in /usr/bin, where the installer would find it and run it against the case's home. The first case
+// builds it, inside the test's cleanup.
+const PROVIDER_CLIS = ["claude", "codex"];
+const systemBin = path.join(temp, "system-bin");
+function systemTools() {
+  if (fs.existsSync(systemBin)) return systemBin;
+  fs.mkdirSync(systemBin);
+  for (const dir of ["/usr/bin", "/bin"]) {
+    for (const name of fs.readdirSync(dir)) {
+      const link = path.join(systemBin, name);
+      if (PROVIDER_CLIS.includes(name) || fs.lstatSync(link, { throwIfNoEntry: false })) continue;
+      fs.symlinkSync(path.join(dir, name), link);
+    }
+  }
+  return systemBin;
+}
 
 function sandbox(name) {
   const home = path.join(temp, name), bin = path.join(home, "bin");
@@ -58,11 +82,17 @@ function sandbox(name) {
   fs.symlinkSync(process.execPath, path.join(bin, "node"));
   for (const tool of ["python3", "bash"]) fs.symlinkSync(onPath(tool), path.join(bin, tool));
   fs.writeFileSync(path.join(bin, "claude"), FAKE_CLAUDE, { mode: 0o755 });
-  const env = { HOME: home, PATH: [bin, "/usr/bin", "/bin"].join(path.delimiter), TMPDIR: os.tmpdir(),
+  // The bus asks tailscale for this device's names. A stand-in that knows none answers, as on a machine without
+  // Tailscale, and writes down each call beside itself. The bus runs the installed app by its full path only when
+  // no tailscale is on the PATH.
+  fs.writeFileSync(path.join(bin, "tailscale"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.calls\"\nexit 1\n", { mode: 0o755 });
+  const env = { HOME: home, PATH: [bin, systemTools()].join(path.delimiter), TMPDIR: os.tmpdir(),
     COMMUNICATE_DATA: path.join(home, "data"), COMM_STATE: path.join(home, "state"),
     CLAUDE_CONFIG_DIR: path.join(home, ".claude"), XDG_CONFIG_HOME: path.join(home, ".config"),
     XDG_RUNTIME_DIR: path.join(home, "runtime"), COM8_SOCK_DIR: path.join(home, "sockets"),
     COM8_SESSIONS_DIR: path.join(home, "sessions"), COMM_BUS_PORT: "0" };
+  assert.equal(onPath("codex", env.PATH), undefined, "a codex on this case's PATH would be found and run by the installer");
+  assert.equal(onPath("tailscale", env.PATH), path.join(bin, "tailscale"), "this case's PATH would reach a tailscale other than its stand-in");
   const run = (args, ok = true) => {
     const result = spawnSync(process.execPath, [com8, ...args], { env, encoding: "utf8", timeout: 90000 });
     assert.equal(result.status === 0, ok, `com8 ${args.join(" ")}\n${result.stdout}${result.stderr}`);
@@ -84,15 +114,29 @@ try {
     const bus = (...args) => {
       const result = spawnSync(cli, ["bus", ...args], { env: box.env, encoding: "utf8", timeout: 60000 });
       assert.equal(result.status, 0, `bus ${args.join(" ")}\n${result.stdout}${result.stderr}`);
+      return result.stdout;
     };
     const record = { env: box.env, cli, pids: [] };
     fixtureBuses.push(record);
     bus("--hub", "local", "create", "photonics");
-    bus("--hub", "local", "register", "self", "--bus", "photonics", "--kind", "codex", "--session", thread);
+    const tailscaleCalls = () => {
+      const file = path.join(box.bin, "tailscale.calls");
+      return fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean) : [];
+    };
+    const callsBefore = tailscaleCalls().length;
+    const registered = JSON.parse(bus("--hub", "local", "register", "self", "--bus", "photonics", "--kind", "codex", "--session", thread));
+    assert(tailscaleCalls().slice(callsBefore).includes("status --json"),
+      "the registration never asked this case's tailscale stand-in, so another tailscale may have answered");
+    // The stand-in knows no names, so a name in the registration came from another tailscale.
+    assert(registered.device_metadata, "the registration returned no device details to check");
+    assert.deepEqual(Object.keys(registered.device_metadata).filter((key) => key.startsWith("tailscale_")), [],
+      "the registration recorded Tailscale names that this case's stand-in does not know");
     const worker = JSON.parse(fs.readFileSync(path.join(box.busDir, "worker.json"))).pid;
     const broker = JSON.parse(fs.readFileSync(path.join(box.busDir, "server.json"))).pid;
-    record.pids.push(worker, broker);
+    record.pids.push(...[worker, broker].map((pid) => ({ pid, identity: identity(pid) })));
     assert(alive(worker) && alive(broker), "fixture bus did not start");
+    assert(record.pids.every((entry) => entry.identity),
+      "ps could not read the bus processes' start time and command, so the cleanup could not tell them from reused pids");
 
     const preview = box.run(["uninstall", "--dry-run"]);
     assert.match(preview.stdout, /would stop the bus worker/, "dry-run did not preview stopping the bus");
@@ -173,7 +217,9 @@ try {
 } finally {
   for (const { env, cli, pids } of fixtureBuses) {
     spawnSync(cli, ["bus", "stop"], { env, encoding: "utf8", timeout: 15000 });
-    for (const pid of pids) if (alive(pid)) process.kill(pid, "SIGTERM");
+    for (const { pid, identity: started } of pids) {
+      if (started && identity(pid) === started) { try { process.kill(pid, "SIGTERM"); } catch {} }
+    }
   }
   fs.rmSync(temp, { recursive: true, force: true });
 }
