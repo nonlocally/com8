@@ -14,6 +14,9 @@ const pkg = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const cli = path.join(pkg, "src/com8.mjs"), real = process.argv.includes("--real-client");
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "com8-codex-restoration-"));
 const originalEnv = { ...process.env };
+// The environment is changed in place. Node 26 starts a child that is given no `env` with the process's own
+// environment, which an assigned `process.env` no longer reaches.
+const setEnv = (values) => { for (const key of Object.keys(process.env)) delete process.env[key]; Object.assign(process.env, values); };
 const ID = "communicate@communicate";
 const custom = { enabled: false, mcp_servers: { communicate: { tools: { bus_send: { approval_mode: "prompt" } } } } };
 
@@ -79,7 +82,7 @@ async function state() {
 }
 function fixture(name, { createCodexHome = true } = {}) {
   const home = path.join(temp, name); fs.mkdirSync(home, { mode: 0o700 });
-  process.env = Object.fromEntries(Object.entries(originalEnv).filter(([key]) => !/^(CODEX_|COMM|COM8|ANU|CLAUDE|XDG|OPENAI)/.test(key) && !["TMUX", "TMUX_PANE"].includes(key)));
+  setEnv(Object.fromEntries(Object.entries(originalEnv).filter(([key]) => !/^(CODEX_|COMM|COM8|ANU|CLAUDE|XDG|OPENAI)/.test(key) && !["TMUX", "TMUX_PANE"].includes(key))));
   Object.assign(process.env, { HOME: home, CODEX_HOME: path.join(home, ".codex"), CLAUDE_CONFIG_DIR: path.join(home, ".claude"),
     COMMUNICATE_DATA: path.join(home, "data"), COMM_STATE: path.join(home, "state"), COM8_SOCK_DIR: path.join(home, "sockets"), COMM_BUS_PORT: "0" });
   if (createCodexHome) fs.mkdirSync(process.env.CODEX_HOME, { mode: 0o700 });
@@ -197,4 +200,4 @@ try {
     }
   }
   console.log(`PASS (${real ? "actual unauthenticated Codex CLI" : "isolated fake client"}): fresh explicit client home, dry-run/doctor read-only, existing modes and symlinks, original installed/enabled/settings restoration, first-original lineage, upgrade/rollback, changed-user-settings refusal, doctor state${real ? "" : ", activation/API failure recovery and process cleanup"}`);
-} finally { process.env = originalEnv; fs.rmSync(temp, { recursive: true, force: true }); }
+} finally { setEnv(originalEnv); fs.rmSync(temp, { recursive: true, force: true }); }
