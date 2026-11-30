@@ -5374,6 +5374,24 @@ def _printable(text, stream):
         return text.encode("ascii", "backslashreplace").decode("ascii")
 
 
+def _say(text):
+    """Write `text` to standard error, and never fail: a pull that has printed
+    its mail goes on to acknowledge it whatever has become of standard error,
+    closed or with its reader gone. After a failure standard error is the
+    null device, so that the interpreter does not fail on it as it exits."""
+    try:
+        sys.stderr.write(text)
+        sys.stderr.flush()
+    except (AttributeError, OSError, ValueError):
+        try:
+            null = os.open(os.devnull, os.O_WRONLY)
+            if null != 2:
+                os.dup2(null, 2)
+                os.close(null)
+        except OSError:
+            pass
+
+
 def _wait_args(args, pull):
     """The (name, timeout) of a `wait` command line, or None when it is not one.
 
@@ -5421,7 +5439,7 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
         if as_json:
             print(json.dumps(reply))
         else:
-            sys.stderr.write((reply.get("err") or "timeout") + "\n")
+            _say((reply.get("err") or "timeout") + "\n")
         return code
 
     req = {"op": "wait", "name": name, "timeout": to, "unread": True}
@@ -5506,18 +5524,15 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
             except (AttributeError, OSError, ValueError):
                 pass
             if not gone:
-                try:
-                    sys.stderr.write("the mail could not be printed (%s): it is not acknowledged, "
-                                     "and the next pull hands it over again\n" % e)
-                    sys.stderr.flush()
-                except (AttributeError, OSError, ValueError):
-                    pass
+                _say("the mail could not be printed (%s): it is not acknowledged, "
+                     "and the next pull hands it over again\n" % e)
             return 1
         if not as_json:
+            # Said on the way to the acknowledgement, and unable to stop it.
             if reply.get("note"):
-                sys.stderr.write(reply["note"] + "\n")
+                _say(reply["note"] + "\n")
             if reply.get("more"):
-                sys.stderr.write("%d more unread; pull again\n" % reply["more"])
+                _say("%d more unread; pull again\n" % reply["more"])
         passed_on = True
         if ack_on_stdin:
             said, end = b"", time.monotonic() + 8.0

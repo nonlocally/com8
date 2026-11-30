@@ -1327,6 +1327,27 @@ class PullTest(unittest.TestCase):
         self.assertEqual(self.undelivered(), 1)
         self.assertEqual(self.pull(), ["one"])
 
+    def test_a_pull_whose_stderr_is_closed_or_has_no_reader_still_acknowledges_what_it_printed(self):
+        # More than one answer holds, so each pull says on stderr how many messages are left.
+        for number in range(202):
+            self.send_long("message %d" % number)
+        pull = [COMM, "com8", "wait", "reader", "--unread", "--timeout", "5"]
+        for how, left in (("closed", 102), ("with no reader", 2)):
+            with self.subTest(stderr=how):
+                if how == "closed":
+                    proc = subprocess.run(["bash", "-c", 'exec "$@" 2>&-', "bash", *pull], env=self.env,
+                                          stdout=subprocess.PIPE, text=True, timeout=40)
+                else:
+                    reading, writing = os.pipe()
+                    os.close(reading)  # nobody reads what it says
+                    try:
+                        proc = subprocess.run(pull, env=self.env, stdout=subprocess.PIPE, stderr=writing, text=True,
+                                              timeout=40)
+                    finally:
+                        os.close(writing)
+                self.assertEqual((proc.returncode, len(proc.stdout.splitlines())), (0, 100))
+                self.assertEqual(self.undelivered(), left)
+
     # -- a plain wait is the one it was --
 
     def test_a_plain_wait_takes_the_timeouts_it_always_took(self):
