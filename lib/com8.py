@@ -1608,6 +1608,16 @@ class Com8:
             # move to carry.
             with self.mail_mu:
                 cursor = self._read_cursor(name) if os.path.isfile(self.cursor_path(name)) else None
+                if cursor is not None:
+                    # With this record the older mail counts as delivered: a
+                    # notice of it that was still open is not carried, and is
+                    # not to be given here either if the name comes back.
+                    # Without a record the count stays, as the record a first
+                    # look would make.
+                    try:
+                        os.unlink(self.earlier_path(name))
+                    except OSError:
+                        pass
         finally:
             lk.release()
         self.log("departed:", name, "-> proxy home", device)
