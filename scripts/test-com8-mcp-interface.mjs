@@ -144,7 +144,9 @@ try {
   // A daemon started before the pull existed, as one an upgrade left running: it takes a pull for a plain wait and
   // answers with the mail that arrived meanwhile, with no `more`. This stand-in answers so at once, and any other
   // request with ok.
-  const staleState = path.join(temp, "stale-state");
+  // A short folder name: the socket path below must stay under the 104 bytes a Unix socket allows, also in
+  // macOS's per-user temporary folder.
+  const staleState = path.join(temp, "old");
   mkdirSync(path.join(staleState, "com8"), { recursive: true });
   const staleRequests = [];
   const staleDaemon = net.createServer((socket) => {
@@ -252,7 +254,7 @@ try {
   spawnSync(cli, ["com8", "stop"], { env, encoding: "utf8", timeout: 15000 });
   const running = () => { try { process.kill(daemon, 0); return true; } catch { return false; } };
   for (let waited = 0; daemon > 0 && running() && waited < 15000; waited += 100) await pause(100);
-  if (daemon > 0 && running()) process.kill(daemon, "SIGKILL");
+  if (daemon > 0 && running()) { try { process.kill(daemon, "SIGKILL"); } catch { /* it has just gone */ } }
   const tmux = spawnSync("tmux", ["-L", env.COM8_TMUX_SOCKET, "kill-server"], { env, encoding: "utf8", timeout: 5000 });
   // A tmux server that has ended leaves its socket file behind; this test's own goes once its server has.
   if (tmux.status === 0 || /no server running/.test(tmux.stderr || "")) {
