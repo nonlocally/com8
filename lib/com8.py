@@ -5327,6 +5327,18 @@ def _output_has_no_reader():
         return False
 
 
+def _printable(text, stream):
+    """`text` as `stream` can write it, whatever it holds: a character that
+    the stream's encoding cannot carry, such as a lone surrogate or a byte of
+    another encoding that a sender passed on undecoded, becomes its backslash
+    escape."""
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    try:
+        return text.encode(encoding, "backslashreplace").decode(encoding)
+    except (LookupError, UnicodeError):
+        return text.encode("ascii", "backslashreplace").decode("ascii")
+
+
 def _wait_args(args, pull):
     """The (name, timeout) of a `wait` command line, or None when it is not one.
 
@@ -5360,12 +5372,16 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
     """`wait <name> --unread`: print the mail the name has not been given yet,
     and acknowledge it to the daemon only after it has been printed.
 
-    The pull is at-least-once: mail that could not be printed, or that the
-    program reading it could not pass on (--ack-on-stdin: that program writes
-    a line `ok` to this command's input after it has read the mail), is not
-    acknowledged and is handed over again; the command then exits with
-    status 3. The command ends itself, with nothing taken, when nobody is
-    left to read what it prints."""
+    The pull is at-least-once: the next pull hands over again the mail that
+    was not acknowledged. Mail that could not be printed is not acknowledged;
+    the command exits with status 1, and says why on its standard error unless
+    nobody is left to read what it prints. Nor is mail that the program
+    reading it could not pass on (--ack-on-stdin: that program writes a line
+    `ok` to this command's input after it has read the mail); the command
+    exits with status 3. Without --json a character the output cannot carry
+    is printed as its backslash escape, so that no message fails every pull.
+    The command ends itself, with nothing taken, when nobody is left to read
+    what it prints."""
     def refused(reply, code=1):
         if as_json:
             print(json.dumps(reply))
@@ -5437,16 +5453,30 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
             if as_json:
                 sys.stdout.write(json.dumps(reply) + "\n")
             else:
-                for m in reply.get("messages", []):
-                    sys.stdout.write("%s: %s\n" % (m.get("from_name") or "?", m.get("text", "")))
+                # A message is printed whatever it holds. One that the output
+                # could not carry would fail every pull, unacknowledged, and
+                # hold back all the mail behind it.
+                sys.stdout.write(_printable("".join(
+                    "%s: %s\n" % (m.get("from_name") or "?", m.get("text", ""))
+                    for m in reply.get("messages", [])), sys.stdout))
             sys.stdout.flush()
-        except (AttributeError, OSError, ValueError):
-            # Nobody read it, so it is not acknowledged. Nothing more can be
-            # printed either: keep the interpreter from failing on that again.
+        except (AttributeError, OSError, ValueError) as e:
+            # Not printed, so not acknowledged. A reader that has gone is how a
+            # caller ends; any other failure is said.
+            gone = isinstance(e, BrokenPipeError) or _output_has_no_reader()
+            # Nothing more can be printed either: keep the interpreter from
+            # failing on that again.
             try:
                 os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
             except (AttributeError, OSError, ValueError):
                 pass
+            if not gone:
+                try:
+                    sys.stderr.write("the mail could not be printed (%s): it is not acknowledged, "
+                                     "and the next pull hands it over again\n" % e)
+                    sys.stderr.flush()
+                except (AttributeError, OSError, ValueError):
+                    pass
             return 1
         if not as_json:
             if reply.get("note"):

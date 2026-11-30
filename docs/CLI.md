@@ -74,6 +74,13 @@ is set aside at that pull and no longer counts as undelivered). An
 acknowledgement says that the calling program has the mail, not that anybody has
 read it.
 
+Without `--json` the command prints each message as `FROM: TEXT`. A character
+the output cannot carry, such as a lone surrogate or a byte of another encoding
+that a sender passed on undecoded, is printed as its backslash escape, for
+example `\ud800`; `--json` prints JSON escapes. A command that cannot print its
+mail exits with status 1 and says why on standard error, unless nobody is left
+to read what it prints.
+
 A program that passes the mail on runs the command with `--ack-on-stdin` and
 writes a line `ok` to its input after it has read the mail; anything written
 before the mail was printed is ignored. Without that line no acknowledgement is

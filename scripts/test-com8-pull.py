@@ -96,6 +96,19 @@ class Keyboard:
         return {"ok": True}
 com8.Com8._seat_drv = lambda self: Keyboard()
 """
+# For a pull run by run_changed_pull: every write to its output fails with the error given here, as when the program
+# reading it went away after the command last looked and before it printed (BrokenPipeError).
+FAILING_OUTPUT = """
+class Failing:
+    encoding = "utf-8"
+    def write(self, text):
+        raise %s
+    def flush(self):
+        pass
+    def fileno(self):
+        return 1
+sys.stdout = Failing()
+"""
 
 
 class PullTest(unittest.TestCase):
@@ -287,6 +300,21 @@ class PullTest(unittest.TestCase):
 
     def lines_in(self, path):
         return len(path.read_text().splitlines()) if path.exists() else 0
+
+    def pull_in_words(self):
+        """What `wait --unread` does without --json: its status, what it prints and what it says on stderr. Its output
+        is strict UTF-8, as a terminal's is; under the C locale Python would pass a byte that is not UTF-8 through."""
+        proc = subprocess.run([COMM, "com8", "wait", "reader", "--unread", "--timeout", "5"],
+                              env=dict(self.env, PYTHONIOENCODING="utf-8"), capture_output=True, text=True, timeout=40)
+        return proc.returncode, proc.stdout, proc.stderr
+
+    def run_changed_pull(self, change):
+        """`wait reader --unread` without --json, run with one of its steps changed."""
+        script = self.temp / "changed-pull.py"
+        script.write_text("import sys\nsys.path.insert(0, %r)\nimport com8\n%s\n"
+                          "sys.argv = [com8.__file__, 'call', 'wait', 'reader', '--unread', '--timeout', '5']\n"
+                          "com8.main()\n" % (str(ROOT / "lib"), change))
+        return subprocess.run([sys.executable, str(script)], env=self.env, capture_output=True, text=True, timeout=40)
 
     def test_mail_that_arrived_before_the_pull_is_handed_over_at_once(self):
         self.send("one")
@@ -1149,6 +1177,45 @@ class PullTest(unittest.TestCase):
         self.assertIsNone(self.control({"op": "premove", "name": "reader"})["cursor"])
         self.send("one")
         self.assertEqual(self.pull(seconds=20), [])  # and its first pull is a first look: nothing is handed over
+
+    # -- a pull in words prints whatever a message holds, and says why when it cannot print --
+
+    def test_a_lone_surrogate_is_printed_as_its_escape_and_the_mail_after_it_flows(self):
+        self.send_long("\ud800 hello")  # as a raw send to the control socket, or a peer's, can store it
+        self.assertEqual(self.pull_in_words(), (0, "writer: \\ud800 hello\n", ""))
+        self.assertEqual(self.undelivered(), 0)
+        self.send("after it")
+        self.assertEqual(self.pull_in_words(), (0, "writer: after it\n", ""))
+
+    def test_latin_1_bytes_given_to_send_are_printed_as_escapes_and_the_mail_after_them_flows(self):
+        # Bytes that are not UTF-8 arrive as the surrogates that stand for them.
+        sent = subprocess.run([COMM, "com8", "send", "reader", b"caf\xe9", "--from", "writer"], env=self.env,
+                              capture_output=True, timeout=30)
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        self.assertEqual(self.pull_in_words(), (0, "writer: caf\\udce9\n", ""))
+        self.assertEqual(self.undelivered(), 0)
+        self.send("after them")
+        self.assertEqual(self.pull_in_words(), (0, "writer: after them\n", ""))
+
+    def test_a_pull_that_cannot_print_its_mail_says_why_and_takes_nothing(self):
+        self.send("one")
+        unwritable = self.temp / "read-only"
+        unwritable.write_text("")
+        with open(unwritable, "rb") as output:  # an output that refuses every write
+            proc = subprocess.run([COMM, "com8", "wait", "reader", "--unread", "--timeout", "5"], env=self.env,
+                                  stdout=output, stderr=subprocess.PIPE, text=True, timeout=40)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("the mail could not be printed", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(self.undelivered(), 1)
+        self.assertEqual(self.pull(), ["one"])
+
+    def test_a_pull_whose_reader_has_gone_when_it_prints_ends_quietly_and_takes_nothing(self):
+        self.send("one")
+        proc = self.run_changed_pull(FAILING_OUTPUT % "BrokenPipeError(32, 'Broken pipe')")
+        self.assertEqual((proc.returncode, proc.stderr), (1, ""))
+        self.assertEqual(self.undelivered(), 1)
+        self.assertEqual(self.pull(), ["one"])
 
     # -- a plain wait is the one it was --
 
