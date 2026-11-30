@@ -268,7 +268,10 @@ class PullTest(unittest.TestCase):
             conn.settimeout(seconds)
             conn.connect(str(self.temp / "state/com8/com8.sock"))
             conn.sendall((json.dumps(request) + "\n").encode())
-            conn.shutdown(socket.SHUT_WR)
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass  # the daemon may have answered and closed already: macOS then refuses the shutdown
             return self.read_answer(conn, seconds)
 
     def open_pull(self, seconds=60, **more):
@@ -620,6 +623,42 @@ class PullTest(unittest.TestCase):
         self.assertIn("acknowledge", answer["err"])
         self.assertNotIn("messages", answer)
         self.assertEqual(self.undelivered(), 1)
+
+    def test_an_acknowledgement_sent_while_waiting_behind_the_holder_is_refused(self):
+        # A second caller waits behind a holder that stays silent, and acknowledges before it was handed anything.
+        # Once the holder has had PULL_ACK_S it is gone, but the second caller must not take the name on that
+        # account and be handed the mail, let alone count it as delivered.
+        self.send("one")
+        holder = self.open_pull()
+        self.read_answer(holder)  # handed over, and the holder stays silent
+        queued = self.open_pull()
+        time.sleep(0.5)  # it waits behind the holder by now
+        queued.sendall(b'{"ack": true}\n')
+        answer = self.read_answer(queued, seconds=30)
+        self.assertFalse(answer and answer.get("ok"), answer)
+        self.assertIn("nothing to acknowledge", answer["err"])
+        self.assertEqual(self.undelivered(), 1)
+        holder.close()
+        self.assertEqual(self.pull(seconds=30), ["one"])
+        self.assertEqual(self.undelivered(), 0)
+
+    def test_a_caller_that_closes_its_side_while_waiting_behind_the_holder_is_refused(self):
+        # A second caller waits behind a holder that stays silent, and closes its sending side: it could never
+        # acknowledge. Once the holder has had PULL_ACK_S it is gone, but the second caller must not take the name
+        # on that account and be handed mail it cannot acknowledge.
+        self.send("one")
+        holder = self.open_pull()
+        self.read_answer(holder)  # handed over, and the holder stays silent
+        queued = self.open_pull()
+        time.sleep(0.5)  # it waits behind the holder by now
+        queued.shutdown(socket.SHUT_WR)
+        answer = self.read_answer(queued, seconds=30)
+        self.assertFalse(answer and answer.get("ok"), answer)
+        self.assertIn("closed its side", answer["err"])
+        self.assertEqual(self.undelivered(), 1)
+        holder.close()
+        self.assertEqual(self.pull(seconds=30), ["one"])
+        self.assertEqual(self.undelivered(), 0)
 
     def test_a_caller_that_can_no_longer_acknowledge_is_handed_nothing(self):
         mute = self.open_pull()
