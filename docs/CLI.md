@@ -123,15 +123,17 @@ at that moment is let finish first, for up to 45 seconds; if one is still going
 then, the name has not left and the move says so, so it can be tried again.
 With a record, a notice of older mail that was still open is not carried: that
 mail counts as delivered on the new device and is not announced again, there or
-on the device it left if the name comes back. A name moved without a record
-arrives without one. If it already has older mail set aside on the new device,
-what it brings arrives unread and is handed over. Its first pull on the new
-device is a first pull like any other: the mail it brought is announced as older
-mail and not handed over as a whole history, and mail that arrived there
-meanwhile is handed over. If mail had already been delivered to the name on the
-new device, the mail it brings arrives unread and is handed over. A session that
-holds such a name is pushed all of its mail, as before, and mail it was pushed
-is not announced later as older mail.
+on the device it left when a move brings the name back with a record. If the
+move fails after the name has left, the device it left keeps the notice, for the
+name claimed there again. A name moved without a record arrives without one. If
+it already has older mail set aside on the new device, what it brings arrives
+unread and is handed over. Its first pull on the new device is a first pull like
+any other: the mail it brought is announced as older mail and not handed over as
+a whole history, and mail that arrived there meanwhile is handed over. If mail
+had already been delivered to the name on the new device, the mail it brings
+arrives unread and is handed over. A session that holds such a name is pushed
+all of its mail, as before, and mail it was pushed is not announced later as
+older mail.
 
 The daemon refuses a pull for a name not claimed on this device as a local
 identity (a proxy included), for a boxed identity, for one whose seat has the

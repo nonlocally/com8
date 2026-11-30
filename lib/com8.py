@@ -1611,16 +1611,6 @@ class Com8:
             # move to carry.
             with self.mail_mu:
                 cursor = self._read_cursor(name) if os.path.isfile(self.cursor_path(name)) else None
-                if cursor is not None:
-                    # With this record the older mail counts as delivered: a
-                    # notice of it that was still open is not carried, and is
-                    # not to be given here either if the name comes back.
-                    # Without a record the count stays, as the record a first
-                    # look would make.
-                    try:
-                        os.unlink(self.earlier_path(name))
-                    except OSError:
-                        pass
         finally:
             lk.release()
         self.log("departed:", name, "-> proxy home", device)
@@ -1642,10 +1632,17 @@ class Com8:
         pull takes it as the older mail of a first pull and announces it; the
         count written here is what `_serve_pull` finishes a first look from.
         Otherwise the record here stands: mail waiting here is not older mail,
-        and what the name brings arrives unread."""
+        and what the name brings arrives unread.
+
+        A name that had left this device, and so is a proxy here, and comes
+        back with a record no longer has the count of older mail it left here:
+        with a record that mail counts as delivered, as it did where the name
+        went. A move that failed after the name left keeps the count, so the
+        name claimed here again is still told of that mail."""
         with self.mu:
-            have = (name in self.identities
-                    and self.identities[name].get("kind") == "local")
+            ent = self.identities.get(name) or {}
+        have = ent.get("kind") == "local"
+        left = ent.get("kind") == "proxy"
         if not have:
             r = self._do_claim(name)
             if not r.get("ok"):
@@ -1722,6 +1719,11 @@ class Com8:
                         pass
                 else:
                     self._write_cursor(name, tcur + len(fresh_del))
+                if left and not unrecorded:
+                    try:
+                        os.unlink(self.earlier_path(name))
+                    except OSError:
+                        pass
                 for e in fresh_del + fresh_und:
                     seen.add(e["msg_id"])
         finally:

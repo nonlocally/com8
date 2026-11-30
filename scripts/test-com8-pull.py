@@ -1272,6 +1272,22 @@ class PullTest(unittest.TestCase):
         self.assertEqual([message["text"] for message in answer["messages"]], ["after the trip"])
         self.assertNotIn("earlier", answer, "older mail the move counted as delivered is announced again")
 
+    def test_a_name_whose_move_fails_after_it_left_is_still_told_of_its_older_mail(self):
+        self.send("old one")
+        self.send("old two")
+        (self.temp / "state/com8/mail/reader/.cursor").unlink()
+        first = self.open_pull()
+        self.assertEqual(self.read_answer(first)["earlier"], 2)
+        first.close()  # not acknowledged: the notice stays open, behind a record of two
+        self.com8("link", "elsewhere", "--sock", str(self.temp / "elsewhere.sock"))
+        self.assertTrue(json.loads(self.com8("depart", "reader", "elsewhere"))["ok"])
+        # The copy of its mailbox, or its arrival on the other device, fails; the name is claimed here again.
+        self.com8("claim", "reader")
+        self.send("after the failed move")
+        answer = self.pull_answer(seconds=20)
+        self.assertEqual([message["text"] for message in answer["messages"]], ["after the failed move"])
+        self.assertEqual(answer.get("earlier"), 2, "the notice of older mail went with a move that failed")
+
     def test_a_name_that_leaves_without_a_record_keeps_its_count_of_older_mail(self):
         self.assertTrue(self.control({"op": "arrive", "name": "reader", "staged": self.staged(), "cursor": None})["ok"])
         self.com8("link", "elsewhere", "--sock", str(self.temp / "elsewhere.sock"))
