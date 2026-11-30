@@ -160,7 +160,9 @@ inbox, such as a name that was sent mail under an earlier release, is not handed
 that older mail at its first pull: `earlier` says how many such messages there
 are, and `com8 inbox NAME` shows them. Keep one such wait running per name: a
 second is refused. A pull is also refused for a name not claimed here and for an
-identity whose mail is pushed to a session, a container or a seat.
+identity whose mail is pushed to a session, a container or a seat. A pull that
+says the daemon predates it took nothing: restart the daemon (`com8 stop`, then
+`com8 start`) and pull again.
 
 Stored, submitted, and replied are different evidence. Messages can persist while
 its execution is absent. A socket write or Codex queue receipt does not prove

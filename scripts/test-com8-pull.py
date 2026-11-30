@@ -1392,6 +1392,87 @@ class PullTest(unittest.TestCase):
                 self.assertNotIn("Traceback", proc.stderr)
 
 
+class PrePullDaemonTest(unittest.TestCase):
+    """The command against a daemon started before the pull existed, as after an upgrade that left it running. That
+    daemon took `wait` with `unread` for a plain wait: it answered with the mail that arrived while it waited, or with
+    a timeout, without `more`, and closed. The stand-in here answers in the same way, and then keeps the connection
+    open for a moment to hear whether the command acknowledges anything."""
+
+    def setUp(self):
+        self.temp = Path(tempfile.mkdtemp(prefix="com8-prepull-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, self.temp, ignore_errors=True)
+        (self.temp / "state/com8").mkdir(parents=True)
+        self.env = dict(os.environ, COMM_STATE=str(self.temp / "state"), COM8_SOCK_DIR=str(self.temp / "socks"),
+                        COM8_SESSIONS_DIR=str(self.temp / "sessions"), COM8_SELF="prepull",
+                        PYTHONDONTWRITEBYTECODE="1")
+        for key in ("CLAUDE_CODE_MESSAGING_SOCKET", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "XDG_STATE_HOME"):
+            self.env.pop(key, None)
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(self.listener.close)
+        self.listener.bind(str(self.temp / "state/com8/com8.sock"))
+        self.listener.listen(1)
+        self.listener.settimeout(30)
+
+    def pull_from(self, answer, *options):
+        """`wait reader --unread` against a daemon that answers `answer`: the command's result, the request it made,
+        and what it said on the connection after the answer."""
+        heard = {"after": b""}
+
+        def daemon():
+            conn, _ = self.listener.accept()
+            with conn:
+                conn.settimeout(10)
+                said = b""
+                while b"\n" not in said:
+                    part = conn.recv(65536)
+                    if not part:
+                        break
+                    said += part
+                heard["request"] = json.loads(said.split(b"\n", 1)[0])
+                conn.sendall((json.dumps(answer) + "\n").encode())
+                conn.settimeout(2)
+                try:
+                    while True:
+                        part = conn.recv(4096)
+                        if not part:
+                            break
+                        heard["after"] += part
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=daemon, daemon=True)
+        thread.start()
+        proc = subprocess.run([COMM, "com8", "wait", "reader", "--unread", "--timeout", "5", *options], env=self.env,
+                              capture_output=True, text=True, timeout=60)
+        thread.join(30)
+        return proc, heard.get("request"), heard["after"]
+
+    def test_a_plain_wait_given_for_a_pull_is_refused_and_nothing_of_it_is_taken(self):
+        plain = {"ok": True, "name": "reader", "messages": [{"msg_id": "m1", "from_name": "writer",
+                                                             "text": "arrived during a plain wait"}]}
+        timeout = {"ok": False, "err": "timeout", "name": "reader"}
+        for answer in (plain, timeout):
+            for options in (("--json",), ()):
+                with self.subTest(answer=answer.get("err", "mail"), options=options):
+                    proc, request, after = self.pull_from(answer, *options)
+                    self.assertIs(request["unread"], True)
+                    said = proc.stdout + proc.stderr
+                    self.assertEqual(proc.returncode, 2, said)
+                    self.assertIn("predates the pull", said)
+                    self.assertIn("com8 stop", said)
+                    self.assertNotIn("arrived during a plain wait", said)
+                    self.assertEqual(after, b"", "the command acknowledged mail from a plain wait")
+
+    def test_an_answer_that_says_how_much_is_left_is_taken_for_a_pull(self):
+        # The control: an answer as this release gives it is printed and acknowledged, which the stand-in hears.
+        pulled = {"ok": True, "name": "reader", "messages": [{"msg_id": "m1", "from_name": "writer", "text": "pulled"}],
+                  "more": 0}
+        proc, request, after = self.pull_from(pulled, "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([message["text"] for message in json.loads(proc.stdout)["messages"]], ["pulled"])
+        self.assertEqual(after.strip(), b'{"ack": true}')
+
+
 class Trickle:
     """A caller's connection for `_acknowledged`, with a clock of its own: every read hands over the next byte
     of `said`, or an `x` when that has run out, and takes `step` seconds of that clock. Nothing here waits."""

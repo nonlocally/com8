@@ -1476,7 +1476,10 @@ class Com8:
                     return answer(taken)
                 remaining = deadline - now
                 if remaining <= 0:
-                    return answer({"ok": False, "err": "timeout", "name": name} if mine else taken)
+                    # `more` as in every answer that hands mail over: it tells
+                    # the command that a pull was served. A daemon from before
+                    # the pull answers a plain wait, which carries none.
+                    return answer({"ok": False, "err": "timeout", "name": name, "more": 0} if mine else taken)
                 if not write(b" "):
                     return False
                 with self.mail_cv:
@@ -5431,8 +5434,10 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
     nobody is left to read what it prints. Nor is mail that the program
     reading it could not pass on (--ack-on-stdin: that program writes a line
     `ok` to this command's input after it has read the mail); the command
-    exits with status 3. Without --json a character the output cannot carry
-    is printed as its backslash escape, so that no message fails every pull.
+    exits with status 3. A daemon started before the pull existed answers a
+    plain wait: the command prints and acknowledges nothing of it, and exits
+    with status 2. Without --json a character the output cannot carry is
+    printed as its backslash escape, so that no message fails every pull.
     The command ends itself, with nothing taken, when nobody is left to read
     what it prints."""
     def refused(reply, code=1):
@@ -5492,6 +5497,16 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
         if not isinstance(reply, dict):
             return refused({"ok": False, "name": name, "err": "unparseable reply from com8: %s"
                                                               % line[:200].decode("utf-8", "replace")})
+        if "more" not in reply and (reply.get("ok") or reply.get("err") == "timeout"):
+            # A daemon that serves a pull says in `more` how much is left, in
+            # every answer that hands mail over and in a timeout. One that
+            # does not was started before the pull existed and answered a
+            # plain wait: it took nothing and counts nothing as delivered, so
+            # nothing is printed or acknowledged.
+            return refused({"ok": False, "name": name,
+                            "err": "the com8 daemon running here predates the pull of unread mail and answered a "
+                                   "plain wait, so nothing was handed over or taken; restart it (com8 stop, then "
+                                   "com8 start) and pull again"}, 2)
         if not reply.get("ok"):
             return refused(reply)
         if ack_on_stdin:
@@ -5610,7 +5625,9 @@ def cli_call(argv):
         return 0 if r.get("ok") else 1
     if op == "wait":
         usage = ("usage: communicate com8 wait <name> [--unread [--ack-on-stdin]] [--timeout SEC] [--json]\n"
-                 "  --unread: exit 3 = mail was printed and not acknowledged; it is handed over again\n")
+                 "  --unread: exit 3 = mail was printed and not acknowledged; it is handed over again\n"
+                 "  --unread: exit 2 = no daemon served the pull: none is running, it went away, or it predates\n"
+                 "            the pull and must be restarted\n")
         pull = "--unread" in args
         parsed = _wait_args(args, pull)
         if parsed is None:

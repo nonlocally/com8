@@ -81,6 +81,15 @@ example `\ud800`; `--json` prints JSON escapes. A command that cannot print its
 mail exits with status 1 and says why on standard error, unless nobody is left
 to read what it prints.
 
+An answer that hands mail over says in `more` how many messages are left unread,
+and so does one that times out. A daemon started before this release, which an
+upgrade leaves running until it is restarted, takes a pull for a plain wait and
+answers without `more`. The command then prints and acknowledges nothing of that
+answer, exits with status 2 and says to restart the daemon (`com8 stop`, then
+`com8 start`); through MCP the call fails with the same words. The command can
+tell only once that daemon answers: when new mail arrives, or when the wait
+times out.
+
 A program that passes the mail on runs the command with `--ack-on-stdin` and
 writes a line `ok` to its input within 8 seconds after the mail was printed;
 anything written before the mail was printed is ignored. Without that line in

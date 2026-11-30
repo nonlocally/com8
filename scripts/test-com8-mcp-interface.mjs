@@ -21,9 +21,9 @@ env.COM8_SEAT_SESSION = "owned-fixture";
 for (const key of ["CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
   "CODEX_THREAD_ID", "CODEX_SESSION_ID", "COMMUNICATE_HOME", "COM8_SOCK"]) delete env[key];
 mkdirSync(env.COM8_SESSIONS_DIR);
-// One MCP server and this test's side of its connection.
-function open() {
-  const child = spawn(process.execPath, [entry, "serve"], { env, stdio: ["pipe", "pipe", "pipe"] });
+// One MCP server and this test's side of its connection; `changes` replaces some of its environment.
+function open(changes = {}) {
+  const child = spawn(process.execPath, [entry, "serve"], { env: { ...env, ...changes }, stdio: ["pipe", "pipe", "pipe"] });
   let buffer = "", stderr = "", next = 0;
   const pending = new Map();
   child.stdin.on("error", () => {}); // one of these servers is killed while this test still holds its input
@@ -141,7 +141,27 @@ try {
   const tooLong = await rpc("tools/call", { name: "com8_wait", arguments: { name: "bob", timeout: 601 } });
   assert(tooLong.result.isError && /600/.test(tooLong.result.content[0].text), "a plain wait keeps its bound");
 
-  const other = open(), left = open();
+  // A daemon started before the pull existed, as one an upgrade left running: it takes a pull for a plain wait and
+  // answers with the mail that arrived meanwhile, with no `more`. This stand-in answers so at once, and any other
+  // request with ok.
+  const staleState = path.join(temp, "stale-state");
+  mkdirSync(path.join(staleState, "com8"), { recursive: true });
+  const staleRequests = [];
+  const staleDaemon = net.createServer((socket) => {
+    let said = "", answered = false;
+    socket.on("error", () => {});
+    socket.on("data", (part) => {
+      said += part;
+      if (answered || !said.includes("\n")) return;
+      answered = true;
+      const request = JSON.parse(said.slice(0, said.indexOf("\n")));
+      staleRequests.push(request);
+      socket.end(JSON.stringify(request.op === "wait" ? { ok: true, name: request.name, messages: [
+        { msg_id: "plain-1", from_name: "alice", text: "arrived during a plain wait" }] } : { ok: true }) + "\n");
+    });
+  });
+  await new Promise((resolve) => staleDaemon.listen(path.join(staleState, "com8", "com8.sock"), resolve));
+  const other = open(), left = open(), stale = open({ COMM_STATE: staleState });
   try {
     await other.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "second-fixture", version: "1" } });
     other.notify("notifications/initialized");
@@ -201,8 +221,20 @@ try {
     assert.equal(large.messages.length, 1);
     assert.equal(large.messages[0].text, long, "a long message arrives whole");
     assert.equal(await undelivered("bob"), 0);
+
+    // Against a daemon from before the pull, the call fails and says what to do, and passes nothing on.
+    await stale.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "stale-fixture", version: "1" } });
+    stale.notify("notifications/initialized");
+    await call("com8_claim", { name: "erin" }, { server: stale });
+    const plain = (await stale.rpc("tools/call", { name: "com8_wait", arguments: { name: "erin", unread: true, timeout: 5 } }, 60000)).result;
+    assert(staleRequests.some((request) => request.op === "wait" && request.unread === true), "the stand-in was asked for a pull");
+    assert(plain.isError, "a pull that a daemon answered as a plain wait is not passed on as mail");
+    assert.match(plain.content[0].text, /predates the pull/);
+    assert.match(plain.content[0].text, /restart it/);
+    assert(!plain.content[0].text.includes("arrived during a plain wait"), "mail from a plain wait is passed on");
   } finally {
-    for (const server of [other, left]) {
+    staleDaemon.close();
+    for (const server of [other, left, stale]) {
       server.child.stdin.end();
       server.child.kill();
       for (const { timer } of server.pending.values()) clearTimeout(timer);
