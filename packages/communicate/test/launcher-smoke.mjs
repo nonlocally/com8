@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // A checkout (including paths with spaces) must win over an older npm install.
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, cpSync, realpathSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, cpSync, realpathSync, existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -17,6 +17,9 @@ writeFileSync(path.join(data, "repo-path"), repo + "\n", { mode: 0o600 });
 writeFileSync(path.join(data, "current", "vendor", "bin", "communicate"), "#!/bin/sh\necho stale-install\n", { mode: 0o755 });
 writeFileSync(path.join(temp, "bin", "node"), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n", { mode: 0o755 });
 writeFileSync(path.join(temp, "bin", "npx"), "#!/bin/sh\necho registry-fallback >&2\nexit 99\n", { mode: 0o755 });
+// Codex is no client in this test. A stand-in first on PATH keeps the machine's codex from running: it writes down
+// each call beside itself and refuses it.
+writeFileSync(path.join(temp, "bin", "codex"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.calls\"\necho \"codex is no client in this test\" >&2\nexit 1\n", { mode: 0o755 });
 const env = { ...process.env, HOME: temp, COMMUNICATE_DATA: data, COMM_STATE: path.join(temp, "state"),
   PATH: path.join(temp, "bin") + path.delimiter + process.env.PATH };
 for (const key of ["CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT", "COMMUNICATE_HOME"]) delete env[key];
@@ -76,5 +79,7 @@ try {
   const mismatch = run("com8.mjs", ["status"]);
   if (!mismatch.status || !mismatch.stderr.includes("ownership record"))
     throw new Error("inconsistent active runtime silently fell back");
+  const codexCalls = path.join(temp, "bin", "codex.calls");
+  if (existsSync(codexCalls)) throw new Error("a step ran codex, which this test never registered: " + readFileSync(codexCalls, "utf8").trim());
   console.log("PASS: launcher-smoke — exact checkout detection, extracted archive isolation, active release dispatch, literal arguments and lifecycle routing");
 } finally { rmSync(temp, { recursive: true, force: true }); }

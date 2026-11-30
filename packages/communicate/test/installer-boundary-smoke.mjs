@@ -45,6 +45,28 @@ function run(f, args, success = true) {
   assert.equal(r.status === 0, success, args.join(' ') + '\n' + r.stdout + r.stderr);
   return r;
 }
+// `com8 stop` replies before the daemon exits, and the daemon answers requests until it does. Wait, at most
+// ten seconds, for the fixture's daemon to exit and release its pid file, lock and socket, as
+// scripts/com8_fixture_lifecycle.py does for the core suite.
+function waitForDaemonExit(state, pid, timeoutMs = 10000) {
+  const owned = ['daemon.pid', 'daemon.lock', 'com8.sock'].map((name) => path.join(state, name));
+  const alive = () => {
+    try { process.kill(pid, 0); } catch (error) { if (error.code === 'ESRCH') return false; }
+    // An exited daemon can stay a zombie briefly; it no longer answers or holds its state.
+    const ps = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8', timeout: 1000 });
+    return ps.status === 0 && !ps.stdout.trimStart().startsWith('Z');
+  };
+  const deadline = Date.now() + timeoutMs;
+  while (alive() || owned.some((file) => fs.existsSync(file))) {
+    if (Date.now() >= deadline) {
+      const left = owned.filter((file) => fs.existsSync(file)).map((file) => path.basename(file));
+      const log = path.join(state, 'daemon.log');
+      assert.fail(`fixture daemon ${pid} did not exit and release its state within ${timeoutMs} ms; remaining: ${left.join(', ') || 'none'}\n` +
+        (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').slice(-4096) : 'daemon log not created'));
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+}
 try {
   const outside = path.join(temp, 'outside'); fs.mkdirSync(outside);
   const dataLink = fixture('data-symlink'); fs.symlinkSync(outside, dataLink.env.COMMUNICATE_DATA);
@@ -139,8 +161,12 @@ try {
   const purge = run(busy,['uninstall','--purge'],false);
   assert.match(purge.stderr,/running daemon still uses a retained release/);
   assert(fs.existsSync(path.join(busyRoot,'vendor/lib/com8.py')),'purge deleted active daemon code');
+  const busyState = path.join(busy.env.COMM_STATE, 'com8');
+  const busyPid = Number(fs.readFileSync(path.join(busyState, 'daemon.pid'), 'utf8').trim());
+  assert(Number.isInteger(busyPid) && busyPid > 1, 'invalid fixture daemon pid');
   const stop = spawnSync(process.execPath,[busyCli,'stop'],{env:busy.env,encoding:'utf8',timeout:15000});
   assert.equal(stop.status,0,stop.stdout+stop.stderr);
+  waitForDaemonExit(busyState, busyPid);
   run(busy,['uninstall','--purge']);
   console.log('PASS: installer path guards, private real backups, client registry recovery, purge preflight/ownership and installed setup-repo refusal');
 } finally {

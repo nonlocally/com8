@@ -12,6 +12,12 @@ import { createHash } from "node:crypto";
 const pkg = path.resolve(fileURLToPath(new URL("..", import.meta.url))), cli = path.join(pkg, "src/com8.mjs");
 const real = process.argv.includes("--real-client"), temp = fs.mkdtempSync(path.join(os.tmpdir(), "com8-claude-restoration-"));
 const originalEnv = { ...process.env }, ID = "communicate@communicate";
+// The environment is changed in place. Node 26 starts a child that is given no `env` with the process's own
+// environment, which an assigned `process.env` no longer reaches.
+const setEnv = (values) => { for (const key of Object.keys(process.env)) delete process.env[key]; Object.assign(process.env, values); };
+// Codex is no client in this test. A stand-in first on PATH keeps the machine's codex from running: it writes down
+// each call beside itself and refuses it.
+const codexGuard = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.calls\"\necho \"codex is no client in this test\" >&2\nexit 1\n", codexCalls = [];
 const fake = `#!/usr/bin/env node
 const fs=require('node:fs'),path=require('node:path'),a=process.argv.slice(2),h=process.env.HOME,id='communicate@communicate';
 const p=path.join(process.env.CLAUDE_CONFIG_DIR,'settings.json'), cache=path.join(h,'claude-cache.json');
@@ -58,12 +64,16 @@ function state() {
 }
 function fixture(name) {
   const home = path.join(temp, name); fs.mkdirSync(home, { mode: 0o700 });
-  process.env = Object.fromEntries(Object.entries(originalEnv).filter(([key]) => !/^(CODEX_|COMM|COM8|ANU|CLAUDE|XDG|OPENAI)/.test(key) && !["TMUX", "TMUX_PANE"].includes(key)));
+  setEnv(Object.fromEntries(Object.entries(originalEnv).filter(([key]) => !/^(CODEX_|COMM|COM8|ANU|CLAUDE|XDG|OPENAI)/.test(key) && !["TMUX", "TMUX_PANE"].includes(key))));
   Object.assign(process.env, { HOME: home, CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex"),
     COMMUNICATE_DATA: path.join(home, "data"), COMM_STATE: path.join(home, "state"), COM8_SOCK_DIR: path.join(home, "sockets") });
   fs.mkdirSync(process.env.CLAUDE_CONFIG_DIR);
   fs.writeFileSync(path.join(process.env.CLAUDE_CONFIG_DIR, "settings.json"), JSON.stringify({ permissions: { allow: ["Read(/fixture)"] }, enabledPlugins: { "other@fixture": true } }));
-  if (!real) { fs.mkdirSync(path.join(home, "bin")); fs.writeFileSync(path.join(home, "bin/claude"), fake, { mode: 0o755 }); process.env.PATH = path.join(home, "bin") + path.delimiter + originalEnv.PATH; }
+  if (!real) {
+    fs.mkdirSync(path.join(home, "bin")); fs.writeFileSync(path.join(home, "bin/claude"), fake, { mode: 0o755 });
+    fs.writeFileSync(path.join(home, "bin/codex"), codexGuard, { mode: 0o755 }); codexCalls.push(path.join(home, "bin/codex.calls"));
+    process.env.PATH = path.join(home, "bin") + path.delimiter + originalEnv.PATH;
+  }
   const market = path.join(home, "original-market"); fs.cpSync(path.join(pkg, "vendor/plugins"), market, { recursive: true });
   const manifest = path.join(market, "communicate/.claude-plugin/plugin.json"), plugin = JSON.parse(fs.readFileSync(manifest));
   plugin.version = "0.2.3-fixture"; fs.writeFileSync(manifest, JSON.stringify(plugin));
@@ -119,5 +129,7 @@ try {
     assert.match(run(cli, ["setup", "--claude", "--no-service"], false).stderr, /Another Claude scope/);
     assert.equal(fs.readFileSync(path.join(process.env.CLAUDE_CONFIG_DIR, "settings.json"), "utf8"), settings);
   }
+  const ranCodex = codexCalls.filter((file) => fs.existsSync(file)).map((file) => fs.readFileSync(file, "utf8").trim());
+  if (ranCodex.length) assert.fail("a step ran codex, which this test never registered: " + ranCodex.join("; "));
   console.log(`PASS (${real ? "actual unauthenticated Claude CLI" : "isolated fake client"}): original user-scope installed/enabled restoration, first-original upgrade/rollback lineage, changed-user-enablement refusal${real ? "" : ", failed activation and scope conflict"}`);
-} finally { process.env = originalEnv; fs.rmSync(temp, { recursive: true, force: true }); }
+} finally { setEnv(originalEnv); fs.rmSync(temp, { recursive: true, force: true }); }

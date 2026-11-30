@@ -18,6 +18,11 @@ const bin = path.join(home, "bin"), registry = path.join(temp, "global-manager.j
 let server;
 try {
   for (const key of ["COMMUNICATE_DATA", "COMM_STATE", "XDG_STATE_HOME", "XDG_CONFIG_HOME"] ) delete process.env[key];
+  // Codex is no client in this test. A stand-in first on PATH from the first call on keeps the machine's codex
+  // from running: it writes down each call beside itself and refuses it.
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, "codex"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.calls\"\necho \"codex is no client in this test\" >&2\nexit 1\n", { mode: 0o755 });
+  process.env.PATH = bin + path.delimiter + priorEnv.PATH;
   process.env.HOME = os.userInfo().homedir;
   const standardMac = serviceDefinition("darwin", "/usr/bin/python3", "fixture");
   const standardLinux = serviceDefinition("linux", "/usr/bin/python3", "fixture");
@@ -316,6 +321,8 @@ fs.writeFileSync(file,JSON.stringify(jobs));
   process.env.COMMUNICATE_DATA = alias;
   await assert.rejects(withInstallLock(() => {}), /symlink/);
   assert.deepEqual(fs.readdirSync(outside), []);
+  const codexCalls = path.join(bin, "codex.calls");
+  if (fs.existsSync(codexCalls)) assert.fail("a step ran codex, which this test never registered: " + fs.readFileSync(codexCalls, "utf8").trim());
   console.log(`PASS (${process.platform} fixture): scoped service ownership, explicit environment, unchanged refresh, original lineage/activity/enablement, missing-unit/rejected/delayed-unload ownership, restoration failure, and symlink boundaries`);
 } finally {
   if (server) await new Promise((resolve) => server.close(resolve));
