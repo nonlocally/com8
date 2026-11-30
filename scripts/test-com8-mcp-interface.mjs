@@ -2,7 +2,7 @@
 // Actual MCP -> existing CLI -> isolated durable daemon. No real agent/model.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -245,7 +245,18 @@ try {
   child.stdin.end();
   child.kill();
   for (const { timer } of pending.values()) clearTimeout(timer);
+  // The daemon is asked to stop, not waited for, and one on its way out still writes into its state and may run
+  // tmux: both are removed only once it has gone, found by the pid it wrote.
+  let daemon = 0;
+  try { daemon = Number(readFileSync(path.join(env.COMM_STATE, "com8", "daemon.pid"), "utf8").trim()); } catch { /* it never started */ }
   spawnSync(cli, ["com8", "stop"], { env, encoding: "utf8", timeout: 15000 });
-  spawnSync("tmux", ["-L", env.COM8_TMUX_SOCKET, "kill-server"], { env, encoding: "utf8", timeout: 5000 });
+  const running = () => { try { process.kill(daemon, 0); return true; } catch { return false; } };
+  for (let waited = 0; daemon > 0 && running() && waited < 15000; waited += 100) await pause(100);
+  if (daemon > 0 && running()) process.kill(daemon, "SIGKILL");
+  const tmux = spawnSync("tmux", ["-L", env.COM8_TMUX_SOCKET, "kill-server"], { env, encoding: "utf8", timeout: 5000 });
+  // A tmux server that has ended leaves its socket file behind; this test's own goes once its server has.
+  if (tmux.status === 0 || /no server running/.test(tmux.stderr || "")) {
+    rmSync(path.join(env.TMUX_TMPDIR || "/tmp", `tmux-${process.getuid()}`, env.COM8_TMUX_SOCKET), { force: true });
+  }
   rmSync(temp, { recursive: true, force: true });
 }
