@@ -35,6 +35,7 @@ State layout ($COM8_STATE = ${COMM_STATE:-~/.local/state/communicate}/com8):
 
 Env: COMM_STATE, COM8_SOCK_DIR, COM8_SESSIONS_DIR, COM8_SELF, COM8_TICK, COM8_PROBE.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -207,6 +208,42 @@ def probe(path, timeout=0.35):
             s.close()
         except OSError:
             pass
+
+
+PROBES_AT_ONCE = 8   # how many sockets this process asks about side by side at the same time
+_probers = None
+_probers_lock = threading.Lock()
+
+
+def _probe_pool():
+    """The helpers that ask about sockets side by side. One set for the
+    process: several statuses at once share it and wait their turn, so the
+    side-by-side probes in flight are never more than PROBES_AT_ONCE, however
+    many callers there are. More than that many statuses at once are
+    therefore slower than they were. A caller with a single socket, and
+    every single `probe` elsewhere, asks for itself as before."""
+    global _probers
+    with _probers_lock:
+        if _probers is None:
+            _probers = ThreadPoolExecutor(max_workers=PROBES_AT_ONCE,
+                                          thread_name_prefix="com8-probe")
+        return _probers
+
+
+def probe_many(paths, timeout=0.35):
+    """`probe` for several sockets side by side: {path: state}, in the order
+    the paths were given, each path once.
+
+    Every socket gets the probe a single `probe` makes, with the same wait,
+    so what is said of one does not depend on how many others are asked
+    about. What changes is the time: a live socket costs a probe its whole
+    wait, and one after another a status waited that long for each. Side by
+    side it is one wait for every PROBES_AT_ONCE sockets."""
+    paths = list(dict.fromkeys(paths))
+    if len(paths) < 2:
+        return {path: probe(path, timeout) for path in paths}
+    # map() answers in the order asked, whichever probe finishes first.
+    return dict(zip(paths, _probe_pool().map(lambda path: probe(path, timeout), paths)))
 
 
 def _atomic_write(path, data):
@@ -647,15 +684,18 @@ class Com8:
         return out
 
     @staticmethod
-    def _choose_session(cands):
+    def _choose_session(cands, measured=None):
         """Collision rule (names DO collide in the wild): prefer a probe-live
         socket, then interactive, then newest startedAt. Deterministic, so the
-        choice doesn't flap; the probe only runs when there IS a collision."""
+        choice doesn't flap; the probe only runs when there IS a collision.
+        `measured` is {socket: state} for sockets that were probed already."""
         cands = sorted(cands, key=lambda d: (d.get("kind") == "interactive",
                                              d.get("startedAt") or 0), reverse=True)
         if len(cands) > 1:
+            measured = measured or {}
             live = [d for d in cands
-                    if probe(d.get("messagingSocketPath") or "") == "live"]
+                    if (measured.get(d.get("messagingSocketPath") or "")
+                        or probe(d.get("messagingSocketPath") or "")) == "live"]
             if live:
                 return live[0]
         return cands[0] if cands else None
@@ -2883,15 +2923,31 @@ class Com8:
         with self.mu:
             for name, ent in self.identities.items():
                 own["com8-%s.sock" % name] = ent["sock"]
-        for label, p in own.items():
-            st = probe(p) if fresh_probe else "unknown"
-            socks[label] = {"path": p, "state": st, "provenance": "probed",
-                            "ts": time.time()}
         smap = self._scan_sidecars()
         with self.mu:
             items = [(n, e["sock"], e["claimed_at"], e.get("kind", "local"),
                       e.get("home"), e.get("seat"), e.get("boxed", False))
                      for n, e in self.identities.items()]
+        # Every socket this status has to measure, asked about side by side: a
+        # live one costs a probe its whole wait, and one after another that
+        # was a third of a second for each identity. What is measured is what
+        # was measured before: this daemon's own sockets, a boxed agent's
+        # published socket, the session a name resolves to, and every session
+        # of a name that has more than one.
+        wanted = list(own.values()) if fresh_probe else []
+        for n, sockp, claimed, kind, home, seat, boxed in items:
+            if kind == "proxy":
+                continue
+            cands = smap.get(n) or []
+            if boxed:
+                wanted.append(sockp)
+            elif len(cands) > 1 or (cands and fresh_probe):
+                wanted.extend(d.get("messagingSocketPath") or "" for d in cands)
+        measured = probe_many(wanted)
+        for label, p in own.items():
+            st = measured[p] if fresh_probe else "unknown"
+            socks[label] = {"path": p, "state": st, "provenance": "probed",
+                            "ts": time.time()}
         idents = {}
         for n, sockp, claimed, kind, home, seat, boxed in items:
             if kind == "proxy":
@@ -2900,7 +2956,7 @@ class Com8:
                 continue
             if boxed:
                 # A boxed agent's liveness is the published socket, measured.
-                alive = probe(sockp) == "live"
+                alive = measured[sockp] == "live"
                 with self.mail_mu:
                     count = len(self._inbox_lines(n))
                     cur = self._read_cursor(n)
@@ -2915,9 +2971,9 @@ class Com8:
                 }
                 continue
             cands = smap.get(n) or []
-            sess = self._choose_session(cands)
+            sess = self._choose_session(cands, measured)
             if sess and fresh_probe:
-                alive = probe(sess["messagingSocketPath"]) == "live"
+                alive = measured[sess["messagingSocketPath"]] == "live"
                 state, prov = ("live", "probed") if alive else ("stored", "probed")
             elif sess:
                 state, prov = "live", "reported"
