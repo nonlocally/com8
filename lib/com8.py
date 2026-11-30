@@ -1432,6 +1432,18 @@ class Com8:
                     refusal = self._pull_refusal(name)
                     if refusal:
                         return answer({"ok": False, "err": refusal, "name": name})
+                    # The wait for the lock can be long, behind a holder that
+                    # is being handed mail: look at the caller again before it
+                    # may take the name. One that has spoken has acknowledged
+                    # mail it was never handed, and one that has closed its
+                    # side could never acknowledge.
+                    state = caller()
+                    if state == "spoke":
+                        return answer(spoke)
+                    if state == "closed":
+                        answer(closed)
+                        gone.append(True)
+                        return False
                     with self._pull_mu:
                         holder = self._pullers.get(name)
                         if holder is None:
