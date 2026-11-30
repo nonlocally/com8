@@ -43,8 +43,15 @@ PRE="$(acomm com8 premove traveler 2>/dev/null)"
 [ "$(printf '%s' "$PRE" | jget live)" = "False" ] && ok "premove: not live" || bad "premove live flag"
 
 echo "== depart: release + proxy in one breath; the address survives"
+# A pull at the origin hands msg 3 over after premove and before depart: the record the move carries is the one
+# the name has as it leaves, so depart reports it.
+python3 - "$T/a/com8/mail/traveler" <<'PY'
+import os,sys
+with open(os.path.join(sys.argv[1],".cursor"),"w") as f: f.write("3")
+PY
 DEP="$(acomm com8 depart traveler target 2>/dev/null)"
 [ "$(printf '%s' "$DEP" | jget ok)" = "True" ] && ok "depart succeeded" || bad "depart ($DEP)"
+[ "$(printf '%s' "$DEP" | jget cursor)" = "3" ] && ok "depart reports the record as the name leaves" || bad "depart record ($DEP)"
 if grep -q '"kind": "proxy"' "$T/a/com8/identities.json" && grep -q '"home": "target"' "$T/a/com8/identities.json"; then
   ok "origin holds a proxy homed at target"
 else bad "proxy rebind"; fi
@@ -198,6 +205,51 @@ def caller(req):
 r = com8._move_run(caller, "agent1", "dev", addr="u@dev", allow_missing_workspace=True)
 assert r.get("ok"), r
 assert any("workspace" in l.lower() for l in r.get("lines") or []), r
+PYEOF
+
+echo "== a move tells the target whether the name has a record of what it read"
+python3 - "$HERE" "$T" <<'PYEOF' && ok "_move_run passes --cursor only for a name with a record" || bad "_move_run's arrive command"
+import os, sys
+sys.path.insert(0, os.path.join(sys.argv[1], "lib"))
+import com8
+mailbox = os.path.join(sys.argv[2], "origin-inbox.jsonl")
+with open(mailbox, "w") as f:
+    f.write('{"msg_id": "m1", "text": "one"}\n')
+com8._find_transcript = lambda name: None
+class Copied:
+    returncode = 0
+com8.subprocess.run = lambda *a, **k: Copied()  # the rsync of the mailbox: nothing is copied anywhere
+NOT_SAID = object()
+# (the record premove reports, the one depart reports, what arrive is told). An origin that does not report the
+# record at depart leaves the one premove saw.
+for cursor, departed, record in ((None, NOT_SAID, None), (0, NOT_SAID, " --cursor 0"), (2, NOT_SAID, " --cursor 2"),
+                                 (None, 2, " --cursor 2"), (2, None, None), (1, 3, " --cursor 3")):
+    sent = []
+    def fake_ssh(target, script, timeout=30):
+        sent.append(script)
+        return (0, "H:/home/u\nC:/usr/bin/communicate\nS:/home/u/.st", "")
+    com8._ssh_run = fake_ssh
+    def caller(req, cursor=cursor, departed=departed):
+        op = req.get("op")
+        if op == "premove":
+            return {"ok": True, "live": False, "mailbox": mailbox, "lines": 1, "cursor": cursor}
+        if op == "status":
+            return {"ok": True, "links": {"dev": {"addr": "u@dev"}}}
+        if op == "depart" and departed is not NOT_SAID:
+            return {"ok": True, "cursor": departed}
+        return {"ok": True}
+    r = com8._move_run(caller, "agent1", "dev", addr="u@dev")
+    assert r.get("ok"), r
+    arrive = [script for script in sent if " com8 arrive " in script]
+    assert len(arrive) == 1, sent
+    if record is None:
+        assert "--cursor" not in arrive[0], arrive[0]  # the target takes the name as one without a record
+    else:
+        assert arrive[0].endswith(record), arrive[0]
+    if departed is NOT_SAID:
+        shown = com8._move_run(caller, "agent1", "dev", addr="u@dev", dry=True)["lines"]
+        said = [line for line in shown if line.startswith("mailbox")]
+        assert said and said[0].endswith("no record of what was read" if cursor is None else "cursor %d" % cursor), shown
 PYEOF
 
 acomm com8 stop >/dev/null 2>&1; bcomm com8 stop >/dev/null 2>&1

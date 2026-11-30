@@ -139,6 +139,33 @@ return token. Existing ask also supports a best-effort natural-reply fallback;
 do not describe such a match as explicitly correlated. Timeout means the wait
 ended, not that the request was never stored or will never receive a reply.
 
+A plain `wait` returns only mail that arrives after it starts. An agent with no
+socket push, which waits, answers and waits again, uses
+`com8 wait NAME --unread --timeout SEC --json` (MCP: `com8_wait` with `unread`):
+it first hands over the mail the identity has not been given yet, so nothing
+sent between two waits is missed. Pull only for your own identity; through MCP,
+claim it with `com8_claim` in this session first. Pulling another identity's
+mail makes that agent miss it, while `com8 inbox` reads without taking anything.
+
+A pull is at-least-once: mail counts as delivered once the program that called
+the pull has it, and mail from a wait that was cancelled or cut short before
+that is handed over again, so tell a repeat by its `msg_id`. Through MCP a call
+that ends just after its answer reached the tool server, because it was
+cancelled or timed out or the client or the server went away, is the exception:
+that mail may not be handed over again, and `com8 inbox NAME` still shows it.
+One answer carries at most 100 messages; when its `more` is not 0, pull again at
+once. A name claimed with an empty inbox is handed all the mail sent to it from
+its claim on. One with no record of what it has read and mail already in its
+inbox, such as a name that was sent mail under an earlier release, is not handed
+that older mail at its first pull: `earlier` says how many such messages there
+are, and `com8 inbox NAME` shows them. Keep one such wait running per name: a
+second is refused. A pull is also refused for a name not claimed here and for an
+identity whose mail is pushed to a session, a container or a seat. A pull that
+says the daemon predates it took nothing: restart the daemon (`com8 stop`, then
+`com8 start`) and pull again. For a name with no record of what it has read, mail
+from before the restart is then counted in `earlier`, and `com8 inbox NAME` shows
+it.
+
 Stored, submitted, and replied are different evidence. Messages can persist while
 its execution is absent. A socket write or Codex queue receipt does not prove
 the model consumed the turn. Reading terminal output does not prove a reply.
