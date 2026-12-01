@@ -88,6 +88,16 @@ for line in sys.stdin:
 '''
 
 
+# For start_changed_daemon: an ask lets go of its slot this many seconds after its wait ends.
+DROP_ASK_LATE = """
+drop = com8.Com8._drop_ask
+def late(self, corr):
+    time.sleep(%s)
+    return drop(self, corr)
+com8.Com8._drop_ask = late
+"""
+
+
 class Session:
     """One stand-in session process and the file of what it was pushed."""
 
@@ -197,6 +207,70 @@ class ClaimSessionTest(unittest.TestCase):
         except OSError:
             pass  # no server was started
 
+    def start_changed_daemon(self, change):
+        """Run this test's daemon with one of its steps changed, to hold a race open (as test-com8-pull.py does)."""
+        self.stop_daemon()
+        wrapper = self.temp / "changed-daemon.py"
+        wrapper.write_text("import sys, time\nsys.path.insert(0, %r)\nimport com8\n%s\n"
+                           "sys.argv = [com8.__file__, 'daemon']\ncom8.main()\n" % (str(ROOT / "lib"), change))
+        daemon = subprocess.Popen([sys.executable, str(wrapper)], env=self.env, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, start_new_session=True)
+        # Run before the fixture's own cleanups: stop it through its control socket, then collect it.
+        self.addCleanup(daemon.wait, 20)
+        self.addCleanup(self.stop_daemon)
+        self.wait_for(lambda: self.run_com8("status").returncode == 0, "the changed daemon did not start", 20)
+
+    def linked_device(self):
+        """A second daemon, device `beta`, linked both ways with this test's own over direct sockets (as
+        test-com8-link.sh links two). Returns the environment that addresses it."""
+        beta = dict(self.env, COMM_STATE=str(self.temp / "beta-state"), COM8_SOCK_DIR=str(self.temp / "beta-socks"),
+                    COM8_SESSIONS_DIR=str(self.temp / "beta-sessions"), COM8_SELF="beta",
+                    COM8_TMUX_SOCKET=self.env["COM8_TMUX_SOCKET"] + "-beta")
+        (self.temp / "beta-sessions").mkdir()
+
+        def stop_beta():
+            subprocess.run([COMM, "com8", "stop"], env=beta, capture_output=True, timeout=20)
+        self.addCleanup(stop_beta)
+        proc = subprocess.run([COMM, "com8", "start"], env=beta, capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.com8("link", "beta", "--sock", str(self.temp / "beta-state/com8/in/bindhost.sock"))
+        proc = subprocess.run([COMM, "com8", "link", "bindhost", "--sock", str(self.temp / "state/com8/in/beta.sock")],
+                              env=beta, capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return beta
+
+    def start_ask(self, target, timeout, inbox_env=None):
+        """`com8 ask TARGET --from asker` left running as this test's own child; returns it and the reply token the
+        target was handed."""
+        asker = subprocess.Popen([COMM, "com8", "ask", target, "ping?", "--from", "asker", "--timeout", str(timeout),
+                                  "--json"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        def end():
+            if asker.poll() is None:
+                asker.kill()  # this test's own child, by its handle
+            asker.wait(10)
+            asker.stdout.close()
+            asker.stderr.close()
+        self.addCleanup(end)
+        name = target.split("@", 1)[0]
+        env = inbox_env or self.env
+
+        def inbox():
+            return subprocess.run([COMM, "com8", "inbox", name], env=env, capture_output=True, text=True,
+                                  timeout=30).stdout
+        self.wait_for(lambda: "com8 reply" in inbox(), "the ask did not arrive")
+        return asker, inbox().split("communicate com8 reply ", 1)[1].split()[0]
+
+    def asker_session(self, how):
+        """A session for the asker: one that claimed it through its MCP server, or one that carries the name
+        natively (/rename or com8 adopt), as 0.7.0 pushed to."""
+        if how == "bound":
+            session = Session(self, "q")
+            self.assertEqual(session.claim_through_mcp("asker")["rc"], 0)
+        else:
+            session = Session(self, "q", name="asker")
+            self.com8("claim", "asker")
+        return session
+
     def run_com8(self, *args, timeout=60):
         return subprocess.run([COMM, "com8", *args], env=self.env, capture_output=True, text=True, timeout=timeout)
 
@@ -220,9 +294,9 @@ class ClaimSessionTest(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, failure)
             time.sleep(0.2)
 
-    def pushed(self, session, text, failure=None):
+    def pushed(self, session, text, failure=None, seconds=15):
         self.wait_for(lambda: any(text in t for t in session.texts()),
-                      failure or "%r was not pushed to the session" % text)
+                      failure or "%r was not pushed to the session" % text, seconds)
 
     def never_pushed(self, session, text, seconds=3.5):
         """Over several ticks of the daemon, `text` reaches `session` not even once."""
@@ -502,24 +576,82 @@ class ClaimSessionTest(unittest.TestCase):
         out, _err = asker.communicate(timeout=30)
         self.assertEqual(json.loads(out)["reply"], "four")
 
-    def test_a_reply_its_ask_returned_is_not_pushed_to_the_asker_again(self):
-        asking = Session(self, "q")
-        self.assertEqual(asking.claim_through_mcp("asker")["rc"], 0)
+    # A reply is never dropped. These cases are permanent: a reply that a waiting ask was handed is pushed to the
+    # asker's session as well, as 0.7.0 did, because handing it to the ask does not prove that anybody got it. Any
+    # later change that holds back such a push has to pass every one of them.
+
+    def test_a_reply_its_ask_returned_is_pushed_to_the_asker_as_well(self):
+        asking = self.asker_session("bound")
         self.com8("claim", "target")
-        asker = subprocess.Popen([COMM, "com8", "ask", "target", "ping?", "--from", "asker", "--timeout", "20",
-                                  "--json"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.addCleanup(asker.wait, 30)
-        self.wait_for(lambda: "com8 reply" in self.run_com8("inbox", "target").stdout, "the ask did not arrive")
-        token = self.com8("inbox", "target").split("communicate com8 reply ", 1)[1].split()[0]
+        asker, token = self.start_ask("target", 20)
         self.com8("reply", token, "--from", "target", "--", "pong")
         out, _err = asker.communicate(timeout=30)
         self.assertEqual(json.loads(out)["reply"], "pong")
-        self.never_pushed(asking, "pong")
-        self.assertIn("pong", self.com8("inbox", "asker"))  # kept, and counted as delivered
+        self.pushed(asking, "pong")
         self.assertEqual(self.undelivered("asker"), 0)
-        # Mail to the asker that is not an answer its ask returned is still pushed.
-        self.send("asker", "an ordinary message")
-        self.pushed(asking, "an ordinary message")
+
+    def test_a_reply_after_the_ask_timed_out_is_pushed(self):
+        asking = self.asker_session("bound")
+        self.com8("claim", "target")
+        asker, token = self.start_ask("target", 2)
+        out, _err = asker.communicate(timeout=30)
+        self.assertEqual(json.loads(out)["err"], "timeout")
+        self.com8("reply", token, "--from", "target", "--", "pong after the timeout")
+        self.pushed(asking, "pong after the timeout")
+
+    def caller_killed(self, how):
+        """The ask's caller is killed while the daemon still waits, as Claude Code's Bash tool stops a command after
+        120 seconds while `com8 ask` waits 240: the reply reaches the waiting ask, and nobody reads its answer."""
+        asking = self.asker_session(how)
+        self.com8("claim", "target")
+        asker, token = self.start_ask("target", 30)
+        asker.send_signal(signal.SIGKILL)  # this test's own child, by its handle
+        asker.wait(10)
+        time.sleep(0.5)
+        self.com8("reply", token, "--from", "target", "--", "pong for a caller that is gone")
+        self.pushed(asking, "pong for a caller that is gone")
+        self.assertEqual(self.undelivered("asker"), 0)
+
+    def test_a_reply_whose_caller_was_killed_is_pushed_to_the_bound_asker(self):
+        self.caller_killed("bound")
+
+    def test_a_reply_whose_caller_was_killed_is_pushed_to_the_natively_named_asker(self):
+        self.caller_killed("native")
+
+    def reply_as_the_wait_ends(self, how):
+        """A reply that lands as the ask's wait times out, after the wait and before the ask lets go of its slot:
+        the ask answers `timeout`, and the reply must still reach the asker. The daemon is changed only to let go
+        of the slot three seconds late, so that the reply lands in that gap every time."""
+        self.start_changed_daemon(DROP_ASK_LATE % 3)
+        asking = self.asker_session(how)
+        self.com8("claim", "target")
+        began = time.monotonic()
+        asker, token = self.start_ask("target", 2)
+        time.sleep(max(0, 3.2 - (time.monotonic() - began)))  # the wait ended at 2 s; the slot goes at 5 s
+        self.com8("reply", token, "--from", "target", "--", "pong as the wait ended")
+        out, _err = asker.communicate(timeout=30)
+        self.assertEqual(json.loads(out)["err"], "timeout", out)
+        self.pushed(asking, "pong as the wait ended")
+
+    def test_a_reply_that_lands_as_the_wait_times_out_is_pushed_to_the_natively_named_asker(self):
+        self.reply_as_the_wait_ends("native")
+
+    def test_a_reply_that_lands_as_the_wait_times_out_is_pushed_to_the_bound_asker(self):
+        self.reply_as_the_wait_ends("bound")
+
+    def test_a_reply_from_another_device_whose_caller_was_killed_is_pushed(self):
+        beta = self.linked_device()
+        asking = self.asker_session("bound")
+        proc = subprocess.run([COMM, "com8", "claim", "target"], env=beta, capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        asker, token = self.start_ask("target@beta", 30, inbox_env=beta)
+        asker.send_signal(signal.SIGKILL)  # this test's own child, by its handle
+        asker.wait(10)
+        time.sleep(0.5)
+        proc = subprocess.run([COMM, "com8", "reply", token, "--from", "target", "--", "pong from beta"], env=beta,
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.pushed(asking, "pong from beta", seconds=30)
 
 
 if __name__ == "__main__":

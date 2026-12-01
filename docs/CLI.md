@@ -74,8 +74,10 @@ session's process ends; while that process shows another conversation (`/clear`,
 returns. `com8 status --json` shows it as the identity's `bound_session`.
 Under Codex or Antigravity the tool binds nothing and says so.
 
-A reply that a waiting `com8 ask` returned is kept in the asker's inbox but is not
-pushed to the asker's session as well. A delivered ask ends with how to answer:
+A reply to a `com8 ask` is stored in the asker's inbox and pushed to the asker's
+session, also when the waiting ask returned it: the ask's caller may have gone, so
+a reply is never dropped, and a session that asked may see the answer twice. A
+delivered ask ends with how to answer:
 `communicate com8 reply TOKEN "<answer>" --from NAME`, and the `com8_reply` MCP
 tool with its arguments `token`, `from` and `message`.
 

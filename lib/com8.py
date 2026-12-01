@@ -959,12 +959,6 @@ class Com8:
                     obj = json.loads(lines[i])
                 except Exception:
                     obj = {"text": lines[i].strip()}
-                if obj.get("handed_to_ask"):
-                    # A reply its waiting ask already returned to the asker:
-                    # pushing it as well would hand the asker its answer twice.
-                    self._count_delivered(name, i + 1, notice)
-                    notice = None
-                    continue
                 frm = obj.get("from") or self._reply_addr(obj.get("from_name") or "")
                 try:
                     cc_peer.deliver(to_sock, obj.get("text") or "", frm,
@@ -1094,14 +1088,14 @@ class Com8:
             return {"ok": True, "routed": "link:%s" % dev}
         filled = self._fill_ask(corr, text, from_name or "unknown")
         if asker:
-            entry = {"ts": time.time(), "msg_id": uuid.uuid4().hex,
-                     "from": "", "from_name": from_name, "text": text,
-                     "corr": corr}
-            if filled:
-                # The waiting ask returned it; the inbox keeps it, and a push
-                # does not hand it to the asker a second time.
-                entry["handed_to_ask"] = True
-            self._store(asker, entry)
+            # Stored, and pushed to the asker's session, even when the waiting
+            # ask has the reply too: filling the ask does not prove its caller
+            # still waits (it may have been killed or cancelled, or the wait
+            # may be timing out), and a reply is never dropped. A session that
+            # asked may therefore see an answer twice.
+            self._store(asker, {"ts": time.time(), "msg_id": uuid.uuid4().hex,
+                                "from": "", "from_name": from_name, "text": text,
+                                "corr": corr})
         return {"ok": True, "resolved": filled}
 
     def _do_group(self, names, text, from_name):
@@ -3281,17 +3275,15 @@ class Com8:
             # A reply routed home from a remote target: resolve the pending ask
             # (by corr) and store durably in the asker's inbox.
             corr = env.get("corr") or ""
-            filled = self._fill_ask(corr, text, proxy_name)
+            self._fill_ask(corr, text, proxy_name)
             if not local_to:
                 if fleet:
                     return {"ok": False, "err": "unknown or ungranted"}
                 self._do_claim(to)  # device link: auto-claim as before
-            entry = {"ts": time.time(), "msg_id": mid, "from": "",
-                     "from_name": proxy_name, "via": device,
-                     "text": text, "corr": corr}
-            if filled:
-                entry["handed_to_ask"] = True   # as in _do_reply
-            self._store(to, entry)
+            # Pushed as well, as in _do_reply: a reply is never dropped.
+            self._store(to, {"ts": time.time(), "msg_id": mid, "from": "",
+                             "from_name": proxy_name, "via": device,
+                             "text": text, "corr": corr})
             self._remember_dev_msg(device, mid)
             threading.Thread(target=self._safe_deliver, args=(to,), daemon=True).start()
             return {"ok": True, "ack": mid}
@@ -3375,7 +3367,7 @@ class Com8:
                 obj = json.loads(lines[i])
             except Exception:
                 obj = {"text": lines[i].strip()}
-            if not (obj.get("text") or "").strip() or obj.get("handed_to_ask"):
+            if not (obj.get("text") or "").strip():
                 self._count_delivered(name, i + 1, notice)
                 notice = None
                 continue

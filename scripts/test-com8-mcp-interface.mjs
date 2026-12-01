@@ -156,6 +156,21 @@ try {
     for (let i = 0; i < 100 && !pushed.length; i++) await pause(100);
     assert(pushed.some((frame) => frame.message.content.includes("pushed through the claim")),
       "the name's mail is pushed into the session that claimed it");
+    // A reply to an ask whose call was cancelled still reaches the asker's session: a reply is never dropped.
+    const asked = main.begin("tools/call", { name: "com8_ask", arguments: { target: "bob", from: "frank", message: "an ask to cancel", timeout: 20 } }, 60000);
+    let askToken;
+    for (let i = 0; i < 50 && !askToken; i++) {
+      askToken = (await call("com8_inbox", { name: "bob" })).match(/com8 reply (frank@[^\s\\]+)/)?.[1];
+      if (!askToken) await pause(100);
+    }
+    assert(askToken, "the ask reached bob");
+    main.forget(asked.id);
+    main.notify("notifications/cancelled", { requestId: asked.id, reason: "the client stopped waiting" });
+    await pause(500);
+    await call("com8_reply", { token: askToken, from: "bob", message: "an answer after the cancel" });
+    const answered = () => pushed.some((frame) => frame.message.content.includes("an answer after the cancel"));
+    for (let i = 0; i < 100 && !answered(); i++) await pause(100);
+    assert(answered(), "the reply to a cancelled ask is pushed to the asker's session");
     const notPulled = (await rpc("tools/call", { name: "com8_wait", arguments: { name: "frank", unread: true, timeout: 2 } }, 30000)).result;
     assert(notPulled.isError && /claimed it/.test(notPulled.content[0].text), "its mail is pushed, so it is not pulled");
   } finally {
