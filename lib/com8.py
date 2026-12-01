@@ -2392,9 +2392,9 @@ class Com8:
             if not self._runs_in_seat(pid, seat):
                 return self._seat_refusal(name, seat)
             r = self._do_claim(name, cwd=cwd, worktree=worktree)
-            return dict(r, bound=None, unbound=(
-                "%s runs in its seat %s, where this agent runs; its mail is not pushed to a "
-                "session" % (name, seat))) if r.get("ok") else r
+            return dict(r, bound=None, arrives=self._arrival(name), unbound=(
+                "%s runs in its seat %s, where this agent runs, so the claim binds no session"
+                % (name, seat))) if r.get("ok") else r
         b, why = self._binding_for_pid(pid)
         if b is None:
             r = self._do_claim(name, cwd=cwd, worktree=worktree)
@@ -2412,7 +2412,7 @@ class Com8:
             # follow-up will refuse names that a running HOMI holds, before any
             # move between computers; that supersedes this.
             r = self._do_claim(name, cwd=cwd, worktree=worktree)
-            return dict(r, bound=None, unbound=(
+            return dict(r, bound=None, arrives=self._arrival(name), unbound=(
                 "%s is held by a sidecar that another program planted (%s, pid %s), not by a Claude "
                 "Code session, so this claim binds no session" % (
                     name, plant.get("version") or "no version", plant.get("pid")))) if r.get("ok") else r
@@ -2450,6 +2450,26 @@ class Com8:
         threading.Thread(target=self._safe_deliver, args=(name,), daemon=True).start()
         return dict(r, bound={"pid": b["pid"], "sessionId": b.get("sessionId")},
                     moved_from=(prev.get("pid") if prev and not same else None))
+
+    def _arrival(self, name):
+        """How `name`'s mail reaches its agent now, in words, for a claim that
+        binds no session; None when it waits to be pulled. In delivery's own
+        order: a session first, then the seat relay."""
+        sess, how = self._route(name)
+        if sess and how == "native" and self._genuine_session(sess):
+            return ("its mail is pushed natively to the session that carries the name (pid %s), so "
+                    "there is nothing to pull" % sess.get("pid"))
+        if sess and how == "native":
+            return ("its mail goes to that sidecar (pid %s), as in 0.7.0, and a pull of it is refused"
+                    % sess.get("pid"))
+        if sess:
+            return "its mail is pushed to the session that claimed it (pid %s)" % sess.get("pid")
+        with self.mu:
+            ent = dict(self.identities.get(name) or {})
+        if ent.get("seat") and ent.get("seat_relay"):
+            return ("its mail is typed into seat %s (its relay is on), so there is nothing to pull"
+                    % ent["seat"])
+        return None
 
     @staticmethod
     def _seat_refusal(name, seat):
@@ -6244,6 +6264,10 @@ def cli_call(argv):
                       % (args[0], done, bound.get("pid"),
                          " (moved from the session in pid %s)" % r["moved_from"]
                          if r.get("moved_from") else ""))
+            elif r.get("arrives"):
+                # It reaches its agent another way: say which, not "pull".
+                print("%s %s; %s: %s" % (args[0], done, r.get("unbound") or "no session is bound",
+                                         r["arrives"]))
             else:
                 print("%s %s. Its mail is not pushed to this session (%s): %s"
                       % (args[0], done, r.get("unbound") or "no Claude Code session", pull))

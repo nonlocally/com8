@@ -123,16 +123,20 @@ class Keyboard:
 com8.Com8._seat_drv = lambda self: Keyboard()
 """
 
-# An agent inside a worker's tmux seat: once the seat is bound to its name, it writes a session record as Claude Code
-# does and claims that name as its MCP server would, then writes what the claim said to a file and stays.
+# An agent inside a worker's tmux seat: once the seat is bound to its name (and the file `go` exists, unless it is
+# "-"), it writes a session record as Claude Code does, carrying the name natively when `native` is not "-" (as an
+# adopted Claude worker's does), claims that name as its MCP server would, writes what the claim said to a file and
+# stays.
 IN_SEAT = r'''
 import json, os, socket, subprocess, sys, time
 sessions, sock_path, comm, name, out = sys.argv[1:6]
+go, native = (sys.argv[6:8] + ["-", "-"])[:2]
 deadline = time.time() + 30
 while time.time() < deadline:
     status = subprocess.run([comm, "com8", "status", "--json"], capture_output=True, text=True)
     try:
-        if (json.loads(status.stdout)["identities"].get(name) or {}).get("seat"):
+        if ((json.loads(status.stdout)["identities"].get(name) or {}).get("seat")
+                and (go == "-" or os.path.exists(go))):
             break
     except Exception:
         pass
@@ -141,8 +145,9 @@ server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 server.bind(sock_path)
 server.listen(4)
 with open(os.path.join(sessions, "%d.json" % os.getpid()), "w") as f:
-    json.dump({"pid": os.getpid(), "sessionId": "in-seat", "startedAt": int(time.time() * 1000), "version": "2.1.0",
-               "kind": "interactive", "messagingSocketPath": sock_path}, f)
+    json.dump(dict({"pid": os.getpid(), "sessionId": "in-seat", "startedAt": int(time.time() * 1000),
+                    "version": "2.1.0", "kind": "interactive", "messagingSocketPath": sock_path},
+                   **({"name": native} if native != "-" else {})), f)
 proc = subprocess.run([comm, "com8", "claim", name, "--mcp-session", str(os.getpid())], capture_output=True, text=True)
 with open(out + ".tmp", "w") as f:
     json.dump({"rc": proc.returncode, "out": proc.stdout, "err": proc.stderr}, f)
@@ -505,6 +510,8 @@ class ClaimSessionTest(unittest.TestCase):
         self.assertEqual(result["rc"], 0, result)  # as 0.7.0 claimed it
         self.assertIn("held by a sidecar that another program planted (communicate-homi", result["out"])
         self.assertIn("binds no session", result["out"])
+        self.assertIn("its mail goes to that sidecar", result["out"])  # where 0.7.0 pushed it; a pull is refused
+        self.assertNotIn("com8_wait", result["out"])
         self.assertIn("alice", json.loads(self.com8("status", "--json"))["identities"])
         self.assertIsNone(self.saved("alice").get("session"))
 
@@ -601,18 +608,41 @@ class ClaimSessionTest(unittest.TestCase):
         self.assertFalse(typed.exists(), "a seat without relay is not typed into")
         self.assertEqual(self.undelivered("worker"), 1)  # held for the worker
 
-    def test_the_agent_in_a_workers_seat_may_claim_its_own_name_without_a_binding(self):
+    def claim_in_seat(self, go="-", native="-", before=None):
+        """Spawn `worker` in a real tmux seat whose agent claims its own name (see IN_SEAT); `before` runs once the
+        seat is bound and before the agent claims. Returns what the claim answered."""
         if not shutil.which("tmux"):
             self.skipTest("tmux is not installed")
         out = self.temp / "in-seat.json"
         (self.temp / "in-seat.py").write_text(IN_SEAT)
         self.com8("spawn", "worker", "--cwd", str(self.temp), "--", sys.executable, str(self.temp / "in-seat.py"),
-                  str(self.temp / "sessions"), str(self.temp / "socks" / "in-seat.sock"), COMM, "worker", str(out))
+                  str(self.temp / "sessions"), str(self.temp / "socks" / "in-seat.sock"), COMM, "worker", str(out),
+                  go, native)
+        if before:
+            self.wait_for(lambda: self.saved("worker").get("seat"), "the seat was not bound", 20)
+            before(self.saved("worker")["seat"])
+            Path(go).write_text("go")
         self.wait_for(out.exists, "the agent in the seat did not claim its name", 40)
         result = json.loads(out.read_text())
         self.assertEqual(result["rc"], 0, result)
         self.assertIn("runs in its seat", result["out"])
         self.assertIsNone(self.saved("worker").get("session"))
+        return result
+
+    def test_the_agent_in_a_workers_seat_may_claim_its_own_name_without_a_binding(self):
+        result = self.claim_in_seat()
+        self.assertIn("com8_wait and unread: true", result["out"])  # nothing else brings it its mail
+
+    def test_a_worker_in_a_relay_seat_is_told_its_mail_is_typed_in(self):
+        result = self.claim_in_seat(go=str(self.temp / "go"),
+                                    before=lambda seat: self.com8("seat", "bind", seat, "worker", "--relay"))
+        self.assertIn("its mail is typed into seat %", result["out"])
+        self.assertNotIn("com8_wait", result["out"])  # a pull of a relay seat's name is refused
+
+    def test_an_adopted_worker_in_its_seat_is_told_its_mail_is_pushed_natively(self):
+        result = self.claim_in_seat(native="worker")
+        self.assertIn("pushed natively to the session that carries the name (pid", result["out"])
+        self.assertNotIn("com8_wait", result["out"])  # a pull of a natively carried name is refused
 
     # -- two sessions, one name ----------------------------------------------------------------------------------
 

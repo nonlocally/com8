@@ -91,7 +91,8 @@ process shows another conversation (`/clear`, `/resume`) the binding is set asid
 and it holds again if that conversation returns. `com8 status --json` shows it as
 the identity's `bound_session`. A claim through MCP that binds no session says so
 and why (under Codex or Antigravity, or with a daemon that predates binding) and
-how to pull instead. Claude Code subagents use their session's MCP server, so a
+how the name's mail reaches its agent instead: typed into its seat when the relay
+is on, pushed to the session that carries the name natively, or by a pull. Claude Code subagents use their session's MCP server, so a
 subagent's `com8_claim` binds the main session: mail to that name keeps waking the
 main conversation after the subagent has ended.
 
