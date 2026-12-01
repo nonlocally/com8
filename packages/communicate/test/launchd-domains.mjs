@@ -350,7 +350,7 @@ test("moving between domains: setup moves a service only when it is not loaded, 
     assert.match(lifecycle.serviceDomainReport(gui), new RegExp(`^gui/${uid}, not loaded: gui/${uid} does not exist now.*com8 setup --service .*would move it to user/${uid}`));
     const away = await f.said(() => installService(false, () => {}, gui));
     assert.equal(away.value.domain, "user");
-    assert.match(away.text, new RegExp(`moved the service from gui/${uid} to user/${uid}.*console login no longer starts it.*com8 setup --service from a console login`));
+    assert.match(away.text, new RegExp(`moved the service from gui/${uid} to user/${uid}.*console login is not expected to start it.*com8 setup --service-domain=gui`));
     // Later, with a console login and the job not loaded (after a restart), setup puts it back in gui/<uid>.
     const back = f.read(); back.domains.gui = true; back.jobs = {}; f.write(back);
     const home = await f.said(() => installService(false, () => {}, away.value));
@@ -431,5 +431,44 @@ test("com8 setup checks the service's Python before it stages anything", async (
     assert.match(r.stderr, /needs a Python 3\.9 or later that no other account can change.*COM8_PYTHON=/);
     assert.doesNotMatch(r.stderr, /Activation failed|previous payload restored/);
     assert.deepEqual(fs.readdirSync(f.data).filter((name) => name !== "install.lock"), [], "setup staged a release before refusing");
+  });
+});
+
+test("--service-domain moves a running service on request, says so, and refuses a domain that does not exist", async () => {
+  await withFixture({ gui: false, user: true }, async (f) => {
+    const user = await f.quiet(() => installService());
+    assert.equal(user.domain, "user");
+    // Without a console login there is no gui/<uid> to move to; nothing changes.
+    const before = f.mutations().length;
+    await assert.rejects(f.quiet(() => installService(false, () => {}, user, { serviceDomain: "gui" })), new RegExp(`gui/${uid} does not exist now.*console`));
+    assert.throws(() => lifecycle.launchdPreflight(user, "gui"), new RegExp(`gui/${uid} does not exist now`));
+    assert.equal(f.mutations().length, before);
+    // With a console login, the running job is booted out of user/<uid> and loaded into gui/<uid>.
+    const jobs = f.read(); jobs.domains.gui = true; f.write(jobs);
+    const moved = await f.said(() => installService(false, () => {}, user, { serviceDomain: "gui" }));
+    assert.equal(moved.value.domain, "gui");
+    assert.deepEqual(f.mutations().slice(before), [["bootout", `user/${uid}/${f.label}`], ["bootstrap", `gui/${uid}`, user.path]]);
+    assert.deepEqual(Object.keys(f.read().jobs), [`gui/${f.label}`]);
+    assert.match(moved.text, new RegExp(`moved the service from user/${uid} to gui/${uid}, as --service-domain asked.*stops at logout.*--service-domain=user`));
+    // Asking for where it already runs changes nothing.
+    const again = await f.said(() => installService(false, () => {}, moved.value, { serviceDomain: "gui" }));
+    assert.equal(again.value, moved.value);
+    assert.doesNotMatch(again.text, /moved the service/);
+    // And back again.
+    const back = await f.said(() => installService(false, () => {}, moved.value, { serviceDomain: "user" }));
+    assert.equal(back.value.domain, "user");
+    assert.match(back.text, new RegExp(`moved the service from gui/${uid} to user/${uid}, as --service-domain asked.*console login is not expected to start it`));
+  });
+});
+
+test("com8 setup --service-domain takes gui or user, implies --service, and is refused where it cannot apply", async () => {
+  const cli = new URL("../src/com8.mjs", import.meta.url).pathname;
+  await withFixture({ gui: true, user: true }, async (f) => {
+    const env = { ...process.env, CLAUDE_CONFIG_DIR: path.join(f.home, ".claude"), CODEX_HOME: path.join(f.home, ".codex"), XDG_CONFIG_HOME: path.join(f.home, ".config") };
+    for (const key of ["CLAUDE_CODE_MESSAGING_SOCKET", "CODEX_THREAD_ID", "COM8_SOCK", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR"]) delete env[key];
+    const setup = (...flags) => spawnSync(process.execPath, [cli, "setup", "--no-clients", ...flags], { env, encoding: "utf8", timeout: 60000 });
+    assert.match(setup("--service-domain=elsewhere").stderr, /--service-domain takes gui or user/);
+    assert.match(setup("--service-domain=gui", "--no-service").stderr, /--service-domain and --no-service cannot be combined/);
+    if (realPlatform !== "darwin") assert.match(setup("--service-domain=user").stderr, /--service-domain applies to macOS/);
   });
 });

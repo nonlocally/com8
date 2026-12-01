@@ -117,6 +117,7 @@ downloads. `update` remains the explicit release activation command.
 | `--no-service` | Leave an existing managed service untouched during an update. |
 | `--service-inherit=NAME` | Add an allowed variable to the service environment, such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Repeat for each variable. |
 | `--service-new-path` | Compose the service PATH again from where setup finds the programs now, instead of reusing the saved one. Implies `--service`. |
+| `--service-domain=gui\|user` | macOS: move the service to that launchd domain, even while it runs. The domain must exist now. Implies `--service`. |
 | `--dry-run` | Print the selected setup/dependency plan and change nothing. Use `com8 profile preview` for the exact profile paths and conflicts. |
 
 ### Choosing a model
@@ -420,12 +421,15 @@ launchd holds a user's agents in two domains:
   session types it names. The key is there so that a later console login does
   not load a second copy into `gui/<uid>`.
 
-A running service stays in the domain it runs in. A service that is not loaded
+Setup does not move a running service on its own. A service that is not loaded
 goes to `gui/<uid>` when that exists, otherwise to `user/<uid>`, and setup says
 when this moves it. Say a `gui/<uid>` service is updated over ssh while you are
-not logged in at the console: it moves to `user/<uid>`, and a console login no
-longer starts it. Run `com8 setup --service` from a console login to move it
-back. `com8 doctor` says beforehand when a `gui/<uid>` service would move.
+not logged in at the console: it moves to `user/<uid>`, and a console login is
+not expected to start it. `com8 doctor` says beforehand when a `gui/<uid>`
+service would move. To move a service yourself, even while it runs, use
+`com8 setup --service-domain=gui` or `--service-domain=user`. Setup stops the
+service, loads it in the other domain and says so. `gui/<uid>` exists only
+while you are logged in at the console, so run the `gui` move from there.
 Uninstall, rollback and a failed activation find the service and remove it in
 either domain. If your account has neither domain, setup stops before it changes
 anything and says why. Until then, `com8 start` runs the daemon until it is

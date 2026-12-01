@@ -41,6 +41,12 @@ function parseFlags(argv) {
     else if (a === "--no-clients") f.noClients = true;
     // Compose the service PATH again rather than replay the saved one; implies --service.
     else if (a === "--service-new-path") { f.serviceNewPath = true; f.service = true; }
+    // Move the launchd service to this domain, even while it runs; implies --service.
+    else if (a.startsWith("--service-domain=")) {
+      f.serviceDomain = a.slice("--service-domain=".length);
+      if (!["gui", "user"].includes(f.serviceDomain)) throw new Error("--service-domain takes gui or user");
+      f.service = true;
+    }
     else if (a.startsWith("--service-inherit=")) {
       const name = a.slice("--service-inherit=".length);
       if (!["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET"].includes(name))
@@ -52,6 +58,8 @@ function parseFlags(argv) {
   }
   if (f.noClients && (f.claude || f.codex || f.antigravity)) throw new Error("--no-clients cannot be combined with --claude, --codex or --antigravity");
   if (f.serviceNewPath && f.noService) throw new Error("--service-new-path and --no-service cannot be combined");
+  if (f.serviceDomain && f.noService) throw new Error("--service-domain and --no-service cannot be combined");
+  if (f.serviceDomain && process.platform !== "darwin") throw new Error("--service-domain applies to macOS launchd services only");
   if (f.service && f.noService) throw new Error("--service and --no-service cannot be combined");
   f.selective = f.claude || f.codex || f.antigravity;
   if (f.purge && f.selective) throw new Error("--purge requires full uninstall; do not combine it with --claude, --codex or --antigravity");
@@ -492,7 +500,7 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       if (f.claude) claudeInstall(true, integration);
       if (f.codex) await codexInstall(true, integration);
       if (antigravity) antigravityPlan(integration, saved.clients?.antigravity, { named: f.antigravity, log });
-      if (!f.noService && (f.service || saved.service)) await installService(true, undefined, saved.service, { inherit: f.serviceInherit, newPath: f.serviceNewPath });
+      if (!f.noService && (f.service || saved.service)) await installService(true, undefined, saved.service, { inherit: f.serviceInherit, newPath: f.serviceNewPath, serviceDomain: f.serviceDomain });
     }
     return;
   }
@@ -579,7 +587,7 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
     }
     // The service's Python and, on a Mac, its launchd domain are checked here,
     // before setup stages or changes anything, so a refusal changes nothing.
-    if (!f.noService && (f.service || saved.service)) servicePreflight(saved.service);
+    if (!f.noService && (f.service || saved.service)) servicePreflight(saved.service, f.serviceDomain);
     const previous = linkTarget();
     const claudeBefore = f.claude ? snapshotClaude() : null;
     const before = claudeBefore?.settings || {};
@@ -649,7 +657,7 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
         symlinkSync(next.links[file], file);
       }
       if (!f.noService && (f.service || saved.service)) {
-        next.service = await installService(false, () => switchCurrent(previous), saved.service, { inherit: f.serviceInherit, newPath: f.serviceNewPath });
+        next.service = await installService(false, () => switchCurrent(previous), saved.service, { inherit: f.serviceInherit, newPath: f.serviceNewPath, serviceDomain: f.serviceDomain });
         serviceChanged = next.service !== saved.service;
       }
       next.current = dest;
@@ -694,10 +702,10 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
   });
 }
 
-function servicePreflight(record) {
+function servicePreflight(record, serviceDomain) {
   const chosen = servicePython({ accepted: record?.pythonAccepted });
   if (chosen.note) log(chosen.note);
-  const placement = launchdPreflight(record);
+  const placement = launchdPreflight(record, serviceDomain);
   if (placement?.note) log(placement.note);
 }
 
