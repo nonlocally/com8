@@ -41,5 +41,6 @@ bash "$ROOT/scripts/test-codex-thread.sh"
 bash "$ROOT/scripts/test-bus.sh"
 node "$ROOT/scripts/test-com8-mcp-interface.mjs"
 node "$ROOT/scripts/test-com8-mcp-codex-thread.mjs"
+node "$ROOT/scripts/test-com8-mcp-reply-token.mjs"
 npm --prefix "$ROOT/packages/communicate" test
 printf 'PASS: retained core, namespace, seat, bus and package regressions\n'
