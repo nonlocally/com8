@@ -136,8 +136,8 @@ function keepAntigravity(snapshot) {
   if (fs.existsSync(kept) && !sameContent(kept, snapshot.content)) setAside(kept);
   if (!fs.existsSync(kept)) {
     fs.mkdirSync(keptRoot(), { recursive: true, mode: 0o700 });
-    // Made under a temporary name beside it and renamed: a folder never moves to another parent, which a read-only one
-    // could not do.
+    // Made under a temporary name beside it and renamed: a folder never moves to another parent. The temporary folder
+    // is its owner's to write (copyPlugin sets the mode of the folders inside it only), so every system renames it.
     const temp = fs.mkdtempSync(path.join(keptRoot(), UNFINISHED));
     try {
       copyPlugin(snapshot.path, temp, snapshot.content);
@@ -161,14 +161,48 @@ function dropUnfinished() {
 }
 const sameContent = (dir, content) => { try { return contentOf(dir) === content; } catch { return false; } };
 // Rename a kept copy, beside where it is, to a name that no record and no later copy uses (it is listed when COM8 is
-// uninstalled). The name is new, not a folder made for it: a read-only folder can be renamed within its parent, but
-// neither moved to another nor renamed over one. Returns its new path.
+// uninstalled). The name is new, not a folder made for it: no folder is renamed over another. Whether a folder its
+// owner cannot write may be renamed within its parent depends on the system: most allow it, and some macOS releases
+// (a CI guest among them) refuse it with EACCES or EPERM. Where that is refused, the folder is given its owner's write
+// permission for the rename alone, and its mode is put back after it, on the folder under its new name, or under its
+// old one if the rename is refused again. Only a folder of COM8's own kept copies is changed so, and no permission but
+// its owner's write is ever added. A folder that cannot be renamed is left as it was, and the error says so; one in a
+// folder of kept copies that is itself read-only is refused on every system. Returns its new path.
 function setAside(kept) {
   let aside;
   do aside = path.join(keptRoot(), `antigravity-set-aside-${randomBytes(6).toString("hex")}`); while (fs.existsSync(aside));
-  fs.renameSync(kept, aside);
-  return aside;
+  try { fs.renameSync(kept, aside); return aside; }
+  catch (error) {
+    const mode = ["EACCES", "EPERM"].includes(error.code) ? lockedKeptFolder(kept) : null;
+    if (mode === null) throw notSetAside(kept, error, false);
+    try { fs.chmodSync(kept, mode | 0o200); }
+    catch { throw notSetAside(kept, error, false); }
+    let at = kept, refused = null;
+    try { fs.renameSync(kept, aside); at = aside; }
+    catch (again) { refused = again; }
+    try { fs.chmodSync(at, mode); }
+    catch (restore) {
+      if (refused) throw notSetAside(kept, refused, true, "It is left where it was, but with its owner's write permission " +
+        `added: its mode could not be put back to ${mode.toString(8)} (${restore.message}).`);
+      // Moved, it keeps its owner's write permission and nothing more, and is listed with the other kept copies.
+    }
+    if (refused) throw notSetAside(kept, refused, true);
+    return aside;
+  }
 }
+// The mode of a folder of COM8's own kept copies that its owner (this user) cannot write; null for anything else.
+function lockedKeptFolder(kept) {
+  try {
+    if (path.dirname(path.resolve(kept)) !== path.resolve(keptRoot()) || !path.basename(kept).startsWith("antigravity-")) return null;
+    assertManagedPath(kept);
+    const info = fs.lstatSync(kept);
+    if (!info.isDirectory() || info.uid !== process.getuid() || info.mode & 0o200) return null;
+    return info.mode & 0o7777;
+  } catch { return null; }
+}
+const notSetAside = (kept, error, retried, left = "It is left as it was.") => Object.assign(new Error(
+  `The folder ${kept} could not be set aside: ${error.message}${retried ? " (also with its owner's write permission added for the rename)" : ""}. ${left}`),
+  { code: error.code, cause: error });
 // Remove a kept copy, and nothing that is not one but what a copy cut off left; the folder goes with the last of them.
 // The copy is set aside first, so a removal that stops part way never leaves a part of it under the name that
 // `keepAntigravity` reuses.

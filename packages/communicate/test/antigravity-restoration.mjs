@@ -14,10 +14,11 @@ import { UNFINISHED } from "../src/antigravity.mjs";
 const pkg = path.resolve(fileURLToPath(new URL("..", import.meta.url))), cli = path.join(pkg, "src/com8.mjs");
 const real = process.argv.includes("--real-client"), temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "com8-agy-restoration-"));
 const originalEnv = { ...process.env }, NAME = "communicate";
-// Whether this system renames a read-only folder within its parent. Most do; a macOS CI guest was seen to refuse. The
-// cases that set aside a read-only folder (kept-copy-read-only-folder, read-only-stale-folder-under-a-kept-name)
-// expect the path the system takes, as this probe finds it. Where it refuses, the refusal it gives (such as "EACCES:
-// permission denied") is what the product's own refused rename reports.
+// Whether this system renames a read-only folder within its parent. Most do; a macOS CI guest was seen to refuse, with
+// EACCES or EPERM. Where it refuses, COM8 gives a read-only folder of its kept copies its owner's write permission for
+// the rename alone, so the cases that set aside a read-only folder (kept-copy-read-only-folder,
+// read-only-stale-folder-under-a-kept-name) expect the same on both kinds of system. The probe only says which kind
+// this run had.
 let readOnlyRenameRefusal = null;
 const renamesReadOnlyFolder = (() => {
   const probe = fs.mkdtempSync(path.join(temp, "rename-probe-")), folder = path.join(probe, "read-only");
@@ -899,21 +900,18 @@ try {
       for (const dir of kept()) for (const inner of ["plugin/skills/communicate", "skills/communicate"])
         if (fs.existsSync(path.join(dir, inner))) fs.chmodSync(path.join(dir, inner), 0o755);
     }
-    // The same when the copy's own folder is read-only. Which path is expected is decided by the probe at the top of this
-    // file. Where a read-only folder can be renamed within its parent, the copy is set aside beside where it is, so
-    // nothing is left under its name. Where it cannot, the copy stays whole under its name, and the message says so.
+    // The same when the copy's own folder is read-only. It is set aside beside where it is, so nothing is left under its
+    // name: where the system refuses to rename a read-only folder, with its owner's write permission added for the rename.
     const topLocked = fixture("kept-copy-read-only-folder"); client(["plugin", "install", topLocked.original]); const topLockedFirst = state();
     run(cli, flags); const topKept = ledger(topLocked).clients.antigravity.original.kept;
     fs.writeFileSync(path.join(topLocked.home, "lock-kept-top-after-restore"), "fixture");
     try {
       const topSaid = run(cli, ["uninstall", "--antigravity"]).stdout;
-      if (renamesReadOnlyFolder) {
-        assert(topSaid.includes("could not be removed whole; what is left is set aside"), topSaid);
-        assert(!fs.existsSync(topKept), "a read-only copy was left under its kept name");
-      } else {
-        assert(topSaid.includes("could not be removed; it stays at " + topKept + ","), topSaid);
-        assert.deepEqual(tree(topKept), topLockedFirst.files, "the read-only copy is not whole under its kept name");
-      }
+      assert(topSaid.includes("could not be removed whole; what is left is set aside"), topSaid);
+      assert(!fs.existsSync(topKept), "a read-only copy was left under its kept name");
+      const topAside = kept().filter((dir) => path.basename(dir).startsWith("antigravity-set-aside-"));
+      assert.equal(topAside.length, 1, "the read-only copy was not set aside once: " + JSON.stringify(topAside));
+      assert.equal(fs.statSync(topAside[0]).mode & 0o777, 0o555, "the read-only copy did not keep its mode where it was set aside");
       assert.deepEqual(state(), topLockedFirst);
       run(cli, flags); run(cli, ["uninstall", "--antigravity"]); assert.deepEqual(state(), topLockedFirst);
     } finally {
@@ -921,29 +919,42 @@ try {
       for (const dir of kept()) fs.chmodSync(dir, 0o755);
       const top = path.join(topLocked.store, NAME); if (fs.existsSync(top)) fs.chmodSync(top, 0o755);
     }
-    // A read-only folder holding something else under a copy's name. Which path is expected is decided by the probe at
-    // the top of this file. Where a read-only folder can be renamed within its parent, setup sets it aside beside where
-    // it is and keeps the whole plugin. Where it cannot, setup cannot keep the plugin under that name: it stops before the
-    // client changes, says which rename was refused, and records nothing; the folder stays as it was.
+    // A read-only folder holding something else under a copy's name: setup sets it aside beside where it is, with what it
+    // holds and its mode, and keeps the whole plugin.
     const lockedStale = fixture("read-only-stale-folder-under-a-kept-name"); client(["plugin", "install", lockedStale.original]); const lockedStaleFirst = state();
     run(cli, flags); const lockedStaleKept = ledger(lockedStale).clients.antigravity.original.kept; run(cli, ["uninstall", "--antigravity"]);
     fs.mkdirSync(lockedStaleKept, { recursive: true }); fs.writeFileSync(path.join(lockedStaleKept, "left-over"), "a part\n"); fs.chmodSync(lockedStaleKept, 0o555);
     try {
-      if (renamesReadOnlyFolder) {
-        run(cli, flags); assert.deepEqual(tree(lockedStaleKept), lockedStaleFirst.files, "setup took a read-only folder that holds something else for the copy");
-        run(cli, ["uninstall", "--antigravity"]); assert.deepEqual(state(), lockedStaleFirst);
-      } else {
-        assert.match(run(cli, flags, false).stderr, new RegExp("Activation failed; previous payload restored\\. " + escaped(readOnlyRenameRefusal) + ", rename '" +
-          escaped(lockedStaleKept) + "' -> '" + escaped(keptDir()) + "/antigravity-set-aside-[0-9a-f]{12}'"));
-        assert.deepEqual(state(), lockedStaleFirst, "a setup that stopped changed the client");
-        assert.deepEqual(Object.keys(tree(lockedStaleKept)), ["left-over"], "a setup that stopped changed the folder under the kept name");
-        assert.equal(fs.readFileSync(path.join(lockedStaleKept, "left-over"), "utf8"), "a part\n", "a setup that stopped changed what the folder holds");
-        assert.equal(fs.statSync(lockedStaleKept).mode & 0o777, 0o555, "a setup that stopped changed the folder's mode");
-        assert(!ledger(lockedStale).clients?.antigravity, "a setup that stopped recorded the client");
-      }
+      run(cli, flags); assert.deepEqual(tree(lockedStaleKept), lockedStaleFirst.files, "setup took a read-only folder that holds something else for the copy");
+      const staleAside = kept().filter((dir) => path.basename(dir).startsWith("antigravity-set-aside-"));
+      assert.equal(staleAside.length, 1, "the read-only folder was not set aside once: " + JSON.stringify(staleAside));
+      assert.deepEqual(Object.keys(tree(staleAside[0])), ["left-over"], "the folder set aside lost what it held");
+      assert.equal(fs.readFileSync(path.join(staleAside[0], "left-over"), "utf8"), "a part\n", "the folder set aside lost what it held");
+      assert.equal(fs.statSync(staleAside[0]).mode & 0o777, 0o555, "the folder set aside did not keep its mode");
+      run(cli, ["uninstall", "--antigravity"]); assert.deepEqual(state(), lockedStaleFirst);
     } finally { for (const dir of kept()) fs.chmodSync(dir, 0o755); }
-    // The user's earlier plugin is read-only in the client's store: setup makes its copy beside where the copy goes and
-    // renames it there, which a read-only folder allows, so the plugin is kept, and uninstall puts it back.
+    // The same, in a read-only folder of kept copies: no system renames within it, with or without the owner's write
+    // permission on the folder that is moved. Setup stops before the client changes, says which rename was refused and
+    // that the folder is left as it was, and records nothing; the folder keeps what it holds and its mode.
+    const lockedBoth = fixture("read-only-stale-folder-in-read-only-kept-copies"); client(["plugin", "install", lockedBoth.original]); const lockedBothFirst = state();
+    run(cli, flags); const lockedBothKept = ledger(lockedBoth).clients.antigravity.original.kept; run(cli, ["uninstall", "--antigravity"]);
+    fs.mkdirSync(lockedBothKept, { recursive: true }); fs.writeFileSync(path.join(lockedBothKept, "left-over"), "a part\n");
+    fs.chmodSync(lockedBothKept, 0o555); fs.chmodSync(keptDir(), 0o555);
+    try {
+      assert.match(run(cli, flags, false).stderr, new RegExp("Activation failed; previous payload restored\\. The folder " + escaped(lockedBothKept) +
+        " could not be set aside: E(ACCES|PERM): [^,]+, rename '" + escaped(lockedBothKept) + "' -> '" + escaped(keptDir()) +
+        "/antigravity-set-aside-[0-9a-f]{12}' \\(also with its owner's write permission added for the rename\\)\\. It is left as it was\\."));
+      assert.deepEqual(state(), lockedBothFirst, "a setup that stopped changed the client");
+      assert.deepEqual(fs.readdirSync(keptDir()), [path.basename(lockedBothKept)], "a setup that stopped left something in the kept copies");
+      assert.deepEqual(Object.keys(tree(lockedBothKept)), ["left-over"], "a setup that stopped changed the folder under the kept name");
+      assert.equal(fs.readFileSync(path.join(lockedBothKept, "left-over"), "utf8"), "a part\n", "a setup that stopped changed what the folder holds");
+      assert.equal(fs.statSync(lockedBothKept).mode & 0o777, 0o555, "a setup that stopped changed the folder's mode");
+      assert.equal(fs.statSync(keptDir()).mode & 0o777, 0o555, "a setup that stopped changed the mode of the kept copies' folder");
+      assert(!ledger(lockedBoth).clients?.antigravity, "a setup that stopped recorded the client");
+    } finally { fs.chmodSync(keptDir(), 0o755); for (const dir of kept()) fs.chmodSync(dir, 0o755); }
+    // The user's earlier plugin is read-only in the client's store: setup makes its copy in a folder of its own beside
+    // where the copy goes, which its owner can write, and renames that folder there, so the plugin is kept, and
+    // uninstall puts it back.
     const roPlugin = fixture("earlier-plugin-read-only-in-the-store"); client(["plugin", "install", roPlugin.original]);
     fs.chmodSync(path.join(roPlugin.store, NAME), 0o555); const roFirst = state(); fs.writeFileSync(path.join(roPlugin.home, "writable-store"), "fixture");
     try {
