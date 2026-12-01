@@ -26,7 +26,8 @@ com8_start() {
 # command passes here (com8 X, com8 daemon X, communicate com8 X, com8 native
 # com8 X), so help is answered here and the command never runs: a verb would
 # read it as a name or a message, and start or stop would act. model parses its
-# own help and changes nothing for it.
+# own help, and wait prints its own usage (a wait only reads; a pull refuses an
+# option it does not know), so both keep their answers.
 com8_wants_help() {
   local arg
   for arg in "$@"; do
@@ -47,7 +48,7 @@ com8_cmd() {
   local sub="${1:-}"; shift || true
   case "$sub" in
     -h|--help) com8_help; return 0 ;;
-    model) ;;
+    model|wait) ;;
     *) if com8_wants_help "$@"; then com8_help "$sub"; return 0; fi ;;
   esac
   case "$sub" in

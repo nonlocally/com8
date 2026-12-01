@@ -609,7 +609,7 @@ test("com8 X, com8 daemon X, communicate com8 X and com8 native com8 X answer he
     for (const [entry, args] of [
       [com8Bin, ["stop", "--help"]], [com8Bin, ["daemon", "stop", "--help"]],
       [communicate, ["com8", "stop", "--help"]], [communicate, ["com8", "stop", "-h"]],
-      [communicate, ["com8", "claim", "--help"]], [communicate, ["com8", "wait", "someone", "--help"]],
+      [communicate, ["com8", "claim", "--help"]],
       [communicate, ["com8", "send", "someone", "-h"]], [communicate, ["com8", "inbox", "--help"]],
       [com8Bin, ["native", "com8", "stop", "--help"]], [com8Bin, ["native", "com8", "claim", "--help"]],
     ]) {
@@ -619,6 +619,10 @@ test("com8 X, com8 daemon X, communicate com8 X and com8 native com8 X answer he
       assert(!/invalid name|stopped/.test(stdout + stderr), `${shown} acted\n${stdout}${stderr}`);
       assert(alive(pid), `${shown} stopped the daemon`);
     }
+    // wait keeps its own usage: a wait only reads, and a pull refuses an option it does not know.
+    const waited = box.run(["com8", "wait", "--unread", "--help"], { entry: communicate, ok: false });
+    assert(waited.stderr.includes("usage: communicate com8 wait"), waited.stderr);
+    assert(alive(pid), "wait --help stopped the daemon");
     // After a literal --, -h is message text, as it always was.
     assert(!box.run(["com8", "send", "someone", "--", "-h"], { entry: communicate, ok: null }).stdout.includes("Nothing was run"));
     box.run(["com8", "stop"], { entry: communicate });
