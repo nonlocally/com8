@@ -230,7 +230,8 @@ try {
   run(next, ["update", "--no-service"]);
   assert.equal(state().version, ledger(owned).integration.pluginVersion, "an update left the owned copy behind");
   assert.deepEqual(Object.keys(ledger(owned).clients), ["antigravity"], "an update registered a client nobody asked for");
-  const stale = state().version; run(next, ["setup", "--no-clients", "--no-service"]);
+  // Back to the checkout's older release, so the release changes while --no-clients holds the client still.
+  const stale = state().version; run(cli, ["setup", "--allow-downgrade", "--no-clients", "--no-service"]);
   assert.equal(state().version, stale, "--no-clients touched a client");
   run(next, ["uninstall"]); assert.equal(state().installed, false, "a full uninstall left the plugin"); assert(!ledger(owned).clients.antigravity);
   // A rollback to a release that has no plugin for this client removes the registration and puts the original back.
