@@ -6,7 +6,7 @@ a substitute agent or target another route silently.
 
 | Operation | Meaning |
 |---|---|
-| `com8 claim NAME` | Persistent identity with saved messages; no model launch implied. |
+| `com8 claim NAME` | Persistent identity with saved messages; no model launch implied. Binds no session (see below). |
 | `com8 spawn NAME --cli claude --cwd DIR` | Start and bind an execution. |
 | `com8 spawn NAME --cli codex --model-connection CONNECTION` | Start the client using an explicitly selected model connection (v0.5). |
 | `com8 model list --json` | Inspect configured model connections without exposing keys. |
@@ -60,7 +60,60 @@ qualification limits. These commands require release 0.5 or later
 - **Replied:** a response correlated to the request arrived.
 
 A session with a socket has its mail pushed, and the identity's read cursor moves
-when the socket accepts it. An agent without one pulls: `com8 wait NAME --unread`
+when the socket accepts it. A Claude Code session is pushed a name's mail when it
+carries the name natively (its `/rename` name, which `com8 adopt NAME --pane %ID`
+also sets) or when it claimed the name for itself with the `com8_claim` MCP tool:
+that claim binds the name to the session that runs the tool's server, with no
+rename. The tool runs `com8 claim NAME --mcp-session PID` with its server's parent
+as PID; the command checks that PID is one of its own parent processes, and the
+daemon binds only a live session whose record Claude Code wrote, by the process
+that runs at that pid now (its start time is read and compared). A claim without
+the flag binds nothing: one typed in a shell, and the claims that spawn, ask and
+arriving mail make. The flag guards against a mistaken binding, not a deliberate
+one: a command in a session's Bash tool that passes `--mcp-session` with that
+session's pid binds it, and the daemon's control socket trusts any process of the
+same user, as it does for pulls, reads and releases.
+
+A live Claude Code session that carries the name natively is pushed first, ahead
+of any sidecar another program planted under the name whatever their start times
+(the collision rule chooses only among Claude Code sessions), then the session the
+claim bound, and only then a planted sidecar. A name that another live session already receives is
+refused to a second session, exit status 4; it may have the name once the first
+releases it or ends. So is a name another agent is pulling, while its
+`com8 wait --unread` runs (between two pulls the name looks free). The claiming
+session's own pull does not refuse its claim: one its MCP server runs (the
+server's host is that session), or one typed in its shell with only shells and
+command-line wrappers between it and the session. The claim binds, and that pull
+then ends, as the mail is pushed from then on. A pull by another agent the session
+started from its shell (a headless Codex, a script under python or node) still
+refuses the claim. A name bound to
+a worker's seat (by spawn or `seat bind`) belongs to the agent in that seat: its
+own claim from inside the seat is a plain claim, and a claim through any other MCP
+server is refused. After such a refusal that server neither reads nor pulls the
+name's mail. A name that a sidecar planted by another program holds (an older
+daemon's `communicate-homi` sidecar, say) is claimed plainly, with no binding, as
+0.7.0 claimed it, and such a sidecar never takes a bound session's mail.
+
+The binding ends when the name is released or moves to another device, when a seat
+is bound to it, and when the session's process ends; a record left behind by a
+crash, at a pid that a later process now has, is not that session. While the
+process shows another conversation (`/clear`, `/resume`) the binding is set aside,
+and it holds again if that conversation returns. `com8 status --json` shows it as
+the identity's `bound_session`. A claim through MCP that binds no session says so
+and why (under Codex or Antigravity, or with a daemon that predates binding) and
+how the name's mail reaches its agent instead: typed into its seat when the relay
+is on, pushed to the session that carries the name natively, or by a pull. Claude Code subagents use their session's MCP server, so a
+subagent's `com8_claim` binds the main session: mail to that name keeps waking the
+main conversation after the subagent has ended.
+
+A reply to a `com8 ask` is stored in the asker's inbox and pushed to the asker's
+session, also when the waiting ask returned it: the ask's caller may have gone, so
+a reply is never dropped, and a session that asked may see the answer twice. A
+delivered ask ends with how to answer:
+`communicate com8 reply TOKEN "<answer>" --from NAME`, and the `com8_reply` MCP
+tool with its arguments `token`, `from` and `message`.
+
+An agent without a socket pulls: `com8 wait NAME --unread`
 hands over the mail the identity has not been given yet, or waits for the next
 message. A plain `com8 wait` returns only mail that arrives after it starts and
 moves nothing.
@@ -145,9 +198,9 @@ older mail.
 
 The daemon refuses a pull for a name not claimed on this device as a local
 identity (a proxy included), for a boxed identity, for one whose seat has the
-keyboard relay on, and for a name whose session record names a running process
-with a socket file: their mail goes elsewhere. The check is repeated while a pull
-waits and ends it. A name whose session is down for a moment is not refused, and
+keyboard relay on, for a name whose session record names a running process
+with a socket file, and for a name bound to a live session by its `com8_claim`:
+their mail goes elsewhere. The check is repeated while a pull waits and ends it. A name whose session is down for a moment is not refused, and
 the mail held for that session can be pulled in the gap.
 
 One caller at a time pulls for a name. A second caller is refused: at once when

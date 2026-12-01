@@ -754,7 +754,8 @@ class Com8:
                             "device": e.get("home")},
                         "surface": e.get("surface"),
                         "card": e.get("card"),
-                        "supervision": e.get("supervision")}
+                        "supervision": e.get("supervision"),
+                        "session": e.get("session")}
                     for n, e in self.identities.items()}
         # A name that became live supersedes its parked copy; round-trip the rest.
         for n in [n for n in self._parked_idents if n in data]:
@@ -1002,6 +1003,238 @@ class Com8:
                 return live[0]
         return cands[0] if cands else None
 
+    # -- the claim binding ---------------------------------------------------------
+    #
+    # A session is pushed a name's mail when it carries the name natively (the
+    # `name` in its session record, set by /rename or `com8 adopt`), or when it
+    # claimed the name FOR ITSELF through its own COM8 MCP server (com8_claim).
+    # The second is a binding: the identity records the one Claude Code session
+    # that claimed it, as that session's record described it at the claim. Only
+    # the MCP tool asks for one (`claim --mcp-session PID`, PID being the
+    # server's parent); a claim from a shell, from spawn or from an ask never
+    # binds. Nothing is typed into a pane and no session is renamed.
+    #
+    # Native beats bound: a live session that carries the name natively is
+    # where native routing (route, SendMessage) resolves the name too, and it
+    # is how 0.7.0 delivered; the binding is used only when no such session is
+    # live. A binding lasts as long as the session's process. It is SET ASIDE,
+    # not ended, while that process shows another conversation (/clear,
+    # /resume change the record's sessionId; Claude Code sets a /rename name
+    # aside in the same way) and is live again if the conversation comes back.
+    # It ENDS when the name is released or leaves, when a seat is bound to the
+    # name (spawn binds one), and on proof that the session is gone: its pid is
+    # not running, or the record at that pid describes another process
+    # (another startedAt or procStart: the pid was reused).
+
+    def _claude_record(self, pid):
+        """The Claude Code session record `<sessions>/<pid>.json` for `pid`, or
+        None. Only a record Claude Code wrote counts: its `version` is Claude
+        Code's own (a number such as 2.1.0). A sidecar that a daemon or bridge
+        planted (`communicate-com8`, `communicate-peer`, an older daemon's
+        `communicate-homi`) is never a session to bind."""
+        d = _read_json(os.path.join(self.sessdir, "%d.json" % pid), None)
+        if (not isinstance(d, dict) or d.get("pid") != pid
+                or not re.match(r"[0-9]", str(d.get("version") or ""))
+                or not d.get("messagingSocketPath")):
+            return None
+        return d
+
+    def _binding_for_pid(self, pid):
+        """(binding, None) for the live Claude Code session whose process is
+        `pid`, or (None, why not)."""
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return None, "process %d is not running" % pid
+        rec = self._claude_record(pid)
+        if rec is None:
+            return None, "process %d is not a Claude Code session with a messaging socket" % pid
+        if not self._same_process(pid, rec):
+            return None, ("the session record at pid %d was left by an earlier process, not by "
+                          "the one running there now" % pid)
+        if not os.path.exists(rec["messagingSocketPath"]):
+            return None, "the Claude Code session in process %d has no messaging socket yet" % pid
+        b = {"pid": pid, "bound_at": time.time()}
+        for k in ("sessionId", "startedAt", "procStart"):
+            if rec.get(k) is not None:
+                b[k] = rec[k]
+        return b, None
+
+    def _binding_state(self, b):
+        """("live" | "elsewhere" | "away" | "ended", record) for a binding.
+        Only proof that the session is gone ends it; a record that cannot be
+        read at the moment (it may be part way through a write) does not."""
+        pid = b.get("pid")
+        try:
+            os.kill(int(pid), 0)
+        except (OSError, TypeError, ValueError):
+            return "ended", None
+        rec = self._claude_record(int(pid))
+        if rec is None:
+            return "away", None
+        for k in ("startedAt", "procStart"):
+            if b.get(k) is not None and rec.get(k) != b[k]:
+                return "ended", None       # another process has this pid now
+        if not self._same_process(int(pid), rec):
+            return "ended", None           # the record outlived its process; the pid is another's
+        if b.get("sessionId") and rec.get("sessionId") != b["sessionId"]:
+            return "elsewhere", rec        # the same process, another conversation
+        if not os.path.exists(rec["messagingSocketPath"]):
+            return "away", rec
+        return "live", rec
+
+    PROC_START_SLACK_S = 2.0   # how far apart two readings of one process's start may be
+    PROC_START_CACHE_S = 10.0  # how long one reading of a pid's start is used
+
+    def _same_process(self, pid, rec):
+        """False on proof that the process now at `pid` did not write `rec`: it
+        started after the record was written (startedAt), or not when the
+        record's procStart says. A crashed session's record left at a pid that
+        another process has since taken is not that process's. True when the
+        start cannot be read."""
+        cache = self.__dict__.setdefault("_proc_starts", {})
+        now = time.monotonic()
+        seen = cache.get(pid)
+        if seen and now - seen[0] < self.PROC_START_CACHE_S:
+            started = seen[1]
+        else:
+            started = _process_started(pid)
+            cache[pid] = (now, started)
+        if started is None:
+            return True
+        recorded = _lstart_epoch(rec.get("procStart"))
+        if recorded is not None and abs(recorded - started) > self.PROC_START_SLACK_S:
+            return False
+        at = rec.get("startedAt")
+        if (isinstance(at, (int, float)) and not isinstance(at, bool)
+                and started > at / 1000.0 + self.PROC_START_SLACK_S):
+            return False
+        return True
+
+    @staticmethod
+    def _same_session(a, b):
+        """Do two bindings name one session: the same process (pid and start)
+        showing the same conversation?"""
+        return all(a.get(k) == b.get(k) for k in ("pid", "startedAt", "procStart", "sessionId"))
+
+    def _end_binding(self, name, b, why):
+        """End `name`'s binding `b`, unless a later claim has replaced it."""
+        with self.mu:
+            ent = self.identities.get(name)
+            if not ent or ent.get("session") != b:
+                return
+            ent.pop("session", None)
+        self._persist_identities()
+        self.log("session binding ended:", name, "pid", b.get("pid"), "-", why)
+
+    def _bound_session(self, name):
+        """The live session `name` is bound to, as its record (with "bound":
+        True), or None. Ends the binding when the session is gone."""
+        with self.mu:
+            ent = self.identities.get(name)
+            b = ent.get("session") if ent else None
+            seat = ent.get("seat") if ent else None
+        if not b:
+            return None
+        if seat:
+            # A seat is the name's execution (seat bind ends a binding, and a
+            # claim of a seated name never makes one): never the session.
+            self._end_binding(name, b, "seat %s is bound to the name" % seat)
+            return None
+        state, rec = self._binding_state(b)
+        if state == "ended":
+            self._end_binding(name, b, "its session is gone")
+            return None
+        return dict(rec, bound=True) if state == "live" else None
+
+    @staticmethod
+    def _genuine_session(d):
+        """Did Claude Code write this record (its version is Claude Code's own,
+        a number), rather than a daemon or bridge that planted it?"""
+        return bool(re.match(r"[0-9]", str((d or {}).get("version") or "")))
+
+    def _route(self, name, smap=None, measured=None):
+        """(session, "native" | "bound") for where `name`'s mail is pushed, or
+        (None, None). A live Claude Code session that carries the name
+        natively comes first (the collision rule picks one), then the live
+        session its claim bound, then a sidecar another program planted under
+        the name (as 0.7.0 pushed there): a plant never displaces a binding."""
+        if smap is None:
+            smap = self._scan_sidecars()
+        genuine, planted = self._native_split(smap.get(name) or [])
+        native = self._choose_session(genuine, measured)
+        if native:
+            return native, "native"
+        bound = self._bound_session(name)
+        if bound:
+            return bound, "bound"
+        plant = self._choose_session(planted, measured)
+        return (plant, "native") if plant else (None, None)
+
+    def _native_split(self, cands):
+        """(sidecars Claude Code wrote, sidecars another program planted) of
+        a name's candidates. A genuine session beats any plant, whatever their
+        start times; the collision rule chooses within each kind only."""
+        genuine = [d for d in cands if self._genuine_session(d)]
+        return genuine, [d for d in cands if not self._genuine_session(d)]
+
+    @staticmethod
+    def _own_pull(callers, pid):
+        """Is the pull described by `callers` the session `pid`'s own? An MCP
+        pull (its command was given the server's parent as host) is the
+        session's when that host is the session. A pull typed in a shell is the
+        session's when only shells and command-line wrappers stand between it
+        and the session: an agent the session started from its shell (a
+        headless Codex, a script under python or node) that pulls its own name
+        is another agent. Said, not proved, as anything on the control socket."""
+        if not isinstance(callers, dict):
+            return False
+        if callers.get("host") is not None:
+            return callers["host"] == pid
+        chain = callers.get("chain") or []
+        pids = [p for p, _ in chain]
+        if pid not in pids:
+            return False
+        return all(_shell_command(comm) for _, comm in chain[:pids.index(pid)])
+
+    def _session_for(self, name, smap=None, measured=None):
+        """Where `name`'s mail is pushed (see `_route`), or None."""
+        return self._route(name, smap, measured)[0]
+
+    def _bind_conflict(self, name, b, native=True):
+        """Why `b` may not take `name`, or None: another live session already
+        receives the name's mail, natively or by its own binding. The first
+        one keeps it until it releases the name or ends. `native=False` looks
+        at the binding only (no scan of the sessions directory)."""
+        with self._pull_mu:
+            pulling = (self._pullers.get(name) is not None
+                       and not self._own_pull(self._pull_callers.get(name), b["pid"]))
+        if pulling:
+            # An agent with no socket (Codex, Antigravity) that claimed the name
+            # and is pulling its mail is its live receiver. Refused, not made a
+            # plain claim: through MCP a plain claim lets the claimant pull as
+            # well, and the two would split the name's mail. Only a running
+            # pull is seen: between two pulls the name looks free. The claiming
+            # session's own pull (see _own_pull) does not refuse it: the claim
+            # binds, and that pull ends at its next look, as the mail is pushed
+            # from then on.
+            return ("%s is being pulled by another agent (a com8 wait --unread is running for it), "
+                    "which receives its mail" % name)
+        native = native and self._choose_session(
+            self._native_split(self._scan_sidecars().get(name) or [])[0])
+        if native and native.get("pid") != b["pid"]:
+            return ("%s is carried natively by another live session (pid %s), "
+                    "which receives its mail" % (name, native.get("pid")))
+        with self.mu:
+            ent = self.identities.get(name)
+            cur = ent.get("session") if ent else None
+        if cur and not self._same_session(cur, b):
+            state, _rec = self._binding_state(cur)
+            if state == "live":
+                return ("%s is bound to another live Claude Code session (pid %s), "
+                        "which receives its mail" % (name, cur.get("pid")))
+        return None
+
     def _reply_addr(self, from_name):
         """Reply address for a delivered turn. NEVER the recipient's own
         socket: a protocol-faithful peer replying to `from` would loop the
@@ -1047,7 +1280,7 @@ class Com8:
                 else:
                     return  # container down: hold mail durably
             if sess is None:
-                sess = self._choose_session(self._scan_sidecars().get(name) or [])
+                sess = self._session_for(name)
             if not sess:
                 # The seat relay: a surface that cannot be mailboxed (codex,
                 # a REPL) still has a KEYBOARD. If this identity is bound to
@@ -1086,6 +1319,18 @@ class Com8:
 
     def _ask_token(self, asker, corr):
         return "%s@%s~%s" % (asker, self.device, corr)
+
+    @staticmethod
+    def _reply_hint(text, token, replier):
+        """An ask as its recipient is handed it: the question, then how to
+        answer, as a command and as the com8_reply MCP tool with that tool's
+        exact argument names (a model with only the command form guessed them).
+        The token is written once, after `com8 reply `: a fleet link rewrites
+        the token's device there (`_recv_envelope`), and a seat delivery
+        looks for `communicate com8 reply` to know that a reply path is given."""
+        return ("%s\n\n[reply with: communicate com8 reply %s \"<answer>\" --from %s"
+                " | or with the com8_reply tool: token = the token after \"com8 reply\","
+                " from = \"%s\", message = your answer]" % (text, token, replier, replier))
 
     def _register_ask(self, corr, asker, target):
         slot = {"ev": threading.Event(), "reply": None, "from": None,
@@ -1143,8 +1388,7 @@ class Com8:
                         % (asker, r.get("err"))}
         corr = uuid.uuid4().hex
         token = self._ask_token(asker, corr)
-        wrapped = ("%s\n\n[reply with: communicate com8 reply %s \"<answer>\" "
-                   "--from %s]" % (text, token, to.split("@", 1)[0]))
+        wrapped = self._reply_hint(text, token, to.split("@", 1)[0])
         slot = self._register_ask(corr, asker, to.split("@", 1)[0])
         r = self._do_send(to, wrapped, asker)
         if not r.get("ok"):
@@ -1178,6 +1422,11 @@ class Com8:
             return {"ok": True, "routed": "link:%s" % dev}
         filled = self._fill_ask(corr, text, from_name or "unknown")
         if asker:
+            # Stored, and pushed to the asker's session, even when the waiting
+            # ask has the reply too: filling the ask does not prove its caller
+            # still waits (it may have been killed or cancelled, or the wait
+            # may be timing out), and a reply is never dropped. A session that
+            # asked may therefore see an answer twice.
             self._store(asker, {"ts": time.time(), "msg_id": uuid.uuid4().hex,
                                 "from": "", "from_name": from_name, "text": text,
                                 "corr": corr})
@@ -1307,7 +1556,15 @@ class Com8:
             # Opting in accepts that mail senders granted this name may drive
             # the seat, exactly like allow_seats.
             ent["seat_relay"] = bool(relay)
+            # The name's execution is this seat now (spawn binds its new seat
+            # here): a session that claimed the name, as a coordinator may
+            # before it starts a worker under that name, stops being pushed
+            # the worker's mail.
+            unbound = ent.pop("session", None)
         self._persist_identities()
+        if unbound:
+            self.log("session binding ended:", name, "pid", unbound.get("pid"),
+                     "- seat", seat, "bound to the name")
         self.log("bound seat", seat, "->", name)
         return {"ok": True, "seat": seat, "name": name}
 
@@ -1486,6 +1743,7 @@ class Com8:
     # a process holds one daemon.
     _pull_mu = threading.Lock()
     _pullers = {}            # name -> the caller that holds it
+    _pull_callers = {}       # name -> the pids its holder's command said it runs under
     _pull_lost = {}          # name -> when its holder was last found to be gone (monotonic)
     _pull_cursor = {}        # name -> where a pull last moved the read cursor to
     PULL_BEAT_S = 5.0        # how often a waiting pull checks that its caller is still there
@@ -1513,6 +1771,10 @@ class Com8:
             return "%s has a seat relay; its mail is typed into its seat" % name
         if self._choose_session(self._scan_sidecars().get(name) or []):
             return "%s has a live session; its mail is pushed there" % name
+        bound = self._bound_session(name)
+        if bound:
+            return ("%s has a live session that claimed it (pid %s); its mail is pushed there"
+                    % (name, bound.get("pid")))
         return None
 
     def _pull_batch(self, lines, cur):
@@ -1638,6 +1900,7 @@ class Com8:
             with self._pull_mu:
                 if self._pullers.get(name) is me:
                     del self._pullers[name]
+                    self._pull_callers.pop(name, None)
                     if gone:
                         # However its wait ended, the holder was not there to
                         # the end: a caller waiting behind it may take over.
@@ -1686,6 +1949,19 @@ class Com8:
                                 # The holder ended its wait in the ordinary way.
                                 return answer(taken)
                             self._pullers[name] = holder = me
+                            # What the pull's command says it runs under (its
+                            # parent pids): a session's claim of a name its own
+                            # pull holds is not another agent's (see
+                            # _bind_conflict). Said, not proved, as anything
+                            # on this socket.
+                            callers = req.get("callers")
+                            host = req.get("host")
+                            self._pull_callers[name] = {
+                                "chain": [(c[0], str(c[1])) for c in callers
+                                          if isinstance(c, list) and len(c) == 2
+                                          and isinstance(c[0], int) and not isinstance(c[0], bool)][:64]
+                                if isinstance(callers, list) else [],
+                                "host": host if isinstance(host, int) and not isinstance(host, bool) else None}
                             # Whoever was lost has now been replaced: a later
                             # caller must not take the name on that account.
                             self._pull_lost.pop(name, None)
@@ -1840,8 +2116,7 @@ class Com8:
             ent = self.identities.get(name)
         if not ent or ent.get("kind") != "local":
             return {"ok": False, "err": "%s is not a local identity here" % name}
-        cands = self._scan_sidecars().get(name) or []
-        sess = self._choose_session(cands)
+        sess = self._session_for(name)
         live = bool(sess and probe(sess["messagingSocketPath"]) == "live")
         with self.mail_mu:
             lines = len(self._inbox_lines(name))
@@ -2378,6 +2653,132 @@ class Com8:
         # put it where the record says it lives, or the record is a lie.
         return {"ok": True, "workspace": self._workspace_of(name)}
 
+    def _do_claim_for_session(self, name, pid, boxed=False, cwd=None, worktree=False):
+        """com8_claim from a Claude Code session's own MCP server: claim `name`
+        and bind it to that session (see "the claim binding"). `pid` is the MCP
+        server's parent, which the CLI found among its own ancestors. Where it
+        is not a live Claude Code session (the server runs under Codex or
+        Antigravity), this is a plain claim and the answer says why nothing is
+        bound. Where another live session already receives the name's mail,
+        nothing changes and the claim is refused: the first session keeps the
+        name until it releases it or ends."""
+        if boxed:
+            return {"ok": False, "err": "a boxed identity's mail goes to its container; "
+                                        "it is not bound to a session"}
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+            return {"ok": False, "err": "invalid mcp_session (want the pid of the Claude Code "
+                                        "process that runs this MCP server)"}
+        with self.mu:
+            ent = self.identities.get(name)
+            seat = ent.get("seat") if ent and ent.get("kind") == "local" else None
+        if seat:
+            # The name is a worker's: spawn or `seat bind` made that seat its
+            # execution. The agent in the seat may claim its own name (a Codex
+            # worker does, to pull its mail), as a plain claim. Anybody else is
+            # refused: a plain claim would open the worker's mail to its pull.
+            if not self._runs_in_seat(pid, seat):
+                return self._seat_refusal(name, seat)
+            r = self._do_claim(name, cwd=cwd, worktree=worktree)
+            return dict(r, bound=None, arrives=self._arrival(name), unbound=(
+                "%s runs in its seat %s, where this agent runs, so the claim binds no session"
+                % (name, seat))) if r.get("ok") else r
+        b, why = self._binding_for_pid(pid)
+        if b is None:
+            r = self._do_claim(name, cwd=cwd, worktree=worktree)
+            return dict(r, bound=None, unbound=why, arrives=self._arrival(name)) if r.get("ok") else r
+        refusal = self._bind_conflict(name, b)
+        if refusal:
+            return {"ok": False, "err": refusal + "; it keeps the name until it releases it or ends",
+                    "bound": None, "held": True}
+        genuine, planted = self._native_split(self._scan_sidecars().get(name) or [])
+        plant = None if genuine else self._choose_session(planted)
+        if plant:
+            # Another program planted a sidecar under the name (an older daemon,
+            # HOMI, writes `communicate-homi`; a bridge `communicate-peer`).
+            # Claimed as 0.7.0 claimed it, plainly, and bound to no session. A
+            # follow-up will refuse names that a running HOMI holds, before any
+            # move between computers; that supersedes this.
+            r = self._do_claim(name, cwd=cwd, worktree=worktree)
+            return dict(r, bound=None, arrives=self._arrival(name), unbound=(
+                "%s is held by a sidecar that another program planted (%s, pid %s), not by a Claude "
+                "Code session, so this claim binds no session" % (
+                    name, plant.get("version") or "no version", plant.get("pid")))) if r.get("ok") else r
+        r = self._do_claim(name, cwd=cwd, worktree=worktree)
+        if not r.get("ok"):
+            return r
+        with self.claim_mu:
+            # Two sessions binding one name at once: the first to get here wins.
+            refusal = self._bind_conflict(name, b, native=False)
+            if refusal:
+                return {"ok": False, "err": refusal + "; it keeps the name until it releases it or ends",
+                        "bound": None, "already": True, "held": True}
+            with self.mu:
+                ent = self.identities.get(name)
+                if not ent or ent.get("kind") != "local" or ent.get("boxed"):
+                    return {"ok": False, "err": "%s is not a local identity here" % name}
+                seat = ent.get("seat")
+                prev = ent.get("session")
+                same = bool(prev) and self._same_session(prev, b)
+                if not seat and not same:
+                    # One hold of the lock with the seat check: `seat bind`
+                    # sets a seat and ends a binding under this lock too.
+                    ent["session"] = b
+            if seat:
+                # A seat was bound to the name while this claim was made.
+                return self._seat_refusal(name, seat)
+            if not same:
+                self._persist_identities()
+        if same:
+            b = prev
+        else:
+            self.log("bound", name, "to the Claude Code session in pid", b["pid"],
+                     "(moved from pid %s)" % prev.get("pid") if prev else "")
+        # Mail that waited for the name goes to the session at once.
+        threading.Thread(target=self._safe_deliver, args=(name,), daemon=True).start()
+        return dict(r, bound={"pid": b["pid"], "sessionId": b.get("sessionId")},
+                    moved_from=(prev.get("pid") if prev and not same else None))
+
+    def _arrival(self, name):
+        """How `name`'s mail reaches its agent now, in words, for a claim that
+        binds no session; None when it waits to be pulled. In delivery's own
+        order: a session first, then the seat relay."""
+        sess, how = self._route(name)
+        if sess and how == "native" and self._genuine_session(sess):
+            return ("its mail is pushed natively to the session that carries the name (pid %s), so "
+                    "there is nothing to pull" % sess.get("pid"))
+        if sess and how == "native":
+            return ("its mail goes to that sidecar (pid %s), as in 0.7.0, and a pull of it is refused"
+                    % sess.get("pid"))
+        if sess:
+            return "its mail is pushed to the session that claimed it (pid %s)" % sess.get("pid")
+        with self.mu:
+            ent = dict(self.identities.get(name) or {})
+        if ent.get("seat") and ent.get("seat_relay"):
+            return ("its mail is typed into seat %s (its relay is on), so there is nothing to pull"
+                    % ent["seat"])
+        return None
+
+    @staticmethod
+    def _seat_refusal(name, seat):
+        return {"ok": False, "held": True, "bound": None,
+                "err": ("%s is bound to a worker's seat (%s): its mail goes to the agent there, so this "
+                        "session may not claim it, pull it or read it. Choose another name; if that worker "
+                        "is gone, release the name (com8 release %s) and claim it again"
+                        % (name, seat, name))}
+
+    def _runs_in_seat(self, pid, seat):
+        """Is process `pid` the process in `seat` (a pane of this daemon's own
+        tmux server), or one of its descendants? False whenever that cannot be
+        measured: a remote seat, no tmux, or an unreadable process table."""
+        if not re.match(r"%[0-9]+\Z", str(seat)):
+            return False
+        try:
+            pane = self._seat_drv()._field(seat, "#{pane_pid}")
+        except Exception:
+            return False
+        chain = _ancestor_pids(pid) if pane.isdigit() else None
+        return bool(chain) and int(pane) in chain
+
     def _workspace_of(self, name):
         with self.mu:
             ent = self.identities.get(name) or {}
@@ -2553,9 +2954,11 @@ class Com8:
                     # claimed_at first: _do_claim above stamped a fresh
                     # time.time(), so without restoring it every daemon restart
                     # reset the age of every address to zero.
+                    # A session binding comes back as it was saved; the
+                    # first look at it ends it if its session has gone.
                     for k in ("claimed_at", "seat", "seat_relay", "aliases",
                               "workspace", "place", "surface", "card",
-                              "supervision"):
+                              "supervision", "session"):
                         if e.get(k) is not None:
                             self.identities[name][k] = e[k]
         self._persist_identities()
@@ -3384,6 +3787,7 @@ class Com8:
                 if fleet:
                     return {"ok": False, "err": "unknown or ungranted"}
                 self._do_claim(to)  # device link: auto-claim as before
+            # Pushed as well, as in _do_reply: a reply is never dropped.
             self._store(to, {"ts": time.time(), "msg_id": mid, "from": "",
                              "from_name": proxy_name, "via": device,
                              "text": text, "corr": corr})
@@ -3703,6 +4107,19 @@ class Com8:
         # was measured before: this daemon's own sockets, a boxed agent's
         # published socket, the session a name resolves to, and every session
         # of a name that has more than one.
+        # A name no live session carries natively is routed to the session its
+        # claim bound, when that one is live: it is measured as well.
+        binds = {}
+        for n, sockp, claimed, kind, home, seat, boxed in items:
+            with self.mu:
+                b = (self.identities.get(n) or {}).get("session")
+            if kind == "proxy" or boxed or not b:
+                continue
+            bstate, brec = self._binding_state(b)
+            if bstate == "ended":
+                self._end_binding(n, b, "its session is gone")
+            else:
+                binds[n] = (b, bstate, brec)
         wanted = list(own.values()) if fresh_probe else []
         for n, sockp, claimed, kind, home, seat, boxed in items:
             if kind == "proxy":
@@ -3712,6 +4129,8 @@ class Com8:
                 wanted.append(sockp)
             elif len(cands) > 1 or (cands and fresh_probe):
                 wanted.extend(d.get("messagingSocketPath") or "" for d in cands)
+            if fresh_probe and n in binds and binds[n][1] == "live":
+                wanted.append(binds[n][2]["messagingSocketPath"])
         measured = probe_many(wanted)
         for label, p in own.items():
             st = measured[p] if fresh_probe else "unknown"
@@ -3740,7 +4159,14 @@ class Com8:
                 }
                 continue
             cands = smap.get(n) or []
-            sess = self._choose_session(cands, measured)
+            # As `_route`: a genuine native session, then the bound one, then a plant.
+            genuine, planted = self._native_split(cands)
+            sess = self._choose_session(genuine, measured)
+            bind = binds.get(n)
+            if not sess and bind and bind[1] == "live":
+                sess = dict(bind[2], bound=True)
+            if not sess:
+                sess = self._choose_session(planted, measured)
             if sess and fresh_probe:
                 alive = measured[sess["messagingSocketPath"]] == "live"
                 state, prov = ("live", "probed") if alive else ("stored", "probed")
@@ -3759,11 +4185,19 @@ class Com8:
                           "session": ({"pid": sess.get("pid"),
                                        "socket": sess.get("messagingSocketPath"),
                                        "kind": sess.get("kind"),
-                                       "startedAt": sess.get("startedAt")}
+                                       "startedAt": sess.get("startedAt"),
+                                       "bound": bool(sess.get("bound"))}
                                       if sess else None)},
                 "inbox": {"count": count, "undelivered": max(0, count - cur)},
                 "seat": seat,
                 "surface": self._measure_surface(seat),
+                # The session that claimed this name for itself, if any: live,
+                # elsewhere (it shows another conversation) or away (its record
+                # or socket cannot be read now). A natively named live session
+                # still comes first.
+                "bound_session": ({"pid": bind[0].get("pid"),
+                                   "sessionId": bind[0].get("sessionId"),
+                                   "state": bind[1]} if bind else None),
             }
         with self.mu:
             linkents = {d: dict(e) for d, e in self.links.items()}
@@ -3833,6 +4267,11 @@ class Com8:
             return self._do_wait(req.get("name", ""),
                                  float(req.get("timeout") or 60),
                                  after_msg_id=req.get("after_msg_id"))
+        if op == "claim" and req.get("mcp_session") is not None:
+            return self._do_claim_for_session(req.get("name", ""), req.get("mcp_session"),
+                                              boxed=bool(req.get("boxed")),
+                                              cwd=req.get("cwd"),
+                                              worktree=bool(req.get("worktree")))
         if op == "claim":
             return self._do_claim(req.get("name", ""),
                                   boxed=bool(req.get("boxed")),
@@ -4066,9 +4505,21 @@ class Com8:
                 except Exception as e:
                     self.log("plant failed:", name, e)
                 continue
-            sess = self._choose_session(smap.get(name) or [])
-            if sess:
+            sess, how = self._route(name, smap)
+            if how == "native":
                 self._unplant(name)
+                try:
+                    self._deliver_pending(name, sess)
+                except Exception as e:
+                    self.log("drain failed:", name, e)
+            elif how == "bound":
+                # The session that claimed the name carries another name
+                # natively, so our sidecar stays: native discovery keeps
+                # resolving the name to our socket, which stores and pushes.
+                try:
+                    self._plant(name)
+                except Exception as e:
+                    self.log("plant failed:", name, e)
                 try:
                     self._deliver_pending(name, sess)
                 except Exception as e:
@@ -5710,6 +6161,81 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
             "as": as_name, "merged": merged}
 
 
+def _lstart_epoch(text):
+    """`ps -o lstart=` text read in UTC, as Claude Code records its procStart
+    ("Sat Nov 28 00:02:04 2026"), in seconds since the epoch; None if it is not
+    such a time."""
+    import calendar
+    try:
+        return float(calendar.timegm(time.strptime(" ".join(str(text).split()),
+                                                   "%a %b %d %H:%M:%S %Y")))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _process_started(pid):
+    """When process `pid` started, in seconds since the epoch, or None when that
+    cannot be read. Linux: /proc/PID/stat's starttime after /proc/stat's btime;
+    elsewhere `ps -o lstart=` in UTC, which is how Claude Code measures its own
+    procStart."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+        with open("/proc/stat") as f:
+            btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
+        return btime + ticks / float(os.sysconf("SC_CLK_TCK"))
+    except (OSError, ValueError, IndexError, StopIteration):
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=5,
+                             env=dict(os.environ, LC_ALL="C", TZ="UTC")).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return _lstart_epoch(out)
+
+
+def _ancestor_chain(pid=None):
+    """[(pid, command name)] for `pid` (default: this process's parent) and its
+    parents, nearest first, from the process table as `com8 adopt` reads it;
+    None when the table cannot be read."""
+    try:
+        out = subprocess.run(["ps", "-eo", "pid=,ppid=,comm="], capture_output=True,
+                             text=True, timeout=5, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    parent, comm = {}, {}
+    for line in out.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) >= 2 and fields[0].isdigit() and fields[1].isdigit():
+            parent[int(fields[0])] = int(fields[1])
+            comm[int(fields[0])] = fields[2].strip() if len(fields) > 2 else ""
+    chain, seen, pid = [], set(), (os.getppid() if pid is None else pid)
+    while pid > 1 and pid not in seen and len(chain) < 64:
+        seen.add(pid)
+        chain.append((pid, comm.get(pid, "")))
+        pid = parent.get(pid, 0)
+    return chain
+
+
+def _ancestor_pids(pid=None):
+    """The pids of `_ancestor_chain`, nearest first; None when the table cannot
+    be read."""
+    chain = _ancestor_chain(pid)
+    return None if chain is None else [p for p, _ in chain]
+
+
+# Programs that may stand between a session and a pull typed in its shell
+# without being another agent: shells and the wrappers a command line uses.
+_SHELL_COMMANDS = frozenset(("sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "csh",
+                             "tcsh", "env", "nohup", "timeout", "setsid", "stdbuf",
+                             "nice", "time"))
+
+
+def _shell_command(comm):
+    return os.path.basename(str(comm or "")).lstrip("-") in _SHELL_COMMANDS
+
+
 def _call(req, timeout=10.0):
     path = os.path.join(state_root(), "com8.sock")
     # Carry the control credential if one exists (harmless when the daemon isn't
@@ -5991,7 +6517,7 @@ def _wait_args(args, pull):
     return names[0], to
 
 
-def _cli_pull(name, to, as_json, ack_on_stdin):
+def _cli_pull(name, to, as_json, ack_on_stdin, host=None):
     """`wait <name> --unread`: print the mail the name has not been given yet,
     and acknowledge it to the daemon only after it has been printed.
 
@@ -6014,7 +6540,13 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
             _say((reply.get("err") or "timeout") + "\n")
         return code
 
-    req = {"op": "wait", "name": name, "timeout": to, "unread": True}
+    # What this command runs under, and its MCP server's host when it has one:
+    # a claim by the session whose own pull this is is then not refused as
+    # another agent's (_own_pull).
+    req = {"op": "wait", "name": name, "timeout": to, "unread": True,
+           "callers": [[p, c] for p, c in (_ancestor_chain() or [])]}
+    if host is not None:
+        req["host"] = host
     try:
         with open(os.path.join(state_root(), "control.token")) as f:
             tok = f.read().strip()
@@ -6196,13 +6728,24 @@ def cli_call(argv):
                  "  --unread: exit 2 = no daemon served the pull: none is running, it went away, or it predates\n"
                  "            the pull and must be restarted\n")
         pull = "--unread" in args
+        host = None
+        if pull and "--mcp-session" in args:
+            # Set by com8_wait's pull, to its MCP server's parent (as claim's).
+            i = args.index("--mcp-session")
+            value = args[i + 1] if i + 1 < len(args) else ""
+            args = args[:i] + args[i + 2:]
+            parents = _ancestor_pids()
+            if not value.isdigit() or (parents is not None and int(value) not in parents):
+                sys.stderr.write("--mcp-session needs a parent process of this command\n")
+                return 1
+            host = int(value)
         parsed = _wait_args(args, pull)
         if parsed is None:
             sys.stderr.write(usage)
             return 1
         name, to = parsed
         if pull:
-            return _cli_pull(name, to, "--json" in args, "--ack-on-stdin" in args)
+            return _cli_pull(name, to, "--json" in args, "--ack-on-stdin" in args, host)
         # A plain wait: the daemon takes the timeout as it always has (0 is a
         # minute, a negative one ends at once).
         r = _call({"op": "wait", "name": name, "timeout": to}, timeout=max(to, 0.0) + 15)
@@ -6226,6 +6769,31 @@ def cli_call(argv):
                 sys.stderr.write("--cwd needs a path\n")
                 return 1
             args = args[:i] + args[i + 2:]
+        # Set only by the com8_claim MCP tool, to its server's parent pid: the
+        # claim is that Claude Code session's claim for itself, and binds the
+        # name to it. A claim typed in a shell, a Claude session's Bash tool
+        # included, has no such flag and binds nothing.
+        mcp_session = None
+        unbound_note = None
+        if op == "claim" and "--mcp-session" in args:
+            i = args.index("--mcp-session")
+            value = args[i + 1] if i + 1 < len(args) else ""
+            if not value.isdigit() or int(value) <= 1:
+                sys.stderr.write("--mcp-session needs the pid of the Claude Code process "
+                                 "that runs the MCP server\n")
+                return 1
+            mcp_session = int(value)
+            args = args[:i] + args[i + 2:]
+            parents = _ancestor_pids()
+            if parents is None:
+                # Nothing proves which session asked: claim, and bind nothing.
+                unbound_note = "the process table could not be read, so no session could be bound"
+                mcp_session = None
+            elif mcp_session not in parents:
+                sys.stderr.write("--mcp-session %d is not a parent process of this command; only "
+                                 "the com8_claim MCP tool sets it, for the session that runs its "
+                                 "server\n" % mcp_session)
+                return 1
         args = [a for a in args if a not in ("--boxed", "--worktree")]
         if not args:
             sys.stderr.write("usage: communicate com8 %s <name> "
@@ -6239,7 +6807,36 @@ def cli_call(argv):
                 req["cwd"] = cwd
             if worktree:
                 req["worktree"] = True
+            if mcp_session is not None:
+                req["mcp_session"] = mcp_session
         r = _call(req)
+        if r.get("ok") and (mcp_session is not None or unbound_note) and not r.get("boxed"):
+            # Printed, not written to stderr: the MCP tool returns what this
+            # prints, and an agent told only "claimed" would wait for pushes.
+            done = "was already claimed" if r.get("already") else "claimed"
+            pull = "pull its mail with com8_wait and unread: true, or read it with com8_inbox"
+            bound = r.get("bound")
+            if unbound_note:
+                print("%s %s, but %s: its mail is not pushed to this session. Until a claim from this "
+                      "session binds it, %s" % (args[0], done, unbound_note, pull))
+            elif "bound" not in r:
+                print("%s %s, but the COM8 daemon that answered predates session binding, so no session "
+                      "was bound and its mail is not pushed here. Restart the daemon (com8 stop, then "
+                      "com8 start) and claim the name again; until then %s" % (args[0], done, pull))
+            elif bound:
+                print("%s %s; messages to it are pushed into this Claude Code session "
+                      "(pid %s), which they wake when it is idle%s"
+                      % (args[0], done, bound.get("pid"),
+                         " (moved from the session in pid %s)" % r["moved_from"]
+                         if r.get("moved_from") else ""))
+            elif r.get("arrives"):
+                # It reaches its agent another way: say which, not "pull".
+                print("%s %s; %s: %s" % (args[0], done, r.get("unbound") or "no session is bound",
+                                         r["arrives"]))
+            else:
+                print("%s %s. Its mail is not pushed to this session (%s): %s"
+                      % (args[0], done, r.get("unbound") or "no Claude Code session", pull))
+            return 0
         if r.get("ok"):
             if r.get("boxed"):
                 print("claimed %s (boxed). Publish these from the container:" % args[0])
@@ -6260,7 +6857,9 @@ def cli_call(argv):
                 print("%s %s" % (op + ("ed" if op == "claim" else "d"), args[0]))
             return 0
         sys.stderr.write((r.get("err") or "failed") + "\n")
-        return 1
+        # 4: another agent's execution holds the name. The MCP server then
+        # keeps this session from reading or pulling the name's mail.
+        return 4 if r.get("held") else 1
     if op == "describe":
         what = askfor = None
         if "--what" in args:

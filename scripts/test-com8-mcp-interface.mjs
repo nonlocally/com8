@@ -2,7 +2,7 @@
 // Actual MCP -> existing CLI -> isolated durable daemon. No real agent/model.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -133,6 +133,66 @@ try {
   assert.equal(reply.reply, "--from");
   assert(reply.corr, "explicit reply correlation retained");
   assert(JSON.parse(await call("com8_agents")).agents.some((agent) => agent.name === "bob"));
+
+  // com8_claim binds the name to the Claude Code session that runs this server, so its mail is pushed there with no
+  // rename. This test's process stands in for that session: a session record as Claude Code writes one, and a
+  // listener on its messaging socket. The record goes before any other name is claimed.
+  const sessionSocket = path.join(temp, "session.sock");
+  const pushed = [];
+  const session = net.createServer((socket) => {
+    let said = "";
+    socket.on("error", () => {});
+    socket.on("data", (part) => { said += part; });
+    socket.on("end", () => { if (said.trim()) pushed.push(JSON.parse(said.split("\n")[0])); });
+  });
+  await new Promise((resolve) => session.listen(sessionSocket, resolve));
+  const record = path.join(env.COM8_SESSIONS_DIR, `${process.pid}.json`);
+  writeFileSync(record, JSON.stringify({ pid: process.pid, sessionId: "mcp-fixture", startedAt: Date.now(),
+    version: "2.1.0", kind: "interactive", messagingSocketPath: sessionSocket }));
+  try {
+    const claimed = await call("com8_claim", { name: "frank" });
+    assert(claimed.includes(`pushed into this Claude Code session (pid ${process.pid})`), claimed);
+    await call("com8_send", { target: "frank", from: "alice", message: "pushed through the claim" });
+    for (let i = 0; i < 100 && !pushed.length; i++) await pause(100);
+    assert(pushed.some((frame) => frame.message.content.includes("pushed through the claim")),
+      "the name's mail is pushed into the session that claimed it");
+    // A reply to an ask whose call was cancelled still reaches the asker's session: a reply is never dropped.
+    const asked = main.begin("tools/call", { name: "com8_ask", arguments: { target: "bob", from: "frank", message: "an ask to cancel", timeout: 20 } }, 60000);
+    let askToken;
+    for (let i = 0; i < 50 && !askToken; i++) {
+      askToken = (await call("com8_inbox", { name: "bob" })).match(/com8 reply (frank@[^\s\\]+)/)?.[1];
+      if (!askToken) await pause(100);
+    }
+    assert(askToken, "the ask reached bob");
+    main.forget(asked.id);
+    main.notify("notifications/cancelled", { requestId: asked.id, reason: "the client stopped waiting" });
+    await pause(500);
+    await call("com8_reply", { token: askToken, from: "bob", message: "an answer after the cancel" });
+    const answered = () => pushed.some((frame) => frame.message.content.includes("an answer after the cancel"));
+    for (let i = 0; i < 100 && !answered(); i++) await pause(100);
+    assert(answered(), "the reply to a cancelled ask is pushed to the asker's session");
+    // A name bound to a worker's seat is not this session's: its claim is refused, and the worker's mail is neither
+    // pushed here nor read or pulled through this server.
+    assert((await control({ op: "claim", name: "seated" })).ok);
+    await call("com8_seat_bind", { seat: "%9", name: "seated" });
+    const seated = (await rpc("tools/call", { name: "com8_claim", arguments: { name: "seated" } })).result;
+    assert(seated.isError && seated.content[0].text.includes("bound to a worker's seat (%9)"), seated.content[0].text);
+    await call("com8_send", { target: "seated", from: "alice", message: "for the seated worker" });
+    for (const [tool, args] of [["com8_inbox", { name: "seated" }], ["com8_wait", { name: "seated", unread: true, timeout: 2 }],
+      ["com8_wait", { name: "seated", timeout: 1 }]]) {
+      const closed = (await rpc("tools/call", { name: tool, arguments: args }, 30000)).result;
+      assert(closed.isError && /seated is not yours/.test(closed.content[0].text), `${tool}: ${closed.content[0].text}`);
+    }
+    await pause(2500);
+    assert(!pushed.some((frame) => frame.message.content.includes("for the seated worker")), "a seated worker's mail reached the session");
+    assert.equal(JSON.parse(await call("com8_status")).identities.seated.inbox.undelivered, 1, "the worker's mail is held for the worker");
+    const notPulled = (await rpc("tools/call", { name: "com8_wait", arguments: { name: "frank", unread: true, timeout: 2 } }, 30000)).result;
+    assert(notPulled.isError && /claimed it/.test(notPulled.content[0].text), "its mail is pushed, so it is not pulled");
+  } finally {
+    rmSync(record, { force: true });
+    session.close();
+  }
+  await call("com8_release", { name: "frank" });
 
   // A pull takes mail, so these are the edges that have to hold through the tool.
   const undelivered = async (name) => JSON.parse(await call("com8_status")).identities[name].inbox.undelivered;
