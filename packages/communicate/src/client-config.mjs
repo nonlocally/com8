@@ -85,13 +85,23 @@ export function clientConfig(client, file) {
   }
   const text = fs.readlinkSync(file);
   const target = path.resolve(path.dirname(file), text);
+  try { return judgeLink(client, file, info, text, target); }
+  catch (error) {
+    if (error instanceof ClientConfigRefusal) throw error;
+    // Anything the system will not show of the way (a regular file used as a folder, a folder setup cannot read)
+    // is a refusal like any other, with the plan and the choices.
+    throw new ClientConfigRefusal(client, file, target, `setup cannot follow it to the file (${error.code || error.message})`);
+  }
+}
+
+function judgeLink(client, file, info, text, target) {
   const refuse = (reason) => { throw new ClientConfigRefusal(client, file, target, reason); };
   try { assertManagedPath(path.dirname(file)); } catch (error) { refuse(`the link's folder is not one setup writes in (${error.message})`); }
   if (info.uid !== process.getuid()) refuse(`the link belongs to another account (${accountName(info.uid)})`);
   const openFolder = writableByOthers(path.dirname(file));
   if (openFolder) refuse(`another account can write ${openFolder}, so it could replace the link`);
   let leadsTo;
-  try { leadsTo = fs.lstatSync(target); } catch (error) { if (error.code === "ENOENT") refuse("nothing is there (a dangling link)"); throw error; }
+  try { leadsTo = fs.lstatSync(target); } catch (error) { if (error.code === "ENOENT") refuse("nothing is there (a dangling link)"); throw error; }  // others: see clientConfig
   if (leadsTo.isSymbolicLink()) refuse("it leads to another link (a chain of links); point the link straight at the file");
   if (!leadsTo.isFile()) refuse("it does not lead to a regular file");
   if (leadsTo.uid !== process.getuid()) refuse(`the file belongs to another account (${accountName(leadsTo.uid)})`);

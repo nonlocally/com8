@@ -698,3 +698,19 @@ test("a macOS access control entry that lets another account write the dotfiles 
     assert.equal(json(target).enabledPlugins["communicate@communicate"], true);
   } finally { spawnSync("/bin/chmod", ["-N", folder]); }  // so the case's folder can be removed
 });
+
+test("a link through a regular file or into a folder setup cannot read gets the refusal with its choices", () => {
+  for (const [name, prepare, code] of [
+    ["through a regular file", (box) => { fs.writeFileSync(path.join(box.home, "plain"), "x"); fs.symlinkSync(path.join(box.home, "plain/settings.json"), box.settings); }, "ENOTDIR"],
+    ["into an unreadable folder", (box) => { const locked = path.join(box.home, "locked"); fs.mkdirSync(locked); fs.writeFileSync(path.join(locked, "settings.json"), "{}"); fs.chmodSync(locked, 0o000); fs.symlinkSync(path.join(locked, "settings.json"), box.settings); return locked; }, "EACCES"],
+  ]) {
+    const box = sandbox();
+    const locked = prepare(box);
+    try {
+      const { stdout, stderr } = box.run(["setup", "--claude"], { ok: false });
+      assert(stdout.includes("Setup plan:"), `${name}: no plan before the refusal\n${stdout}`);
+      assert(stderr.includes(`through the symlink ${box.settings} -> `) && stderr.includes(`setup cannot follow it to the file (${code})`), `${name}\n${stderr}`);
+      assert(stderr.includes("com8 setup --codex registers only Codex") && stderr.includes("com8 setup --no-clients"), `${name}: no choices\n${stderr}`);
+    } finally { if (locked) fs.chmodSync(locked, 0o755); }
+  }
+});
