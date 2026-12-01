@@ -80,6 +80,11 @@ for line in sys.stdin:
         proc = subprocess.run(cmd["argv"], capture_output=True, text=True, timeout=60,
                               env=dict(os.environ, **cmd.get("env", {})))
         print(json.dumps({"rc": proc.returncode, "out": proc.stdout, "err": proc.stderr}), flush=True)
+    elif cmd["do"] == "spawn":
+        # A command left running as this session's child (a pull in its shell, say), writing to a file.
+        with open(cmd["out"], "w") as out:
+            child = subprocess.Popen(cmd["argv"], stdout=out, stderr=subprocess.STDOUT)
+        print(json.dumps({"pid": child.pid}), flush=True)
     elif cmd["do"] == "record":
         record.update(cmd["changes"])
         write_record()
@@ -687,6 +692,22 @@ class ClaimSessionTest(unittest.TestCase):
         out, _err = puller.communicate(timeout=30)
         self.assertEqual([m["text"] for m in json.loads(out)["messages"]], ["for the agent that pulls"])
         self.never_pushed(session, "for the agent that pulls", seconds=1)
+
+    def test_a_session_may_claim_a_name_its_own_pull_holds(self):
+        session = Session(self, "a")
+        self.com8("claim", "alice")
+        pulled = self.temp / "own-pull.json"
+        session.ask(do="spawn", argv=[COMM, "com8", "wait", "alice", "--unread", "--timeout", "30", "--json"],
+                    out=str(pulled))
+        time.sleep(1.5)  # the session's own pull is waiting in the daemon by now
+        result = session.claim_through_mcp("alice")
+        self.assertEqual(result["rc"], 0, result)
+        self.assertIn("pushed into this Claude Code session (pid %d)" % session.pid, result["out"])
+        # Its pull ends at its next look: the mail is pushed now.
+        self.wait_for(lambda: pulled.exists() and pulled.read_text().strip(), "the session's own pull did not end", 20)
+        self.assertIn("claimed it", json.loads(pulled.read_text())["err"])
+        self.send("alice", "pushed now, not pulled")
+        self.pushed(session, "pushed now, not pulled")
 
     def test_a_session_cannot_claim_a_name_another_live_session_carries_natively(self):
         native = Session(self, "a", name="alice")

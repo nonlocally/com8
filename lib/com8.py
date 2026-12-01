@@ -953,13 +953,17 @@ class Com8:
         one keeps it until it releases the name or ends. `native=False` looks
         at the binding only (no scan of the sessions directory)."""
         with self._pull_mu:
-            pulling = self._pullers.get(name) is not None
+            pulling = (self._pullers.get(name) is not None
+                       and b["pid"] not in (self._pull_callers.get(name) or []))
         if pulling:
             # An agent with no socket (Codex, Antigravity) that claimed the name
             # and is pulling its mail is its live receiver. Refused, not made a
             # plain claim: through MCP a plain claim lets the claimant pull as
             # well, and the two would split the name's mail. Only a running
-            # pull is seen: between two pulls the name looks free.
+            # pull is seen: between two pulls the name looks free. A pull that
+            # runs under the claiming session itself (its MCP server's, or one
+            # left running in its shell) is the session's own: the claim binds,
+            # and that pull ends at its next look, as the mail is pushed now.
             return ("%s is being pulled by another agent (a com8 wait --unread is running for it), "
                     "which receives its mail" % name)
         native = native and self._choose_session(
@@ -1485,6 +1489,7 @@ class Com8:
     # a process holds one daemon.
     _pull_mu = threading.Lock()
     _pullers = {}            # name -> the caller that holds it
+    _pull_callers = {}       # name -> the pids its holder's command said it runs under
     _pull_lost = {}          # name -> when its holder was last found to be gone (monotonic)
     _pull_cursor = {}        # name -> where a pull last moved the read cursor to
     PULL_BEAT_S = 5.0        # how often a waiting pull checks that its caller is still there
@@ -1641,6 +1646,7 @@ class Com8:
             with self._pull_mu:
                 if self._pullers.get(name) is me:
                     del self._pullers[name]
+                    self._pull_callers.pop(name, None)
                     if gone:
                         # However its wait ended, the holder was not there to
                         # the end: a caller waiting behind it may take over.
@@ -1689,6 +1695,15 @@ class Com8:
                                 # The holder ended its wait in the ordinary way.
                                 return answer(taken)
                             self._pullers[name] = holder = me
+                            # What the pull's command says it runs under (its
+                            # parent pids): a session's claim of a name its own
+                            # pull holds is not another agent's (see
+                            # _bind_conflict). Said, not proved, as anything
+                            # on this socket.
+                            callers = req.get("callers")
+                            self._pull_callers[name] = (
+                                [c for c in callers if isinstance(c, int) and not isinstance(c, bool)][:64]
+                                if isinstance(callers, list) else [])
                             # Whoever was lost has now been replaced: a later
                             # caller must not take the name on that account.
                             self._pull_lost.pop(name, None)
@@ -5990,7 +6005,10 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
             _say((reply.get("err") or "timeout") + "\n")
         return code
 
-    req = {"op": "wait", "name": name, "timeout": to, "unread": True}
+    # The pids this command runs under: a claim by the session that runs this
+    # pull is then not refused as another agent's (_bind_conflict).
+    req = {"op": "wait", "name": name, "timeout": to, "unread": True,
+           "callers": _ancestor_pids() or []}
     try:
         with open(os.path.join(state_root(), "control.token")) as f:
             tok = f.read().strip()
