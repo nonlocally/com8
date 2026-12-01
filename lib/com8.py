@@ -3883,7 +3883,10 @@ def _ssh_addr_error(addr):
     puts `--` before the address, but rsync hands `user@host:path` to ssh as
     `-l user host`, so neither the address nor its user or host part may begin
     with '-'. Whitespace and control characters never occur in a host name;
-    in an argv, a log line or a remote shell command they only smuggle."""
+    in an argv, a log line or a remote shell command they only smuggle. ssh
+    percent-decodes the user of an ssh:// address, which would get past every
+    check here, so an ssh:// address may not contain '%' at all (a %zone needs
+    the plain form)."""
     if not isinstance(addr, str):
         return "address is not text"
     if not addr:
@@ -3894,7 +3897,11 @@ def _ssh_addr_error(addr):
         return "address %r contains whitespace" % addr
     if any(ord(c) < 32 or 127 <= ord(c) < 160 for c in addr):
         return "address %r contains a control character" % addr
-    rest = addr[len("ssh://"):] if addr.startswith("ssh://") else addr
+    uri = addr[:6].lower() == "ssh://"
+    if uri and "%" in addr:
+        return ("address %r is an ssh:// address with '%%': ssh decodes "
+                "%%-escapes in it, so write the user and host plainly" % addr)
+    rest = addr[6:] if uri else addr
     user, at, host = rest.rpartition("@")
     if at and not user:
         return "address %r has an empty user name" % addr

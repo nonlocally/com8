@@ -324,6 +324,13 @@ class AddressValidation(Checks):
             "user@ho\tst": "whitespace",
             "user@host\x7f": "control",
             "user@host\x00": "control",
+            # ssh percent-decodes an ssh:// user: the encoded text must not
+            # carry what the decoded one would.
+            "ssh://%24%28touch%20%2Ftmp%2Fp%29@host": "'%'",
+            "ssh://%2DoProxyCommand%3Dtouch%20%2Ftmp%2Fx@host": "'%'",
+            "ssh://%0Aevil@host": "'%'",
+            "SSH://%2Dx@host": "'%'",
+            "ssh://alice@ex%61mple.invalid": "'%'",
         }
         for addr, why in cases.items():
             self.assertFalse(com8._valid_ssh_addr(addr), addr)
