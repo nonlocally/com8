@@ -84,7 +84,15 @@ export function groupWriteExcused(file, stat, options = {}) {
 }
 // Whether an account other than the owner can write it: world write, or group write that is not excused.
 const othersMayWrite = (stat, file) => (stat.mode & 0o002) !== 0 || !groupWriteExcused(file, stat);
-const fix = (file) => ` (chmod g-w,o-w '${file.replaceAll("'", "'\\''")}' fixes that)`;
+// How to close a path another account can write: chmod for this user's own; for another account's (root's shared
+// folder, say), whose it is, since changing it is not this user's to do.
+export function writeAdvice(file) {
+  let owner;
+  try { owner = fs.lstatSync(file).uid; } catch { return ""; }
+  return owner === process.getuid() ? ` (chmod g-w,o-w '${file.replaceAll("'", "'\\''")}' fixes that)`
+    : ` (it belongs to ${accountName(owner)}: keep the file in a folder only you can write)`;
+}
+const fix = writeAdvice;
 
 // Every folder from the root down to dir, by its real path.
 function folders(dir) {

@@ -854,3 +854,10 @@ test("an access control entry with spaces in its name, or one setup cannot read,
     "0: group:staff allow list,search,readattr", "2: group:Domain Users inherited allow read"])
     assert.equal(aclEntryUnsafe(entry, me), false, `refused: ${entry}`);
 });
+
+test("the chmod advice is given only for this user's own folders and files", async () => {
+  const { writeAdvice } = await import(path.join(pkg, "src/client-config.mjs"));
+  const own = fs.mkdtempSync(path.join(temp, "own-"));
+  assert.equal(writeAdvice(own), ` (chmod g-w,o-w '${own}' fixes that)`);
+  assert.equal(writeAdvice("/tmp"), " (it belongs to root: keep the file in a folder only you can write)");
+});
