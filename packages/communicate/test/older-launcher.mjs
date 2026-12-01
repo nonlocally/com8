@@ -232,6 +232,17 @@ const cases = {
     assert.match(rows(r.stdout, "com8 on PATH")[0] || "", /brew\/bin\/com8 -> /, r.stdout);
     assert(!r.stdout.includes(path.join(folder, "com8")), r.stdout);
   },
+  "a directory named homi on PATH is not listed as a HOMI command"() {
+    const f = fixture();
+    f.install();
+    const s = shadowedHome(f), folder = path.join(f.home, "folder bin");
+    fs.mkdirSync(path.join(folder, "homi"), { recursive: true, mode: 0o755 });
+    const r = f.run(f.launcher("com8"), ["doctor"], true, { PATH: [folder, s.PATH].join(path.delimiter) });
+    const commands = rows(r.stdout, "HOMI command");
+    // The HOMI link in ~/.local/bin is listed, so the listing ran; the directory is not a command.
+    assert(commands.some((row) => row.startsWith(`${path.join(s.local, "homi")} -> `)), r.stdout);
+    assert(!commands.some((row) => row.startsWith(path.join(folder, "homi"))), r.stdout);
+  },
   "a FIFO where a launcher, a package file or a HOMI service is expected is never opened"() {
     const f = fixture();
     f.install();
