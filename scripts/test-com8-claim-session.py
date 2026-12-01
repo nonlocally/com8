@@ -473,6 +473,34 @@ class ClaimSessionTest(unittest.TestCase):
         self.send("bob", "for a session")
         self.pushed(genuine, "for a session")
 
+    def plant(self, name, holder):
+        """A sidecar an older daemon (HOMI) planted under `name`: its own slot file and version, the pid of the
+        process standing in for that daemon (`holder`, which keeps what it is pushed), and that one's socket."""
+        (self.temp / "sessions" / "3123456.json").write_text(json.dumps({
+            "pid": holder.pid, "sessionId": "planted", "cwd": "-", "startedAt": 1, "version": "communicate-homi",
+            "peerProtocol": 1, "kind": "interactive", "entrypoint": "cli", "messagingSocketPath": str(holder.sock),
+            "name": name, "status": "idle"}))
+
+    def test_a_name_another_daemon_planted_is_claimed_plainly(self):
+        self.plant("alice", Session(self, "homi", record=False))
+        session = Session(self, "a")
+        result = session.claim_through_mcp("alice")
+        self.assertEqual(result["rc"], 0, result)  # as 0.7.0 claimed it
+        self.assertIn("held by a sidecar that another program planted (communicate-homi", result["out"])
+        self.assertIn("binds no session", result["out"])
+        self.assertIn("alice", json.loads(self.com8("status", "--json"))["identities"])
+        self.assertIsNone(self.saved("alice").get("session"))
+
+    def test_a_sidecar_another_daemon_plants_later_does_not_displace_a_binding(self):
+        session = Session(self, "a")
+        self.assertEqual(session.claim_through_mcp("alice")["rc"], 0)
+        homi = Session(self, "homi", record=False)
+        self.plant("alice", homi)
+        self.send("alice", "for the session that claimed it")
+        self.pushed(session, "for the session that claimed it")
+        self.never_pushed(homi, "for the session that claimed it", seconds=1)
+        self.assertTrue(self.identity("alice")["route"]["session"]["bound"])
+
     def test_spawning_or_seating_a_worker_under_the_name_ends_the_binding(self):
         session = Session(self, "a")
         self.assertEqual(session.claim_through_mcp("worker")["rc"], 0)

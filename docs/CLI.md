@@ -68,7 +68,10 @@ do the claims that spawn, ask and arriving mail make. A live session that carrie
 the name natively is pushed first. A name that another live session already
 receives is refused to a second session; it may have the name once the first
 releases it or ends. So is a name another agent is pulling, while its
-`com8 wait --unread` runs (between two pulls the name looks free). A name bound to a worker's seat (by spawn or `seat bind`)
+`com8 wait --unread` runs (between two pulls the name looks free). A name that a
+sidecar planted by another program holds (an older daemon's `communicate-homi`
+sidecar, say) is claimed plainly, with no binding, as 0.7.0 claimed it, and such a
+sidecar never takes a bound session's mail. A name bound to a worker's seat (by spawn or `seat bind`)
 belongs to the agent in that seat: its own claim from inside the seat is a plain
 claim, and a claim through any other MCP server is refused, exit status 4, after
 which that server neither reads nor pulls the name's mail. The binding ends when the name is released or moves to
