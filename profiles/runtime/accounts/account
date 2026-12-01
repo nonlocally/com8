@@ -2153,7 +2153,7 @@ fi
 cur=\$( [ -f \"\$f\" ] && cat \"\$f\" || echo '{\"accounts\":[]}' )
 payload=\$(cat)
 printf '%s' \"\$cur\" | jq --argjson payload \"\$payload\" '$filter' > \"\$f.tmp\" && mv -f \"\$f.tmp\" \"\$f\""
-    printf '%s' "$payload" | ssh "$dev" "$remote" || return 1
+    printf '%s' "$payload" | ssh -- "$dev" "$remote" || return 1
   fi
 }
 
@@ -2284,7 +2284,7 @@ cmd_sync() {
   # itself runs launcher panes (e.g. `anu account add` warming the serving
   # host) never waits on the network once synced.
   local remote='umask 077; mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/com8/accounts" && cat > "${XDG_STATE_HOME:-$HOME/.local/state}/com8/accounts/tokens.json.tmp" && mv -f "${XDG_STATE_HOME:-$HOME/.local/state}/com8/accounts/tokens.json.tmp" "${XDG_STATE_HOME:-$HOME/.local/state}/com8/accounts/tokens.json"'
-  printf '%s\n' "$json" | ssh "$dev" "$remote" || _die "sync to $dev failed"
+  printf '%s\n' "$json" | ssh -- "$dev" "$remote" || _die "sync to $dev failed"
   printf 'warmed the launcher cache on %s\n' "$dev" >&2
 }
 
