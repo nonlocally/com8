@@ -3116,29 +3116,33 @@ class Com8:
                                          stored.get("remote_home"))}
         # A link names ONE device, by name only (a device link has no key; a
         # fleet link pins its peer's key). Pointing an existing link at another
-        # address or socket, or at another key, may be ANOTHER device that calls
-        # itself by the same name (a cloned machine, two devices left with one
-        # name): mail and any seat-control grant would follow it silently. So
-        # that needs the caller's confirmation (repoint), and a confirmed
-        # re-point drops the seat grant unless this request grants it again. A
-        # link with no transport yet is filled in, and a fleet link whose pinned
-        # key matches is the same peer at a new address.
+        # address or socket may be ANOTHER device that calls itself by the same
+        # name (a cloned machine, two devices left with one name), and mail and
+        # any seat-control grant would follow it silently. A matching key does
+        # not prove the new address: public keys are public, and an unsigned
+        # card can pair a peer's real key with any address. So every move needs
+        # the caller's confirmation (repoint), whatever the key, and a confirmed
+        # move drops the seat grant unless this request grants it again. A link
+        # with no transport yet is filled in.
         old = (prior.get("addr") or None, prior.get("sock") or None)
-        moved = (addr or sock) and any(old) and (addr or None, sock or None) != old
+        if not addr and not sock:
+            # A request without a transport changes the link in place (a seat
+            # grant, a key file): it keeps the transport it has. Erasing it
+            # would leave a link that any later address "fills in" unconfirmed.
+            addr, sock = old
+        moved = bool((addr or sock) and any(old) and (addr or None, sock or None) != old)
         rekeyed = bool(key_fp and prior.get("key_fp") and key_fp != prior.get("key_fp"))
-        same_peer = kind == "fleet" and bool(key_fp) and key_fp == prior.get("key_fp")
-        repointed = bool(rekeyed or (moved and not same_peer))
+        repointed = bool(moved or rekeyed)
         if repointed and not repoint:
+            new_t = ("--addr %s" % addr) if addr else ("--sock %s" % sock)
             return {"ok": False, "refused": "repoint",
-                    "err": ("link %s already points at %s%s; refusing to re-point it to %s%s. "
-                            "If it is the same device at a new address, repeat with --repoint "
-                            "(its seat-control grant is reset unless you add --allow-seats). "
-                            "If it is another device, give one of them another name "
-                            "(COM8_SELF on that device) first."
-                            % (device, old[0] or old[1],
-                               (" (key %s)" % prior.get("key_fp")) if prior.get("key_fp") else "",
-                               addr or sock or old[0] or old[1],
-                               (" (key %s)" % key_fp) if rekeyed else ""))}
+                    "err": ("link %s already points at %s; refusing to re-point it to %s%s. If it "
+                            "is the same device at a new address, confirm with `com8 link %s %s "
+                            "--repoint` (its seat-control grant is reset unless you add "
+                            "--allow-seats). If it is another device, give one of them another "
+                            "name (COM8_SELF on that device) first."
+                            % (device, old[0] or old[1], addr or sock,
+                               (" with key %s" % key_fp) if rekeyed else "", device, new_t))}
         if repointed and allow_seats is None:
             prior_grant = False
         if device not in self.link_in:

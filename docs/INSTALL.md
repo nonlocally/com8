@@ -390,10 +390,12 @@ neither the hostname, the account name nor the identifier. A machine with no
 stable identifier (a container without a machine ID) uses its hostname at that
 moment instead. Cloned machines that share an identifier get the same name; set
 `COM8_SELF` on one of them. A link already filed under a name never moves to
-another address or key on its own: `com8 link NAME --addr ... --repoint` (or
-`com8 pair ... --repoint`) confirms that it is the same device at a new
-address, and drops the link's seat-control grant unless you grant it again with
-`--allow-seats`.
+another address on its own, and that includes a link to another person's fleet
+whatever key a card carries (a public key proves nothing about an address):
+`com8 link NAME --addr ... --repoint` (or `com8 pair ... --repoint`) confirms
+that it is the same device at a new address, and drops the link's seat-control
+grant unless you grant it again with `--allow-seats`. A change made in place,
+such as `com8 link NAME --allow-seats`, keeps the link's address.
 
 The name no longer defaults to the hostname or the Tailscale machine name:
 both can change (a DHCP lease, a rename), and both often carry a person's name

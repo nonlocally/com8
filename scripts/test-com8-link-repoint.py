@@ -11,6 +11,7 @@ address.
 A real isolated daemon with its own HOME, state, sessions and socket folder. A stand-in ssh that refuses everything is
 first on PATH, so no link ever dials. COM8_KERNEL_DIR (test-only) points the suite at another copy of lib/.
 """
+import base64
 import json
 import os
 from pathlib import Path
@@ -92,8 +93,11 @@ class LinkRepointTest(unittest.TestCase):
         self.assertIn("--repoint", r.stderr + r.stdout)
         self.assertEqual(self.link("studio")["addr"], "you@host-a.invalid")
         self.assertTrue(self.link("studio")["allow_seats"])
-        # The same address again is no re-point.
+        # The same address again is no re-point, and a change in place keeps the address.
         self.assertEqual(self.call("link", "studio", "--addr", "you@host-a.invalid").returncode, 0)
+        self.assertEqual(self.call("link", "studio", "--revoke-seats").returncode, 0)
+        self.assertEqual(self.link("studio")["addr"], "you@host-a.invalid", "an in-place change erased the address")
+        self.assertEqual(self.call("link", "studio", "--allow-seats").returncode, 0)
         # Confirmed: it moves, and the seat grant does not follow it.
         r = self.call("link", "studio", "--addr", "you@host-b.invalid", "--repoint")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -113,19 +117,46 @@ class LinkRepointTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.link("phone")["addr"], "you@phone.invalid")
 
-    def test_a_fleet_link_follows_its_key_not_its_name(self):
+    def test_a_fleet_link_moves_only_when_confirmed(self):
         base = ["--fleet", "--remote-in", "/remote/in/linkhost.sock"]
-        r = self.call("link", "alice", "--addr", "alice@a.invalid", "--key-fp", "SHA256:aaaa", *base)
+        r = self.call("link", "alice", "--addr", "alice@a.invalid", "--key-fp", "SHA256:aaaa",
+                      "--allow-seats", *base)
         self.assertEqual(r.returncode, 0, r.stderr)
-        # The same pinned key at a new address is the same peer.
+        # The same key at another address is still a move: a public key proves nothing about an address.
         r = self.call("link", "alice", "--addr", "alice@b.invalid", "--key-fp", "SHA256:aaaa", *base)
+        self.assertNotEqual(r.returncode, 0, "the fleet link moved without confirmation")
+        self.assertIn("--repoint", r.stdout + r.stderr)
+        self.assertEqual(self.link("alice")["addr"], "alice@a.invalid")
+        r = self.call("link", "alice", "--addr", "alice@b.invalid", "--key-fp", "SHA256:aaaa", "--repoint", *base)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.link("alice")["addr"], "alice@b.invalid")
-        # Another key under the same name is refused, even at the same address.
-        r = self.call("link", "alice", "--addr", "alice@b.invalid", "--key-fp", "SHA256:bbbb", *base)
-        self.assertNotEqual(r.returncode, 0, "the link took another key silently")
-        self.assertEqual(self.link("alice")["key_fp"], "SHA256:aaaa")
+        self.assertFalse(self.link("alice")["allow_seats"], "the seat grant followed a move")
 
+    def test_an_unsigned_card_with_the_peers_real_key_cannot_move_its_link(self):
+        keys = self.temp / "keys"
+        keys.mkdir()
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-f", str(keys / "alice"),
+                        "-C", "alice"], check=True, capture_output=True, timeout=30)
+        pub = (keys / "alice.pub").read_text().strip()
+
+        def card(addr):
+            raw = {"v": 1, "kind": "com8-card", "fleet": "alice", "user": "alice", "device": "alice-dev",
+                   "addr": addr, "pubkey": pub, "inbound_dir": "/remote/in"}
+            return base64.b64encode(json.dumps(raw).encode()).decode()
+
+        accept = ["federate", "accept", "alice", "--yes", "--no-authkey", "--card"]
+        r = self.call(*accept, card("alice@a.invalid"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.call("link", "alice", "--allow-seats").returncode, 0)
+        genuine = self.link("alice")
+        self.assertTrue(genuine["allow_seats"])
+        # A forged card: the same public key (it is public), another host.
+        r = self.call(*accept, card("mallory@evil.invalid"))
+        self.assertNotEqual(r.returncode, 0, "a forged unsigned card moved the link")
+        after = self.link("alice")
+        self.assertEqual(after["addr"], "alice@a.invalid")
+        self.assertTrue(after["allow_seats"])
+        self.assertEqual(after["key_fp"], genuine["key_fp"])
 
 if __name__ == "__main__":
     unittest.main()
