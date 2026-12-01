@@ -395,7 +395,10 @@ whatever key a card carries (a public key proves nothing about an address):
 `com8 link NAME --addr ... --repoint` (or `com8 pair ... --repoint`) confirms
 that it is the same device at a new address, and drops the link's seat-control
 grant unless you grant it again with `--allow-seats`. A change made in place,
-such as `com8 link NAME --allow-seats`, keeps the link's address.
+such as `com8 link NAME --allow-seats`, keeps the link's address. A link never
+takes another key, even with `--repoint`, because the grants made to that fleet
+are pinned to its key: if a peer really changed its key, run
+`com8 federate revoke NAME` and connect again with its new card.
 
 The name no longer defaults to the hostname or the Tailscale machine name:
 both can change (a DHCP lease, a rename), and both often carry a person's name

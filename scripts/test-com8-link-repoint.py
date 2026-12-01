@@ -117,7 +117,7 @@ class LinkRepointTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.link("phone")["addr"], "you@phone.invalid")
 
-    def test_a_fleet_link_moves_only_when_confirmed(self):
+    def test_a_fleet_link_moves_only_when_confirmed_and_never_changes_key(self):
         base = ["--fleet", "--remote-in", "/remote/in/linkhost.sock"]
         r = self.call("link", "alice", "--addr", "alice@a.invalid", "--key-fp", "SHA256:aaaa",
                       "--allow-seats", *base)
@@ -131,6 +131,22 @@ class LinkRepointTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.link("alice")["addr"], "alice@b.invalid")
         self.assertFalse(self.link("alice")["allow_seats"], "the seat grant followed a move")
+        # Another key is refused even when confirmed: the fleet's grants are pinned to the old key.
+        self.assertEqual(self.call("grant", "alice", "worker").returncode, 0)
+        for extra in ([], ["--repoint"]):
+            r = self.call("link", "alice", "--addr", "alice@b.invalid", "--key-fp", "SHA256:bbbb", *extra, *base)
+            self.assertNotEqual(r.returncode, 0, "the link took another key: %s" % extra)
+            self.assertIn("federate revoke", r.stdout + r.stderr)
+            self.assertEqual(self.link("alice")["key_fp"], "SHA256:aaaa")
+            self.assertEqual(self.pin("alice"), "SHA256:aaaa")
+        # The documented re-key: revoke (removes the link and the old pin), link again, grant again.
+        r = self.call("federate", "revoke", "alice")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIsNone(self.link("alice"))
+        r = self.call("link", "alice", "--addr", "alice@b.invalid", "--key-fp", "SHA256:bbbb", *base)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.call("grant", "alice", "worker").returncode, 0)
+        self.assertEqual(self.pin("alice"), "SHA256:bbbb")
 
     def test_an_unsigned_card_with_the_peers_real_key_cannot_move_its_link(self):
         keys = self.temp / "keys"
@@ -157,6 +173,12 @@ class LinkRepointTest(unittest.TestCase):
         self.assertEqual(after["addr"], "alice@a.invalid")
         self.assertTrue(after["allow_seats"])
         self.assertEqual(after["key_fp"], genuine["key_fp"])
+
+    def pin(self, fleet):
+        try:
+            return json.loads((self.state / "com8" / "grants" / (fleet + ".json")).read_text()).get("fp")
+        except (OSError, ValueError):
+            return None
 
 if __name__ == "__main__":
     unittest.main()

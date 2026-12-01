@@ -3124,6 +3124,12 @@ class Com8:
         # the caller's confirmation (repoint), whatever the key, and a confirmed
         # move drops the seat grant unless this request grants it again. A link
         # with no transport yet is filled in.
+        #
+        # A different key is refused even with repoint: the grants made to this
+        # fleet are pinned to the old key (_pin_grant_fp), so a re-keyed link
+        # would refuse all its inbound mail. The one re-key path is the
+        # documented ceremony: `com8 federate revoke NAME` (which clears the pin)
+        # and connecting again.
         old = (prior.get("addr") or None, prior.get("sock") or None)
         if not addr and not sock:
             # A request without a transport changes the link in place (a seat
@@ -3132,17 +3138,23 @@ class Com8:
             addr, sock = old
         moved = bool((addr or sock) and any(old) and (addr or None, sock or None) != old)
         rekeyed = bool(key_fp and prior.get("key_fp") and key_fp != prior.get("key_fp"))
-        repointed = bool(moved or rekeyed)
+        if rekeyed:
+            return {"ok": False, "refused": "rekey",
+                    "err": ("link %s is pinned to key %s; refusing key %s, even with --repoint. "
+                            "If %s really changed its key, run `com8 federate revoke %s` (it "
+                            "removes the link and the old key's pin; grants stay) and connect "
+                            "again with its new card, confirming it out of band."
+                            % (device, prior.get("key_fp"), key_fp, device, device))}
+        repointed = moved
         if repointed and not repoint:
             new_t = ("--addr %s" % addr) if addr else ("--sock %s" % sock)
             return {"ok": False, "refused": "repoint",
-                    "err": ("link %s already points at %s; refusing to re-point it to %s%s. If it "
+                    "err": ("link %s already points at %s; refusing to re-point it to %s. If it "
                             "is the same device at a new address, confirm with `com8 link %s %s "
                             "--repoint` (its seat-control grant is reset unless you add "
                             "--allow-seats). If it is another device, give one of them another "
                             "name (COM8_SELF on that device) first."
-                            % (device, old[0] or old[1], addr or sock,
-                               (" with key %s" % key_fp) if rekeyed else "", device, new_t))}
+                            % (device, old[0] or old[1], addr or sock, device, new_t))}
         if repointed and allow_seats is None:
             prior_grant = False
         if device not in self.link_in:
