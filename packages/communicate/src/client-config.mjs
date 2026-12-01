@@ -57,9 +57,33 @@ export function isUserPrivateGroup(gid, options = {}) {
   return !entries(passwd).map((line) => line.split(":"))
     .some(([name, , id, primaryGid]) => name && name !== user && Number(id) !== uid && /^\d+$/.test(primaryGid || "") && Number(primaryGid) === gid);
 }
-// Whether an account other than the owner can write it: world write, or group write by a group other than this user's
-// private group.
-const othersMayWrite = (stat) => (stat.mode & 0o002) !== 0 || ((stat.mode & 0o020) !== 0 && !isUserPrivateGroup(stat.gid));
+// Whether a path has a POSIX ACL beyond its mode bits (Linux): true, false, or null when this system cannot tell. An
+// ACL's mask shows in the group bits, so a group-write bit may admit a named account the group does not include.
+function posixAcl(file) {
+  for (const getfacl of ["/usr/bin/getfacl", "/bin/getfacl"]) {
+    if (!fs.existsSync(getfacl)) continue;
+    // --skip-base prints nothing for a file whose ACL is its mode bits.
+    const result = spawnSync(getfacl, ["--absolute-names", "--skip-base", "--", file], { encoding: "utf8", timeout: 5000 });
+    return result.status === 0 ? result.stdout.trim() !== "" : null;
+  }
+  for (const ls of ["/bin/ls", "/usr/bin/ls"]) {
+    if (!fs.existsSync(ls)) continue;
+    const version = spawnSync(ls, ["--version"], { encoding: "utf8", timeout: 5000 });
+    if (version.status !== 0 || !/GNU coreutils/.test(version.stdout)) return null;
+    // GNU ls marks a file with an extended ACL with a + after its mode.
+    const listed = spawnSync(ls, ["-ld", "--", file], { encoding: "utf8", timeout: 5000, env: { ...process.env, LC_ALL: "C" } });
+    return listed.status === 0 ? /^\S{10}\+/.test(listed.stdout) : null;
+  }
+  return null;
+}
+// Group write is excused only for this user's private group, and only when the path has no ACL: one that cannot be
+// read counts as one.
+export function groupWriteExcused(file, stat, options = {}) {
+  if (!(stat.mode & 0o020)) return true;
+  return isUserPrivateGroup(stat.gid, options) && (options.acl || posixAcl)(file) === false;
+}
+// Whether an account other than the owner can write it: world write, or group write that is not excused.
+const othersMayWrite = (stat, file) => (stat.mode & 0o002) !== 0 || !groupWriteExcused(file, stat);
 const fix = (file) => ` (chmod g-w,o-w '${file.replaceAll("'", "'\\''")}' fixes that)`;
 
 // Every folder from the root down to dir, by its real path.
@@ -74,13 +98,14 @@ function folders(dir) {
 function writableByOthers(dir) {
   for (const current of folders(dir)) {
     const stat = fs.lstatSync(current);
-    if (othersMayWrite(stat) && !(stat.uid === 0 && (stat.mode & 0o1000))) return current;
+    if (othersMayWrite(stat, current) && !(stat.uid === 0 && (stat.mode & 0o1000))) return current;
   }
   return null;
 }
 
 // On macOS an access control entry can let another account write a folder or file whose mode bits do not (Finder's
-// Sharing & Permissions, or one inherited from a shared parent). Linux shows POSIX ACLs in the group mode bits. The
+// Sharing & Permissions, or one inherited from a shared parent). Linux shows POSIX ACLs in the group mode bits, which
+// groupWriteExcused checks. The
 // first of `paths` with an entry that allows anyone but this user to change it, and that entry; null when none does.
 const ACL_WRITE = new Set(["write", "append", "add_file", "add_subdirectory", "delete_child", "delete", "writeattr", "writeextattr", "writesecurity", "chown"]);
 function aclWritable(paths) {
@@ -139,7 +164,7 @@ function judgeLink(client, file, info, text, target) {
   if (leadsTo.isSymbolicLink()) refuse("it leads to another link (a chain of links); point the link straight at the file");
   if (!leadsTo.isFile()) refuse("it does not lead to a regular file");
   if (leadsTo.uid !== process.getuid()) refuse(`the file belongs to another account (${accountName(leadsTo.uid)})`);
-  if (othersMayWrite(leadsTo)) refuse(`another account can write the file${fix(target)}`);
+  if (othersMayWrite(leadsTo, target)) refuse(`another account can write the file${fix(target)}`);
   // The checks above judged the link's text. The system follows it component by component, so `sub/../file` through
   // a linked folder reaches another file: it must be the very file checked.
   const reached = fs.statSync(file);

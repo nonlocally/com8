@@ -830,3 +830,15 @@ test("a message, seat input or card text that is exactly --help or -h is deliver
     fs.rmSync(short, { recursive: true, force: true });
   }
 });
+
+test("on Linux, a private group's write is excused only when the path has no ACL", async () => {
+  const { groupWriteExcused } = await import(path.join(pkg, "src/client-config.mjs"));
+  const linux = { platform: "linux", nsswitch: "passwd: files\ngroup: files\n", group: "alice:x:1000:\n",
+    passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n", user: "alice", uid: 1000, primary: 1000 };
+  const folder = { gid: 1000, mode: 0o40775 };
+  // A POSIX ACL shows as the group bits: `setfacl -m u:bob:rwx` gives drwxrwxr-x+ for a folder of group alice.
+  assert.equal(groupWriteExcused("/home/alice/dotfiles", folder, { ...linux, acl: () => true }), false, "a folder with an ACL was excused");
+  assert.equal(groupWriteExcused("/home/alice/dotfiles", folder, { ...linux, acl: () => null }), false, "a folder whose ACL cannot be read was excused");
+  assert.equal(groupWriteExcused("/home/alice/dotfiles", folder, { ...linux, acl: () => false }), true, "a plain private-group folder was refused");
+  assert.equal(groupWriteExcused("/home/alice/dotfiles", { gid: 1000, mode: 0o40755 }, { ...linux, acl: () => true }), true, "no group write needs no excuse");
+});
