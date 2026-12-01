@@ -6174,6 +6174,7 @@ def cli_call(argv):
         # name to it. A claim typed in a shell, a Claude session's Bash tool
         # included, has no such flag and binds nothing.
         mcp_session = None
+        unbound_note = None
         if op == "claim" and "--mcp-session" in args:
             i = args.index("--mcp-session")
             value = args[i + 1] if i + 1 < len(args) else ""
@@ -6186,8 +6187,7 @@ def cli_call(argv):
             parents = _ancestor_pids()
             if parents is None:
                 # Nothing proves which session asked: claim, and bind nothing.
-                sys.stderr.write("com8: the process table could not be read, so this claim binds "
-                                 "no session\n")
+                unbound_note = "the process table could not be read, so no session could be bound"
                 mcp_session = None
             elif mcp_session not in parents:
                 sys.stderr.write("--mcp-session %d is not a parent process of this command; only "
@@ -6210,20 +6210,28 @@ def cli_call(argv):
             if mcp_session is not None:
                 req["mcp_session"] = mcp_session
         r = _call(req)
-        if r.get("ok") and mcp_session is not None and not r.get("boxed"):
+        if r.get("ok") and (mcp_session is not None or unbound_note) and not r.get("boxed"):
+            # Printed, not written to stderr: the MCP tool returns what this
+            # prints, and an agent told only "claimed" would wait for pushes.
+            done = "was already claimed" if r.get("already") else "claimed"
+            pull = "pull its mail with com8_wait and unread: true, or read it with com8_inbox"
             bound = r.get("bound")
-            if bound:
+            if unbound_note:
+                print("%s %s, but %s: its mail is not pushed to this session. Until a claim from this "
+                      "session binds it, %s" % (args[0], done, unbound_note, pull))
+            elif "bound" not in r:
+                print("%s %s, but the COM8 daemon that answered predates session binding, so no session "
+                      "was bound and its mail is not pushed here. Restart the daemon (com8 stop, then "
+                      "com8 start) and claim the name again; until then %s" % (args[0], done, pull))
+            elif bound:
                 print("%s %s; messages to it are pushed into this Claude Code session "
                       "(pid %s), which they wake when it is idle%s"
-                      % (args[0], "was already claimed" if r.get("already") else "claimed",
-                         bound.get("pid"),
+                      % (args[0], done, bound.get("pid"),
                          " (moved from the session in pid %s)" % r["moved_from"]
                          if r.get("moved_from") else ""))
             else:
-                print("%s %s. Its mail is not pushed to this session (%s): pull it with "
-                      "com8_wait and unread: true, or read it with com8_inbox"
-                      % (args[0], "was already claimed" if r.get("already") else "claimed",
-                         r.get("unbound") or "no Claude Code session"))
+                print("%s %s. Its mail is not pushed to this session (%s): %s"
+                      % (args[0], done, r.get("unbound") or "no Claude Code session", pull))
             return 0
         if r.get("ok"):
             if r.get("boxed"):

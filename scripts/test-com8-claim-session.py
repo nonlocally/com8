@@ -77,7 +77,8 @@ for line in sys.stdin:
     cmd = json.loads(line)
     if cmd["do"] == "run":
         # As this session's MCP server or its Bash tool would run a command: as a child of this process.
-        proc = subprocess.run(cmd["argv"], capture_output=True, text=True, timeout=60)
+        proc = subprocess.run(cmd["argv"], capture_output=True, text=True, timeout=60,
+                              env=dict(os.environ, **cmd.get("env", {})))
         print(json.dumps({"rc": proc.returncode, "out": proc.stdout, "err": proc.stderr}), flush=True)
     elif cmd["do"] == "record":
         record.update(cmd["changes"])
@@ -150,6 +151,17 @@ time.sleep(120)
 '''
 
 
+# For start_changed_daemon: a daemon from before session binding, which reads no mcp_session in a claim.
+DAEMON_BEFORE_BINDING = """
+op = com8.Com8.op
+def old(self, req):
+    if req.get("op") == "claim":
+        req = {key: value for key, value in req.items() if key != "mcp_session"}
+    return op(self, req)
+com8.Com8.op = old
+"""
+
+
 class Session:
     """One stand-in session process and the file of what it was pushed."""
 
@@ -172,6 +184,10 @@ class Session:
     def claim_through_mcp(self, name):
         """What com8_claim runs in this session's MCP server: the server's parent is this session."""
         return self.ask(do="run", argv=[COMM, "com8", "claim", name, "--mcp-session", str(self.pid)])
+
+    def claim_through_mcp_with(self, name, env):
+        """As claim_through_mcp, with some of the command's environment changed."""
+        return self.ask(do="run", argv=[COMM, "com8", "claim", name, "--mcp-session", str(self.pid)], env=env)
 
     def claim_in_shell(self, name):
         """`com8 claim` typed in this session's Bash tool: a shell that is this session's child."""
@@ -500,6 +516,27 @@ class ClaimSessionTest(unittest.TestCase):
         self.pushed(session, "for the session that claimed it")
         self.never_pushed(homi, "for the session that claimed it", seconds=1)
         self.assertTrue(self.identity("alice")["route"]["session"]["bound"])
+
+    def test_a_claim_that_cannot_read_the_process_table_says_so_where_the_tool_shows_it(self):
+        fake = self.temp / "no-ps"
+        fake.mkdir()
+        (fake / "ps").write_text("#!/bin/sh\nexit 1\n")
+        (fake / "ps").chmod(0o755)
+        session = Session(self, "a")
+        result = session.claim_through_mcp_with("alice", {"PATH": "%s:%s" % (fake, self.env["PATH"])})
+        self.assertEqual(result["rc"], 0, result)
+        self.assertIn("process table could not be read", result["out"])  # stdout: what the MCP tool returns
+        self.assertIn("com8_wait and unread: true", result["out"])
+        self.assertIsNone(self.saved("alice").get("session"))
+
+    def test_a_claim_answered_by_a_daemon_from_before_binding_says_to_restart_it(self):
+        self.start_changed_daemon(DAEMON_BEFORE_BINDING)
+        session = Session(self, "a")
+        result = session.claim_through_mcp("alice")
+        self.assertEqual(result["rc"], 0, result)
+        self.assertIn("predates session binding", result["out"])
+        self.assertIn("com8 stop, then com8 start", result["out"])
+        self.assertIn("com8_wait and unread: true", result["out"])
 
     def test_spawning_or_seating_a_worker_under_the_name_ends_the_binding(self):
         session = Session(self, "a")
