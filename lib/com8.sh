@@ -29,11 +29,14 @@ com8_start() {
 # own help, and wait prints its own usage (a wait only reads; a pull refuses an
 # option it does not know), so both keep their answers.
 com8_wants_help() {
-  local arg
+  local arg value=""
   for arg in "$@"; do
+    # The word after an option that takes a value is that value, never a help request.
+    if [ -n "$value" ]; then value=""; continue; fi
     case "$arg" in
       --) return 1 ;;
       -h|--help) return 0 ;;
+      --what|--ask-me-for|--as|--from|--timeout|--cwd|--name|--device|--cli|--model-connection|--handle|--display|--lines|--addr|--sock|--pane|--cursor|--dir|--thread|--every|--message|--msg|--times|--on-pr|--coach-as|--coach-to) value=1 ;;
     esac
   done
   return 1

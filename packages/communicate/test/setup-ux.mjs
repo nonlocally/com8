@@ -749,3 +749,75 @@ test("group write is accepted only for this user's private group", async () => {
     assert.match(box.run(["setup", "--claude"], { ok: false }).stderr, /another account can write .*dotfiles.claude, so it could replace the file \(chmod g-w,o-w '/);
   }
 });
+
+// ---- Text that is exactly -h or --help is delivered, not taken for help ----
+
+test("a message, seat input or card text that is exactly --help or -h is delivered as it is", async () => {
+  const { TOOLS } = await import(path.join(pkg, "src/serve.mjs"));
+  const argv = (name, args) => TOOLS.find((tool) => tool.name === name).argv(args);
+  const box = sandbox();
+  // Unix socket paths are short: this case's sockets sit directly under /tmp.
+  const short = fs.mkdtempSync("/tmp/c8ux-");
+  Object.assign(box.env, { COMM_STATE: path.join(short, "state"), COM8_SOCK_DIR: path.join(short, "socks") });
+  const communicate = path.join(repo, "bin/communicate"), com8Bin = path.join(repo, "bin/com8");
+  const listen = (server, file) => new Promise((resolve) => server.listen(file, resolve));
+  // A stand-in for the daemon on the kernel's socket: it records each request and answers ok.
+  const requests = [];
+  fs.mkdirSync(path.join(short, "state/com8"), { recursive: true, mode: 0o700 });
+  const daemon = net.createServer((socket) => {
+    let data = "";
+    socket.on("data", (chunk) => {
+      data += chunk;
+      if (!data.includes("\n")) return;
+      requests.push(JSON.parse(data.split("\n")[0]));
+      socket.end(JSON.stringify({ ok: true, routed: "inbox", resolved: true }) + "\n");
+    });
+  });
+  await listen(daemon, path.join(short, "state/com8/com8.sock"));
+  // A stand-in Claude session for native route and card: its sidecar names its socket, which records each frame.
+  const frames = [], sessionSock = path.join(short, "listener.sock");
+  const session = net.createServer((socket) => { let data = ""; socket.on("data", (chunk) => { data += chunk; }); socket.on("end", () => frames.push(data)); });
+  await listen(session, sessionSock);
+  fs.writeFileSync(path.join(box.env.COM8_SESSIONS_DIR, "1.json"), JSON.stringify({ pid: process.pid, sessionId: "s-fixture",
+    name: "listener", messagingSocketPath: sessionSock, startedAt: Date.now() }));
+  const run = (entry, args) => new Promise((resolve) => {
+    const child = spawn(entry, args, { env: box.env, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    child.stdout.on("data", (chunk) => { out += chunk; });
+    child.stderr.on("data", (chunk) => { out += chunk; });
+    child.on("close", (status) => resolve({ status, out }));
+  });
+  try {
+    for (const text of ["--help", "-h"]) {
+      // The MCP tools' own command lines.
+      for (const [name, args] of [["com8_seat_send", { seat: "%1", input: text }], ["com8_send", { target: "reader", message: text, from: "writer" }],
+        ["com8_reply", { token: "corr-fixture", message: text, from: "writer" }]]) {
+        const before = requests.length, result = await run(communicate, argv(name, args));
+        assert(!result.out.includes("Nothing was run"), `${name} took ${text} for help\n${result.out}`);
+        assert.equal(requests[before]?.text, text, `${name} did not hand the kernel ${text} as it is\n${result.out}`);
+      }
+      const routed = await run(communicate, argv("route", { name: "listener", message: text }));
+      assert(!routed.out.includes("Nothing was run"), `route took ${text} for help\n${routed.out}`);
+      assert.equal(routed.status, 0, `route failed\n${routed.out}`);
+      for (let i = 0; i < 100 && !frames.length; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+      const frame = JSON.parse(frames.shift() || "{}");
+      assert.match(frame.message?.content ?? "", new RegExp(`>\\n${text}\\n</cross-session-message>$`), `route did not deliver ${text} as it is: ${JSON.stringify(frame)}`);
+      // A person's own `--` works the same, through either entry.
+      for (const [entry, args] of [[com8Bin, ["seat", "send", "%1", "--", text]], [communicate, ["com8", "seat", "send", "%1", "--", text]]]) {
+        const before = requests.length, result = await run(entry, args);
+        assert.equal(requests[before]?.text, text, `${path.basename(entry)} ${args.join(" ")} did not type ${text} as it is\n${result.out}`);
+      }
+      // Card text given as an option's value is that value, never a help request.
+      await run(communicate, argv("card_set", { name: "listener", what: text }));
+      assert.equal(json(path.join(short, "state/cards/s-fixture.json")).what, text, `card set did not keep ${text} as its text`);
+    }
+    // Help asked for in the normal way still answers and sends nothing.
+    const before = requests.length;
+    for (const [entry, args] of [[communicate, ["com8", "seat", "send", "--help"]], [com8Bin, ["seat", "send", "%1", "-h"]], [communicate, ["route", "listener", "--help"]]])
+      assert((await run(entry, args)).out.includes("Nothing was run"), `${args.join(" ")} did not answer with help`);
+    assert.equal(requests.length, before, "a help request reached the kernel");
+  } finally {
+    daemon.close(); session.close();
+    fs.rmSync(short, { recursive: true, force: true });
+  }
+});

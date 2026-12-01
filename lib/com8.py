@@ -6121,10 +6121,15 @@ def cli_call(argv):
                   r.get("seat") if r.get("ok") else (r.get("err") or "failed"))
             return 0 if r.get("ok") else 1
         if sub in ("send",):
-            if len(sargs) < 2:
-                sys.stderr.write("usage: communicate com8 seat send <seat> <text...>\n")
+            # A `--` after the seat separates the text, even text that is
+            # exactly -h or --help; it is not typed.
+            text_args = sargs[1:]
+            if text_args[:1] == ["--"]:
+                text_args = text_args[1:]
+            if not sargs or not text_args:
+                sys.stderr.write("usage: communicate com8 seat send <seat> [--] <text...>\n")
                 return 1
-            req.update({"seat": sargs[0], "text": " ".join(sargs[1:])})
+            req.update({"seat": sargs[0], "text": " ".join(text_args)})
             r = _call(req)
             if r.get("ok"):
                 print("sent")
