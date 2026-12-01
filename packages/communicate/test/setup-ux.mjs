@@ -225,3 +225,53 @@ test("doctor contacts the saved hub only with --online and runs registered clien
   assert.match(shown, /codex plugin +not registered by this installation/, shown);
   assert.match(fresh.run(["doctor", "--bogus"], { ok: false }).stderr, /unknown doctor flag: --bogus/);
 });
+
+// ---- node, python3 and tmux: where they are, who owns them, and a clear message when node is missing ----
+
+test("a tool owned by another account is named with that account; this user's and root's are not", async () => {
+  const { describeTool, accountName } = await import(path.join(pkg, "src/ownership.mjs"));
+  const me = os.userInfo().username, uid = process.getuid();
+  assert.equal(accountName(uid), me);
+  const own = path.join(temp, "own-tool");
+  fs.writeFileSync(own, "#!/bin/sh\n", { mode: 0o755 });
+  assert.equal(describeTool("tool", own).warning, null, "this user's own tool was reported as another account's");
+  assert.match(describeTool("tool", own).line, new RegExp(`\\(owner ${me}\\)$`));
+  // Seen from another account, the same file is foreign; a root-owned one never is.
+  const other = uid + 1;
+  assert.match(describeTool("tool", own, { uid: other }).warning ?? "", new RegExp(`tool belongs to another account \\(${me}\\)`));
+  assert.equal(describeTool("sh", "/bin/sh", { uid: other }).warning, null, "a root-owned tool was reported as another account's");
+  // A link on PATH that another account owns counts, as in that account's Homebrew bin: the warning names it.
+  const link = path.join(temp, "linked-sh");
+  fs.symlinkSync("/bin/sh", link);
+  const linked = describeTool("sh", link, { uid: other });
+  assert.match(linked.line, / -> .*sh \(owner root\)$/);
+  assert.match(linked.warning ?? "", new RegExp(`\\(${me}\\)`));
+});
+
+test("doctor and setup's plan show where node, python3 and tmux are and who owns them", () => {
+  const box = sandbox();
+  const node = path.join(box.bin, "node");
+  const row = new RegExp(`node +${node.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} -> .* \\(owner [^)]+\\)`);
+  const doctor = box.run(["doctor"]).stdout;
+  assert.match(doctor, row, doctor);
+  assert.match(doctor, /^ {2}python3 +.*\(owner /m, doctor);
+  assert.match(doctor, /^ {2}tmux +(not on PATH|.*\(owner )/m, doctor);
+  assert.match(doctor, /^ {2}login shell +\/bin\/sh.* \(owner root\)/m, doctor);
+  const plan = box.run(["setup", "--dry-run", "--no-clients"]).stdout;
+  assert(plan.includes("Tools COM8 runs, as found on PATH:"), plan);
+  assert.match(plan, row, plan);
+});
+
+test("the MCP launchers name a missing node and say how to get it", () => {
+  // Only what the launchers themselves run: an absence test builds its own PATH, so no node can be on it.
+  const tools = path.join(temp, "launcher-tools");
+  fs.mkdirSync(tools, { recursive: true });
+  for (const tool of ["dirname"]) if (!fs.existsSync(path.join(tools, tool))) fs.symlinkSync(onPath(tool), path.join(tools, tool));
+  for (const launcher of [path.join(repo, "plugins/communicate/bin/communicate-mcp"), path.join(pkg, "vendor/plugins/communicate/bin/communicate-mcp")]) {
+    const result = spawnSync(onPath("bash"), [launcher], { env: { PATH: tools, HOME: temp }, encoding: "utf8" });
+    assert.equal(result.status, 127, `${launcher}\n${result.stderr}`);
+    assert(result.stderr.includes("COM8 needs Node.js 20 or later, and no node command is on PATH."), `${launcher}\n${result.stderr}`);
+    assert(result.stderr.includes("https://nodejs.org/"), result.stderr);
+    assert(!result.stderr.includes("exec: node"), result.stderr);
+  }
+});

@@ -15,6 +15,7 @@ import { readCodexSettings, writeCodexSettings } from "./codex-settings.mjs";
 import { antigravityStore, antigravityRun, antigravityPlan, antigravityUninstall, antigravityLeave, antigravityShipped,
   antigravityStatus, antigravityLeftovers } from "./antigravity.mjs";
 import { inspectBus, busSummary, busStateDir, stopBus } from "./bus-setup.mjs";
+import { toolReport } from "./ownership.mjs";
 
 const pkgDir = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const pkg = JSON.parse(readFileSync(path.join(pkgDir, "package.json"), "utf8"));
@@ -494,6 +495,16 @@ function remainingAfterUninstall() {
   return lines;
 }
 
+// node, python3, tmux and the login shell with their owners: every row in a plan, otherwise only the warnings.
+function showTools({ all }) {
+  const tools = toolReport();
+  if (all) {
+    log("Tools COM8 runs, as found on PATH:");
+    for (const tool of tools) log(`  ${tool.name.padEnd(12)} ${tool.line}`);
+  }
+  for (const tool of tools) if (tool.warning) log(`warning: ${tool.warning}`);
+}
+
 // Plain `com8 setup` without a terminal applies its default selection, which
 // automation relies on. Say what that selection does before changing anything.
 function showDefaultPlan(f) {
@@ -504,6 +515,7 @@ function showDefaultPlan(f) {
   if (f.codex) log(executable("codex") ? `  - register COM8 with Codex (${codexHome()})` : "  - skip Codex: its CLI is not on PATH");
   if (f.antigravity || saved.clients?.antigravity) log(executable("agy") ? `  - install the COM8 plugin in Antigravity CLI (${antigravityStore()})` : "  - skip Antigravity CLI: agy is not on PATH");
   log(!f.noService && (f.service || saved.service) ? "  - refresh the installed daemon service" : "  - leave the daemon service unchanged");
+  showTools({ all: true });
   log("Preview without changes: com8 setup --dry-run. Choose clients with --claude, --codex, --antigravity or --no-clients, or run com8 setup in a terminal for guided setup.");
 }
 
@@ -530,9 +542,11 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       if (f.codex) await codexInstall(true, integration);
       if (antigravity) antigravityPlan(integration, saved.clients?.antigravity, { named: f.antigravity, log });
       if (!f.noService && (f.service || saved.service)) await installService(true, undefined, saved.service, { inherit: f.serviceInherit });
+      showTools({ all: true });
     }
     return;
   }
+  if (!f.uninstall && !narratePlan) showTools({ all: false });
   await withInstallLock(async () => {
     const saved = readJson(ledgerPath(), { schema: 1, releases: [], clients: {}, links: {} });
     saved.clients ||= {}; saved.links ||= {}; saved.releases ||= []; saved.integrations ||= [];
@@ -945,7 +959,9 @@ export async function runDoctor(argv = []) {
         ["MCP runtime paths", JSON.stringify(ledger.integration.environment)]] : []),
       ["managed service", ledger.service?.path || "none installed by this setup"]];
     });
-    for (const bin of ["bash", "python3", "node", "tmux", "ssh", "gh", "tailscale"]) rows.push([bin, executable(bin) || "unavailable (capability requires it)"]);
+    rows.push(["bash", executable("bash") || "unavailable (capability requires it)"]);
+    await check("tools", () => toolReport().map(({ name, line, warning }) => [name, warning ? `${line}; warning: ${warning}` : line]));
+    for (const bin of ["ssh", "gh", "tailscale"]) rows.push([bin, executable(bin) || "unavailable (capability requires it)"]);
     rows.push(["client activation", "start fresh client sessions to load refreshed integrations; cached files do not prove a running client loaded them"]);
   } finally {
     for (const [k, v] of rows) console.log(`  ${k.padEnd(24)} ${v}`);

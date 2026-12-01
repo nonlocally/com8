@@ -59,6 +59,22 @@ class EntrypointTest(unittest.TestCase):
         self.assertEqual(result.returncode, 127)
         self.assertIn("unavailable", result.stderr)
 
+    def test_package_commands_name_a_missing_node(self):
+        source = self.root / "packages/communicate/src"
+        source.mkdir(parents=True)
+        (source / "com8.mjs").write_text("")
+        # Only what bin/com8 itself runs: an absence test builds its own PATH, so no node can be on it.
+        tools = Path(self.temp.name) / "tools"
+        tools.mkdir()
+        for tool in ("dirname", "readlink"):
+            (tools / tool).symlink_to(shutil.which(tool))
+        result = subprocess.run([shutil.which("bash"), str(self.cli), "setup", "--dry-run"], capture_output=True, text=True,
+                                env={"PATH": str(tools), "HOME": self.temp.name, "COM8_PACKAGE_CLI": ""})
+        self.assertEqual(result.returncode, 127, result.stderr)
+        self.assertIn("com8: COM8 needs Node.js 20 or later, and no node command is on PATH.", result.stderr)
+        self.assertIn("https://nodejs.org/", result.stderr)
+        self.assertNotIn("exec: node", result.stderr)
+
     def test_help_needs_no_runtime(self):
         result = self.run_cli("--help")
         self.assertEqual(result.returncode, 0, result.stderr)

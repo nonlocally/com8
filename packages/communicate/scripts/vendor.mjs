@@ -38,6 +38,13 @@ cpSync(path.join(repo, "LICENSE"), path.join(pkgDir, "LICENSE"));
 // installer-owned stable path. The source-checkout launcher remains unchanged.
 writeFileSync(path.join(vendor, "plugins/communicate/bin/communicate-mcp"), `#!/usr/bin/env bash
 set -euo pipefail
+if ! command -v node >/dev/null 2>&1; then
+  printf '%s\\n' "COM8 MCP server: COM8 needs Node.js 20 or later, and no node command is on PATH." \\
+    "  PATH: \$PATH" \\
+    "  Install Node.js for this account (https://nodejs.org/, or brew install node, or your distribution's" \\
+    "  nodejs package), check that \\\`command -v node\\\` finds it, then run this again." >&2
+  exit 127
+fi
 here="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
 if [ -f "$here/../../../../src/cli.mjs" ] && [ -f "$here/../../../release.json" ]; then
   exec node "$here/../../../../src/cli.mjs" serve

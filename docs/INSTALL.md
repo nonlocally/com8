@@ -499,6 +499,13 @@ removes only what is still exactly what it wrote. See [PROFILES.md](PROFILES.md)
 
 - **`com8: command not found`** — add `~/.local/share/communicate/bin` to PATH, or
   call the installed `~/.local/share/communicate/bin/com8` directly.
+- **`COM8 needs Node.js 20 or later, and no node command is on PATH`** — install
+  Node.js for your account and make sure `command -v node` finds it in the shell
+  your clients start from; clients start COM8's MCP server with the `node` on PATH.
+- **`warning: node belongs to another account`** (or python3, tmux, the login
+  shell) — setup's plan and `doctor` show where each tool is and who owns it. On
+  a shared machine a tool from another account's prefix (its Homebrew, say) can be
+  changed or removed by that account; install your own and put it first on PATH.
 - **The session does not see COM8** — restart Claude Code or start a new Codex
   thread; `com8 doctor --clients` shows the registration and cached version. A cached
   plugin proves installation, not that a running client loaded it.
