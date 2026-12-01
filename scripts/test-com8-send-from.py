@@ -89,6 +89,14 @@ class SendFromTest(unittest.TestCase):
         self.assertIn("no --from", proc.stderr)
         self.assertNotIn("--from ''", proc.stderr)
 
+    def test_empty_from_is_sent_as_cli_and_says_so(self):
+        # A script running --from "$NAME" with NAME unset: the daemon sends it as 'cli', and the warning says that.
+        proc = self.com8("send", "reader", "--from", "", "--", "hello-empty")
+        self.assertIn("sent as 'cli' (--from was empty)", proc.stderr)
+        self.assertNotIn("--from ''", proc.stderr)
+        self.assertNotIn("com8 claim \n", proc.stderr)
+        self.assertEqual(self.stored()[-1]["from_name"], "cli")
+
     def test_claimed_from_gets_no_warning(self):
         self.com8("claim", "writer-two")
         proc = self.com8("send", "reader", "--from", "writer-two", "--", "hello again")

@@ -5797,6 +5797,7 @@ def cli_call(argv):
             args, literal = args[:boundary], args[boundary + 1:]
         frm = "cli"
         explicit_from = "--from" in args
+        empty_from = False
         if explicit_from:
             i = args.index("--from")
             try:
@@ -5805,6 +5806,9 @@ def cli_call(argv):
                 sys.stderr.write("--from needs a value\n")
                 return 1
             args = args[:i] + args[i + 2:]
+            if not frm:
+                # The daemon sends an empty sender as 'cli' (--from "$NAME" with NAME unset): say that, below.
+                frm, explicit_from, empty_from = "cli", False, True
         args = args + literal
         if len(args) < 2:
             sys.stderr.write("usage: communicate com8 send <name> <message...> [--from NAME]\n")
@@ -5825,9 +5829,10 @@ def cli_call(argv):
                         "         (claim it first: com8 claim %s)\n" % (frm, frm))
                 else:
                     sys.stderr.write(
-                        "warning: sent as %r (no --from given), which is not claimed "
+                        "warning: sent as %r (%s), which is not claimed "
                         "on this device, so a reply cannot reach you\n"
-                        "         (com8 claim NAME, then send with --from NAME)\n" % frm)
+                        "         (com8 claim NAME, then send with --from NAME)\n"
+                        % (frm, "--from was empty" if empty_from else "no --from given"))
             return 0
         sys.stderr.write((r.get("err") or "failed") + "\n")
         return 1
