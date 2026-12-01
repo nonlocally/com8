@@ -582,7 +582,8 @@ function showDefaultPlan(f, configs = {}, { narrated = true } = {}) {
   log(narrated ? "No interactive terminal, so setup applies its default plan:" : "Setup plan:");
   log(`  - stage COM8 ${pkg.version} in ${dataRoot()} and make it current`);
   // Plain setup registers the default clients even where an earlier setup chose fewer; update keeps that choice.
-  const added = narrated && existsSync(ledgerPath()) ? [["claude", "Claude Code"], ["codex", "Codex"]].filter(([id]) => f[id] && !saved.clients?.[id]).map(([, label]) => label) : [];
+  const added = narrated && existsSync(ledgerPath()) ? [["claude", "Claude Code"], ["codex", "Codex"]]
+    .filter(([id]) => f[id] && !saved.clients?.[id] && executable(id)).map(([, label]) => label) : [];
   if (added.length) log(`  - note: this installation has not registered ${added.join(" or ")}; plain setup adds ${added.length > 1 ? "them" : "it"}, while com8 update keeps the registered clients`);
   const client = (id, label, cli, where) => {
     if (configs[id]?.refusal) log(`  - ${label}: setup refuses to write ${configs[id].file} (why below)`);

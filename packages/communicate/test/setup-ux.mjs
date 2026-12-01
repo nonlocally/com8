@@ -490,7 +490,9 @@ test("update after both clients refreshes both, and explicit flags still choose"
   const fresh = sandbox({ codex: "none" });
   fresh.run(["setup", "--no-clients"]);
   const plain = fresh.run(["setup"]).stdout;
-  assert.match(plain, /note: this installation has not registered Claude Code or Codex; plain setup adds them, while com8 update keeps/, plain);
+  // Codex's CLI is not on this case's PATH: the note names only the client setup will add.
+  assert.match(plain, /note: this installation has not registered Claude Code; plain setup adds it, while com8 update keeps/, plain);
+  assert.match(plain, /skip Codex: its CLI is not on PATH/, plain);
   assert.deepEqual(Object.keys(json(fresh.ledger).clients), ["claude"], "plain setup did not register its default client");
   // With no installation recorded, update registers the default clients, as setup does.
   assert.deepEqual(planned(sandbox().run(["update", "--dry-run"]).stdout), { claude: true, codex: true });
