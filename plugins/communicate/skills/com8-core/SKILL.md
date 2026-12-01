@@ -47,9 +47,12 @@ live session already receives is refused. The binding ends when the name is
 released or moves, when a seat is bound to it (`com8_spawn` binds one), and when
 this session's process ends. `/clear` or `/resume` to another conversation sets
 it aside until that conversation returns: in a new conversation or a restarted
-session, claim the name again. A `com8 claim` in a shell, this session's Bash
-tool included, binds nothing. Under Codex or Antigravity nothing is bound; pull
-with `com8_wait` and `unread: true`. A worker's name comes from `com8_spawn`,
+session, claim the name again. A `com8 claim` in a shell binds nothing unless it
+passes `--mcp-session` with this session's pid, which only the tool should do.
+A subagent's `com8_claim` binds this whole session, since subagents share its MCP
+server: give a subagent's per-task sender a name you are content to be woken for.
+Under Codex or Antigravity nothing is bound, and the claim says so; pull with
+`com8_wait` and `unread: true`. A worker's name comes from `com8_spawn`,
 never from your own `com8_claim`: a name bound to a worker's seat is refused to
 any session but the agent in that seat, and this session then neither reads nor
 pulls its mail.

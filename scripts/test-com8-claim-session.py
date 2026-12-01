@@ -878,5 +878,31 @@ class ClaimSessionTest(unittest.TestCase):
         self.pushed(asking, "pong from beta", seconds=30)
 
 
+class DocsTest(unittest.TestCase):
+    """What the docs, the skill and the tool say about the binding is what the code does."""
+
+    def read(self, path):
+        return " ".join((ROOT / path).read_text().split())
+
+    def assertIn(self, part, text, msg=None):  # say what is missing, not the whole document
+        self.assertTrue(part in text, msg or "missing: %r" % part)
+
+    def assertNotIn(self, part, text, msg=None):
+        self.assertTrue(part not in text, msg or "still there: %r" % part)
+
+    def test_the_docs_do_not_promise_that_a_bash_tool_claim_never_binds(self):
+        cli, skill = self.read("docs/CLI.md"), self.read("plugins/communicate/skills/com8-core/SKILL.md")
+        self.assertNotIn("also in a Claude Code session's Bash tool", cli)
+        self.assertNotIn("this session's Bash tool included, binds nothing", skill)
+        self.assertIn("passes `--mcp-session` with that session's pid binds it", cli)
+        self.assertIn("trusts any process of the same user", cli)
+
+    def test_the_docs_and_the_tool_say_a_subagents_claim_binds_the_main_session(self):
+        self.assertIn("a subagent's `com8_claim` binds the main session", self.read("docs/CLI.md"))
+        self.assertIn("A subagent's `com8_claim` binds this whole session",
+                      self.read("plugins/communicate/skills/com8-core/SKILL.md"))
+        self.assertIn("A subagent's claim binds this whole session", self.read("packages/communicate/src/serve.mjs"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

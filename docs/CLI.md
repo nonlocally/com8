@@ -62,25 +62,36 @@ also sets) or when it claimed the name for itself with the `com8_claim` MCP tool
 that claim binds the name to the session that runs the tool's server, with no
 rename. The tool runs `com8 claim NAME --mcp-session PID` with its server's parent
 as PID; the command checks that PID is one of its own parent processes, and the
-daemon binds only a live session whose record Claude Code wrote. A `com8 claim`
-typed in a shell binds nothing, also in a Claude Code session's Bash tool, and so
-do the claims that spawn, ask and arriving mail make. A live session that carries
-the name natively is pushed first. A name that another live session already
-receives is refused to a second session; it may have the name once the first
+daemon binds only a live session whose record Claude Code wrote, by the process
+that runs at that pid now (its start time is read and compared). A claim without
+the flag binds nothing: one typed in a shell, and the claims that spawn, ask and
+arriving mail make. The flag guards against a mistaken binding, not a deliberate
+one: a command in a session's Bash tool that passes `--mcp-session` with that
+session's pid binds it, and the daemon's control socket trusts any process of the
+same user, as it does for pulls, reads and releases.
+
+A live Claude Code session that carries the name natively is pushed first, then
+the session the claim bound. A name that another live session already receives is
+refused to a second session, exit status 4; it may have the name once the first
 releases it or ends. So is a name another agent is pulling, while its
-`com8 wait --unread` runs (between two pulls the name looks free). A name that a
-sidecar planted by another program holds (an older daemon's `communicate-homi`
-sidecar, say) is claimed plainly, with no binding, as 0.7.0 claimed it, and such a
-sidecar never takes a bound session's mail. A name bound to a worker's seat (by spawn or `seat bind`)
-belongs to the agent in that seat: its own claim from inside the seat is a plain
-claim, and a claim through any other MCP server is refused, exit status 4, after
-which that server neither reads nor pulls the name's mail. The binding ends when the name is released or moves to
-another device, when a seat is bound to it (spawn binds one), and when the
-session's process ends (a record left at a pid that a later process now has, after
-a crash, is not that session: the process's start time is read and compared); while that process shows another conversation (`/clear`,
-`/resume`) the binding is set aside, and it holds again if that conversation
-returns. `com8 status --json` shows it as the identity's `bound_session`.
-Under Codex or Antigravity the tool binds nothing and says so.
+`com8 wait --unread` runs (between two pulls the name looks free). A name bound to
+a worker's seat (by spawn or `seat bind`) belongs to the agent in that seat: its
+own claim from inside the seat is a plain claim, and a claim through any other MCP
+server is refused. After such a refusal that server neither reads nor pulls the
+name's mail. A name that a sidecar planted by another program holds (an older
+daemon's `communicate-homi` sidecar, say) is claimed plainly, with no binding, as
+0.7.0 claimed it, and such a sidecar never takes a bound session's mail.
+
+The binding ends when the name is released or moves to another device, when a seat
+is bound to it, and when the session's process ends; a record left behind by a
+crash, at a pid that a later process now has, is not that session. While the
+process shows another conversation (`/clear`, `/resume`) the binding is set aside,
+and it holds again if that conversation returns. `com8 status --json` shows it as
+the identity's `bound_session`. A claim through MCP that binds no session says so
+and why (under Codex or Antigravity, or with a daemon that predates binding) and
+how to pull instead. Claude Code subagents use their session's MCP server, so a
+subagent's `com8_claim` binds the main session: mail to that name keeps waking the
+main conversation after the subagent has ended.
 
 A reply to a `com8 ask` is stored in the asker's inbox and pushed to the asker's
 session, also when the waiting ask returned it: the ask's caller may have gone, so
