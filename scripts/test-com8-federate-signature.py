@@ -130,6 +130,7 @@ class CardFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.logf = open(T / "daemon.out", "ab")
+        cls.daemon_started = time.time()
         cls.proc = subprocess.Popen([sys.executable, str(LIB / "com8.py"), "daemon"],
                                     stdout=cls.logf, stderr=cls.logf,
                                     start_new_session=True)
@@ -557,6 +558,10 @@ class EveryRefusalWritesNothing(CardFixture):
         finally:
             os.environ["HOME"] = old
         assert rc == 0
+        # The daemon writes routes.json at start and at its first tick (then
+        # only every COM8_PROBE seconds): let that first tick pass before any
+        # listing, so a change in the window is the verb's alone.
+        time.sleep(max(0.0, cls.daemon_started + 3.0 - time.time()))
 
     @staticmethod
     def listing():
