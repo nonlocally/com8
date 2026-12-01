@@ -30,6 +30,42 @@ const renamesReadOnlyFolder = (() => {
 })();
 console.log(`this system ${renamesReadOnlyFolder ? "renames" : `refuses to rename (${readOnlyRenameRefusal})`} a read-only folder within its parent`);
 const escaped = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// A shim for COM8's own process (src/com8.mjs), loaded with --import by the cases that need it. It refuses to rename a
+// folder of the kept copies that its owner cannot write, as the CI guest does. The first time COM8 goes to change or
+// open such a folder, it can put something else in its place, as a process racing COM8 could: a link to the file
+// SWAP_VICTIM names, or, with SWAP_FOLDER=1, another read-only folder. With REFUSE_RESTORE=1 it refuses to give such a
+// folder a mode without its owner's write permission, as a restore that fails would.
+const raceShim = path.join(temp, "kept-race-shim.mjs");
+fs.writeFileSync(raceShim, [
+  'import fs from "node:fs"; import path from "node:path"; import { syncBuiltinESMExports } from "node:module";',
+  'const keptFolder = (t) => path.basename(path.dirname(String(t))) === "client-backups" && path.basename(String(t)).startsWith("antigravity-");',
+  'const locked = (t) => { try { const i = fs.lstatSync(t); return keptFolder(t) && i.isDirectory() && !(i.mode & 0o200); } catch { return false; } };',
+  'const refusal = (code, text, call, t, d) => Object.assign(new Error(code + ": " + text + ", " + call + " \'" + t + "\'" + (d ? " -> \'" + d + "\'" : "")), { code, syscall: call, path: String(t) });',
+  'const { renameSync, chmodSync, openSync, fchmodSync, fstatSync, symlinkSync, mkdirSync, writeFileSync } = fs;',
+  'let raced = false;',
+  'function race(t) {',
+  '  if (raced || !(process.env.SWAP_VICTIM || process.env.SWAP_FOLDER === "1") || !locked(t)) return;',
+  '  raced = true; const away = t + "-moved-by-a-racer";',
+  '  chmodSync(t, 0o755); renameSync(t, away); chmodSync(away, 0o555);',
+  '  if (process.env.SWAP_VICTIM) symlinkSync(process.env.SWAP_VICTIM, t);',
+  '  else { mkdirSync(t); writeFileSync(path.join(t, "racer"), "a racer\'s\\n"); chmodSync(t, 0o555); }',
+  '}',
+  'if ((process.argv[1] || "").endsWith(path.join("src", "com8.mjs"))) {',
+  '  fs.renameSync = function (s, t, ...r) { if (locked(s)) throw refusal("EACCES", "permission denied", "rename", s, t); return renameSync.call(this, s, t, ...r); };',
+  '  fs.openSync = function (t, ...r) { race(t); return openSync.call(this, t, ...r); };',
+  '  fs.chmodSync = function (t, m, ...r) { race(t); if (process.env.REFUSE_RESTORE === "1" && keptFolder(t) && !(m & 0o200)) throw refusal("EPERM", "operation not permitted", "chmod", t); return chmodSync.call(this, t, m, ...r); };',
+  '  fs.fchmodSync = function (fd, m, ...r) { if (process.env.REFUSE_RESTORE === "1" && fstatSync(fd).isDirectory() && !(m & 0o200)) throw refusal("EPERM", "operation not permitted", "fchmod", fd); return fchmodSync.call(this, fd, m, ...r); };',
+  '  syncBuiltinESMExports();',
+  '}',
+].join("\n") + "\n");
+function withRaceShim(extra, body) {
+  const before = { ...process.env };
+  Object.assign(process.env, extra, { NODE_OPTIONS: [originalEnv.NODE_OPTIONS, "--import=" + raceShim].filter(Boolean).join(" ") });
+  try { return body(); }
+  finally { for (const key of Object.keys(process.env)) if (!(key in before)) delete process.env[key]; Object.assign(process.env, before); }
+}
+// Make every folder of kept copies writable again for the clean-up, without following a link put among them.
+const unlockKept = () => { for (const dir of kept()) if (fs.lstatSync(dir).isDirectory()) fs.chmodSync(dir, 0o755); };
 // What the real client was seen to do: a plugin is a folder copied whole into its store, through symbolic links
 // (a link to a file arrives as that file; a link that points nowhere, or outside the plugin, stops the install); a
 // disabled plugin stays disabled across a reinstall; uninstall succeeds whether or not the plugin is there. The
@@ -952,6 +988,54 @@ try {
       assert.equal(fs.statSync(keptDir()).mode & 0o777, 0o555, "a setup that stopped changed the mode of the kept copies' folder");
       assert(!ledger(lockedBoth).clients?.antigravity, "a setup that stopped recorded the client");
     } finally { fs.chmodSync(keptDir(), 0o755); for (const dir of kept()) fs.chmodSync(dir, 0o755); }
+    // A read-only folder under a copy's name is replaced, while setup sets it aside, by a link to a file of the user's
+    // (as a process racing COM8 could). COM8 changes the mode of the folder only through the folder itself, opened
+    // without following a link: the file's mode is not touched, and setup stops with nothing changed by COM8.
+    const swapped = fixture("read-only-folder-swapped-for-a-link-while-set-aside"); client(["plugin", "install", swapped.original]); const swappedFirst = state();
+    run(cli, flags); const swappedKept = ledger(swapped).clients.antigravity.original.kept; run(cli, ["uninstall", "--antigravity"]);
+    fs.mkdirSync(swappedKept, { recursive: true }); fs.writeFileSync(path.join(swappedKept, "left-over"), "a part\n"); fs.chmodSync(swappedKept, 0o555);
+    const victim = path.join(swapped.home, "private-key"); fs.writeFileSync(victim, "secret\n", { mode: 0o600 });
+    try {
+      const said = withRaceShim({ SWAP_VICTIM: victim }, () => spawnSync(process.execPath, [cli, ...flags], { encoding: "utf8", env: process.env, timeout: 120000 }));
+      assert.equal(fs.statSync(victim).mode & 0o777, 0o600, "setup changed the mode of a file a link pointed to: " + said.stdout + said.stderr);
+      assert.equal(fs.readFileSync(victim, "utf8"), "secret\n");
+      assert.notEqual(said.status, 0, "setup set aside what took the folder's place: " + said.stdout);
+      assert.match(said.stderr, new RegExp("The folder " + escaped(swappedKept) + " could not be set aside: .*\\. It is left as it was: it could not be opened as itself \\("));
+      assert.deepEqual(state(), swappedFirst, "a setup that stopped changed the client");
+      assert(!ledger(swapped).clients?.antigravity, "a setup that stopped recorded the client");
+    } finally { unlockKept(); }
+    // The same with another read-only folder in its place: COM8 checks that the folder it opened is the one it looked at,
+    // so it changes neither, and setup stops.
+    const replaced = fixture("read-only-folder-replaced-while-set-aside"); client(["plugin", "install", replaced.original]); const replacedFirst = state();
+    run(cli, flags); const replacedKept = ledger(replaced).clients.antigravity.original.kept; run(cli, ["uninstall", "--antigravity"]);
+    fs.mkdirSync(replacedKept, { recursive: true }); fs.writeFileSync(path.join(replacedKept, "left-over"), "a part\n"); fs.chmodSync(replacedKept, 0o555);
+    try {
+      const said = withRaceShim({ SWAP_FOLDER: "1" }, () => run(cli, flags, false)).stderr;
+      assert.match(said, new RegExp("The folder " + escaped(replacedKept) + " could not be set aside: .*\\. It is left as it was: another folder took its place while COM8 looked at it\\."));
+      assert.deepEqual(state(), replacedFirst, "a setup that stopped changed the client");
+      assert.deepEqual(Object.keys(tree(replacedKept)), ["racer"], "setup changed the folder that took the place of the one it looked at");
+      assert.equal(fs.statSync(replacedKept).mode & 0o777, 0o555, "setup changed the mode of the folder that took the place of the one it looked at");
+      assert.equal(fs.statSync(replacedKept + "-moved-by-a-racer").mode & 0o777, 0o555, "setup changed the folder it looked at");
+      assert(!ledger(replaced).clients?.antigravity, "a setup that stopped recorded the client");
+    } finally { unlockKept(); }
+    // The read-only copy is set aside at uninstall, but its mode cannot be put back: uninstall says so and removes nothing
+    // of it, as its mode would have kept it.
+    const modeLeft = fixture("kept-copy-mode-not-put-back"); client(["plugin", "install", modeLeft.original]); const modeLeftFirst = state();
+    run(cli, flags); const modeLeftKept = ledger(modeLeft).clients.antigravity.original.kept;
+    fs.writeFileSync(path.join(modeLeft.home, "lock-kept-top-after-restore"), "fixture");
+    try {
+      const said = withRaceShim({ REFUSE_RESTORE: "1" }, () => run(cli, ["uninstall", "--antigravity"])).stdout;
+      assert.match(said, new RegExp("The folder " + escaped(modeLeftKept) + " was set aside as " + escaped(keptDir()) +
+        "/antigravity-set-aside-[0-9a-f]{12}, but its mode could not be put back to 555 \\(.*\\), so it keeps its owner's write permission\\. Nothing in it was removed\\. A full com8 uninstall lists it\\."));
+      assert.deepEqual(state(), modeLeftFirst);
+      const aside = kept().filter((dir) => path.basename(dir).startsWith("antigravity-set-aside-"));
+      assert.equal(aside.length, 1, "the copy was not set aside once: " + JSON.stringify(aside));
+      assert.deepEqual(tree(aside[0]), modeLeftFirst.files, "uninstall removed what the copy's read-only mode would have kept");
+      assert.equal(fs.statSync(aside[0]).mode & 0o777, 0o755, "the copy set aside does not have the mode the message gives");
+    } finally {
+      unlockKept();
+      const top = path.join(modeLeft.store, NAME); if (fs.existsSync(top)) fs.chmodSync(top, 0o755);
+    }
     // The user's earlier plugin is read-only in the client's store: setup makes its copy in a folder of its own beside
     // where the copy goes, which its owner can write, and renames that folder there, so the plugin is kept, and
     // uninstall puts it back.
