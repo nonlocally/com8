@@ -190,6 +190,7 @@ claude_bridge() {
 # Runs in the foreground of a detached process.
 _claude_supervise() {
   local dev="$1"
+  comm_check_dev "$dev"
   local sd; sd="$(_bridge_state_dir "$dev")"
   [ -f "$sd/meta" ] || { err "no bridge state for $dev"; return 1; }
   local device remote_pid remote_name rpath mpath lfwd rfwd my_sidecar local_planted
@@ -214,7 +215,7 @@ _claude_supervise() {
   while :; do
     _replant
     ssh "${COMM_SSH_OPTS[@]}" -o StreamLocalBindUnlink=yes -o ExitOnForwardFailure=yes -N \
-        -L "$lfwd:$rpath" -R "$rfwd:$mpath" "$dev" &
+        -L "$lfwd:$rpath" -R "$rfwd:$mpath" -- "$dev" &
     tpid=$!
     echo "$tpid" > "$sd/tunnel.pid"
     # Re-plant every 5s while the tunnel is alive (self-heals the discovery sweep).

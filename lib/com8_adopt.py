@@ -90,7 +90,7 @@ def probe_script(my_addr, hub_key_material=""):
         # (seen live: adopt skipped authorizing the key, and pair then
         # found the reverse leg dead).
         '[ -f ~/.ssh/id_com8 ] && ssh -o BatchMode=yes -o ConnectTimeout=6 '
-        '-i ~/.ssh/id_com8 -o IdentitiesOnly=yes %(me)s true 2>/dev/null '
+        '-i ~/.ssh/id_com8 -o IdentitiesOnly=yes -- %(me)s true 2>/dev/null '
         '&& echo "REV=1" || echo "REV=0"'
         % {"p": _FAR_PATH, "kf": kf, "me": shlex.quote(my_addr),
            "hubk": ('grep -q %s ~/.ssh/authorized_keys 2>/dev/null '
@@ -407,10 +407,12 @@ def spawn_cmds(name, facts, steered=False):
 def _run_ssh(addr, cmd, timeout=60):
     """(rc, output). NEVER raises: a device that hangs (a pending Tailscale
     SSH check, a wedged sshd) must produce an honest report, not a traceback
-    out of the operator's tool."""
+    out of the operator's tool. `--` ends ssh's options, so the address is
+    always the destination and never an option (com8 refuses a bad address
+    before adopt starts)."""
     try:
         r = subprocess.run(["ssh", "-o", "BatchMode=yes",
-                            "-o", "ConnectTimeout=10", addr, cmd],
+                            "-o", "ConnectTimeout=10", "--", addr, cmd],
                            capture_output=True, text=True, timeout=timeout)
         return r.returncode, (r.stdout or "") + (r.stderr or "")
     except subprocess.TimeoutExpired:
@@ -525,7 +527,7 @@ def execute(addr, acts, facts, local, ssh=_run_ssh, say=print):
             for ip in a["candidates"]:
                 rc, _ = ssh(addr, "ssh -o BatchMode=yes -o ConnectTimeout=6 "
                             "-i %s -o IdentitiesOnly=yes "
-                            "-o StrictHostKeyChecking=accept-new %s true"
+                            "-o StrictHostKeyChecking=accept-new -- %s true"
                             % (FABRIC_KEY,
                                shlex.quote("%s@%s" % (user, ip))))
                 if rc == 0:
@@ -608,7 +610,7 @@ def execute(addr, acts, facts, local, ssh=_run_ssh, say=print):
             here_dir = local["here_dir"]
             files = [os.path.join(here_dir, f) for f in KERNEL_FILES
                      if os.path.exists(os.path.join(here_dir, f))]
-            r = subprocess.run(["scp", "-q", "-o", "BatchMode=yes"] + files +
+            r = subprocess.run(["scp", "-q", "-o", "BatchMode=yes", "--"] + files +
                                ["%s:.local/share/com8/daemon/current/" % addr],
                                capture_output=True, text=True, timeout=120)
             say("  provision: kernel        %s"

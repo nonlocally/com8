@@ -2760,7 +2760,9 @@ class Com8:
         idf = ent.get("identity_file")
         if idf:
             cmd += ["-i", idf, "-o", "IdentitiesOnly=yes"]
-        cmd += ["-L", "%s:%s" % (lsock, rin), addr]
+        # `--` ends ssh's options: the address is the destination, never an
+        # option, whatever it holds (_ssh_addr_error refuses one sooner).
+        cmd += ["-L", "%s:%s" % (lsock, rin), "--", addr]
         return cmd
 
     def _remote_home(self, addr, identity_file=None):
@@ -2770,7 +2772,7 @@ class Com8:
             # on an ssh agent the daemon does not have under launchd/systemd.
             cmd += ["-i", identity_file, "-o", "IdentitiesOnly=yes"]
         try:
-            out = subprocess.run(cmd + [addr, "echo $HOME"],
+            out = subprocess.run(cmd + ["--", addr, "echo $HOME"],
                                  capture_output=True, text=True, timeout=15)
             home = (out.stdout or "").strip().splitlines()
             return home[-1] if home and out.returncode == 0 else None
@@ -2786,6 +2788,9 @@ class Com8:
         addr = ent.get("addr")
         if not addr:
             return None
+        bad = _ssh_addr_error(addr)
+        if bad:
+            raise OSError("refusing to dial %s: %s" % (device, bad))
         lsock = self.path("links", device + ".sock")
         proc = self.ssh_procs.get(device)
         if proc is not None and proc.poll() is None and os.path.exists(lsock):
@@ -2829,6 +2834,15 @@ class Com8:
             return {"ok": False, "err": "invalid device name"}
         if device == self.device:
             return {"ok": False, "err": "refusing to link to self"}
+        # The address becomes ssh's destination. A link request reaches this
+        # daemon from any same-user process (and a peer's card supplies one),
+        # and a stored record is replayed through here at start, so this is
+        # where every address enters the daemon: check it before anything is
+        # bound, stored or dialed. A refused stored record stays parked.
+        if addr not in (None, ""):
+            bad = _ssh_addr_error(addr)
+            if bad:
+                return {"ok": False, "err": "refusing link %s: %s" % (device, bad)}
         # Seat-control grant: opt-in per link, upgradable in place. None = keep
         # the current grant; True/False = set it. A link carries mail by default;
         # driving this device's seats from the far side requires an explicit grant.
@@ -3850,16 +3864,58 @@ _PUBKEY_RE = re.compile(
 _IP_RE = re.compile(r"^[0-9a-fA-F:.]{3,45}$")
 
 
+_SSH_ADDR_CHARS = re.compile(r"[A-Za-z0-9_.@:%+/\[\]-]{1,255}\Z")
+
+
+def _ssh_addr_error(addr):
+    """Why `addr` is unsafe to hand ssh, scp or rsync as a destination, or
+    None when it is safe. The one check at every point an address enters COM8:
+    a link request or a stored link record (the daemon), pair, adopt, move,
+    and a peer's card.
+
+    Supported forms are OpenSSH's own: [user@]host (a name, a Host alias, an
+    IPv4 or IPv6 literal, with an optional %zone) and ssh://[user@]host[:port].
+    ssh does not read a plain `user@host:port` as a port; that form fails at
+    ssh exactly as it always did.
+
+    ssh reads an argument that begins with '-' as an OPTION: -oProxyCommand=…
+    would run a command from this unsandboxed process. Every call site also
+    puts `--` before the address, but rsync hands `user@host:path` to ssh as
+    `-l user host`, so neither the address nor its user or host part may begin
+    with '-'. Whitespace and control characters never occur in a host name;
+    in an argv, a log line or a remote shell command they only smuggle."""
+    if not isinstance(addr, str):
+        return "address is not text"
+    if not addr:
+        return "address is empty"
+    if addr.startswith("-"):
+        return "address %r starts with '-'; ssh would read it as an option" % addr
+    if any(c.isspace() for c in addr):
+        return "address %r contains whitespace" % addr
+    if any(ord(c) < 32 or 127 <= ord(c) < 160 for c in addr):
+        return "address %r contains a control character" % addr
+    rest = addr[len("ssh://"):] if addr.startswith("ssh://") else addr
+    user, at, host = rest.rpartition("@")
+    if at and not user:
+        return "address %r has an empty user name" % addr
+    if user.startswith("-"):
+        return ("address %r has a user name that starts with '-'; ssh would "
+                "read it as an option" % addr)
+    if not host:
+        return "address %r has no host" % addr
+    if host.startswith("-"):
+        return ("address %r has a host that starts with '-'; ssh would read "
+                "it as an option" % addr)
+    if not _SSH_ADDR_CHARS.match(addr):
+        return ("address %r is not [user@]host: use letters, digits and "
+                ". _ - @ : %% + / [ ] only (at most 255)" % addr)
+    return None
+
+
 def _valid_ssh_addr(addr):
-    """An ssh login target safe to pass positionally: [user@]host, no option-
-    shaping. Rejects a leading dash (ssh would read it as -oProxyCommand=…)
-    and any whitespace/control char — the guard connect needs on a card's
-    peer-controlled `addr`, matching what pair and move already enforce."""
-    if not addr or not isinstance(addr, str):
-        return False
-    if addr[0] == "-" or any(c.isspace() for c in addr):
-        return False
-    return bool(re.match(r"^[A-Za-z0-9_.@:%+/-]{1,255}\Z", addr))
+    """True when `addr` is safe to pass to ssh as a destination (see
+    _ssh_addr_error for the rules and the reasons)."""
+    return _ssh_addr_error(addr) is None
 
 
 def _card_fp(pubkey):
@@ -3981,7 +4037,7 @@ def _pair_ssh(addr, cmd, timeout=25):
     """One far-host command over batch ssh (never prompts). Returns (rc, out)."""
     try:
         r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-                            addr, cmd], capture_output=True, text=True,
+                            "--", addr, cmd], capture_output=True, text=True,
                            timeout=timeout)
         return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
     except (subprocess.TimeoutExpired, OSError) as e:
@@ -3999,6 +4055,10 @@ def _cli_adopt(args):
     SSH check) is detected and printed as a checklist, never a timeout."""
     import com8_adopt as ha
     addr, spawn_name, err = ha.parse_args(args)
+    if err:
+        print("adopt: %s" % err)
+        return 1
+    err = _ssh_addr_error(addr)
     if err:
         print("adopt: %s" % err)
         return 1
@@ -4165,9 +4225,9 @@ def _cli_pair(args):
                          "[--force-handle] [--dry-run]\n")
         return 1
     addr = pos[0]
-    if addr.startswith("-"):
-        # A leading dash would be consumed by ssh as an option (-oProxyCommand=…).
-        sys.stderr.write("bad address %r\n" % addr)
+    bad = _ssh_addr_error(addr)
+    if bad:
+        sys.stderr.write("pair: %s\n" % bad)
         return 1
 
     def flagval(flag):
@@ -4177,6 +4237,12 @@ def _cli_pair(args):
 
     name_override = flagval("--name")
     addr_me = flagval("--addr-me")
+    if addr_me is not None:
+        # The far device dials this address back (its own ssh, its own link).
+        bad = _ssh_addr_error(addr_me)
+        if bad:
+            sys.stderr.write("pair: --addr-me: %s\n" % bad)
+            return 1
     dry = "--dry-run" in args
     no_install = "--no-install" in args
     no_persist = "--no-persist" in args
@@ -4185,7 +4251,7 @@ def _cli_pair(args):
 
     if dry:
         print("pair %s — the plan (nothing will be run):" % addr)
-        print("  [1/7] ssh reachability      ssh -o BatchMode=yes %s true" % addr)
+        print("  [1/7] ssh reachability      ssh -o BatchMode=yes -- %s true" % addr)
         print("  [2/7] far daemon            probe an installed release, the staged "
               "kernel, `communicate com8`; start it, or stage v%s (never over an "
               "installed release or a foreign service definition)" % COM8_VERSION)
@@ -4328,7 +4394,7 @@ def _cli_pair(args):
 
     def stage_kernel():
         _pair_ssh(addr, "mkdir -p %s" % far_stage_dir)
-        r = subprocess.run(["scp", "-q", "-o", "BatchMode=yes"] + kernel_files
+        r = subprocess.run(["scp", "-q", "-o", "BatchMode=yes", "--"] + kernel_files
                            + ["%s:%s/" % (addr, far_stage_dir)],
                            capture_output=True, text=True, timeout=60)
         return r.returncode == 0
@@ -4597,7 +4663,7 @@ def _cli_pair(args):
                                                       "%s.sock" % fardev))
         reverse_ok = True
     else:
-        rc, _o = _pair_ssh(addr, "ssh -o BatchMode=yes -o ConnectTimeout=8 %s true"
+        rc, _o = _pair_ssh(addr, "ssh -o BatchMode=yes -o ConnectTimeout=8 -- %s true"
                            % shlex.quote(my_addr), timeout=20)
         reverse_ok = (rc == 0)
         back = ("--addr %s" % shlex.quote(my_addr)) if reverse_ok else ""
@@ -4835,6 +4901,15 @@ def _cli_connect(args):
             sys.stderr.write("re-run with --yes to link.\n")
             return 1
 
+    # The card's addr is peer-controlled and becomes ssh's destination:
+    # refuse a bad one, even from a confirmed peer, before anything
+    # (authorized_keys included) is written.
+    if "--direct" not in rest:
+        bad = _ssh_addr_error(card.get("addr"))
+        if bad:
+            sys.stderr.write("refusing card: %s\n" % bad)
+            return 1
+
     if "--no-authkey" not in rest and card.get("pubkey"):
         try:
             st = _authkeys_add(card["pubkey"], handle, card.get("tailscale_ip"))
@@ -4857,12 +4932,7 @@ def _cli_connect(args):
     if "--direct" in rest:
         req["sock"] = remote_in
     else:
-        # The card's addr is peer-controlled and flows into the ssh argv —
-        # validate it exactly as pair does, even from a confirmed peer.
-        if not _valid_ssh_addr(card.get("addr")):
-            sys.stderr.write("refusing card: bad addr %r\n" % card.get("addr"))
-            return 1
-        req["addr"] = card.get("addr")
+        req["addr"] = card.get("addr")  # checked above
     r = _call(req)
     if not r.get("ok"):
         sys.stderr.write((r.get("err") or "link failed") + "\n")
@@ -4973,6 +5043,14 @@ def _cli_federate(args):
         if "--yes" not in rest:
             sys.stderr.write("re-run with --yes to install the key + link.\n")
             return 1
+        # The card's addr is peer-controlled and becomes ssh's destination:
+        # refuse a bad one before anything (authorized_keys included) is
+        # written. A card without an addr still links (inbound only).
+        if peer.get("addr") not in (None, ""):
+            bad = _ssh_addr_error(peer.get("addr"))
+            if bad:
+                sys.stderr.write("refusing card: %s\n" % bad)
+                return 1
         if "--no-authkey" not in rest and peer.get("pubkey"):
             try:
                 st = _authkeys_add(peer["pubkey"], peer_fleet, peer.get("tailscale_ip"))
@@ -5078,9 +5156,19 @@ def _find_transcript(name):
     return hits[0][1]
 
 
+def _move_addr_error(addr):
+    """_ssh_addr_error, narrowed for move: rsync reads `host:path`, so the
+    address must be a plain user@host (no IPv6 literal, port or URI)."""
+    bad = _ssh_addr_error(addr)
+    if bad is None and not re.match(r"[A-Za-z0-9._@-]+\Z", addr):
+        bad = ("address %r is not user@host: move copies with rsync, which "
+               "reads host:path, so use letters, digits and . _ - @ only" % addr)
+    return bad
+
+
 def _ssh_run(target, script, timeout=30):
     r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-                        target, "bash -lc " + _shq(script)],
+                        "--", target, "bash -lc " + _shq(script)],
                        capture_output=True, text=True, timeout=timeout)
     return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
 
@@ -5152,9 +5240,10 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
         return {"ok": False, "err": "invalid device name\n", "lines": report}
     if as_name is not None and not NAME_RE.match(as_name):
         return {"ok": False, "err": "invalid --as name (want [a-z0-9][a-z0-9._-])\n", "lines": report}
-    if addr is not None and (addr.startswith("-") or "\n" in addr
-                             or not re.match(r"^[A-Za-z0-9._@-]+$", addr)):
-        return {"ok": False, "err": "invalid --addr\n", "lines": report}
+    if addr is not None:
+        bad = _move_addr_error(addr)
+        if bad:
+            return {"ok": False, "err": "invalid --addr: %s\n" % bad, "lines": report}
     if fork and not as_name:
         return {"ok": False, "err": ("--fork needs --as <new-name>: two live claimants of one " "name on two devices would diverge silently\n"), "lines": report}
 
@@ -5184,6 +5273,13 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
                     "err": ("could not read com8 status (%s) — pass --addr "
                             "user@host" % (st.get("err") or "no reply"))}
         addr = ((st.get("links") or {}).get(dev) or {}).get("addr")
+        if addr:
+            # A stored address can come from a peer's card: the same rules.
+            bad = _move_addr_error(addr)
+            if bad:
+                return {"ok": False, "lines": report,
+                        "err": ("refusing the link address stored for %s: %s "
+                                "(pass --addr user@host)\n" % (dev, bad))}
     if not addr:
         return {"ok": False, "err": ("no ssh address for %s (link it with --addr, or pass --addr here)" % dev), "lines": report}
 

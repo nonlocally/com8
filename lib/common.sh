@@ -74,6 +74,19 @@ comm_ensure_socket_dir() {
 
 comm_is_local() { [ "$1" = "local" ] || [ "$1" = "localhost" ]; }
 
+# A device becomes ssh's destination. ssh reads an argument that begins with
+# "-" as an OPTION (-oProxyCommand=... runs a command here), so refuse that,
+# and whitespace or control characters, before any ssh runs. Every ssh below
+# also puts `--` before the device.
+comm_check_dev() {
+  case "$1" in
+    "") die "invalid device: empty";;
+    -*) die "invalid device '$1': it starts with '-', which ssh would read as an option";;
+    *@-*) die "invalid device '$1': its host starts with '-', which ssh would read as an option";;
+    *[[:space:][:cntrl:]]*) die "invalid device: it contains whitespace or a control character";;
+  esac
+}
+
 # Kill a pid for real. bash defers a trapped signal until a running `sleep`
 # finishes, so a single SIGTERM can be ignored for the whole nap; escalate to
 # SIGKILL if the process is still alive after a short grace period.
@@ -93,7 +106,8 @@ on_device() {
   if comm_is_local "$dev"; then
     bash -c "$*"
   else
-    ssh "${COMM_SSH_OPTS[@]}" "$dev" "$*"
+    comm_check_dev "$dev"
+    ssh "${COMM_SSH_OPTS[@]}" -- "$dev" "$*"
   fi
 }
 
@@ -109,7 +123,8 @@ write_file_on() {
   if comm_is_local "$dev"; then
     cat > "$path"
   else
-    ssh "${COMM_SSH_OPTS[@]}" "$dev" "cat > $(comm_shq "$path")"
+    comm_check_dev "$dev"
+    ssh "${COMM_SSH_OPTS[@]}" -- "$dev" "cat > $(comm_shq "$path")"
   fi
 }
 
@@ -131,7 +146,8 @@ comm_remote_path() {
 device_reachable() {
   local dev="$1"
   comm_is_local "$dev" && return 0
-  ssh "${COMM_SSH_OPTS[@]}" -o ConnectTimeout=6 "$dev" true 2>/dev/null
+  comm_check_dev "$dev"
+  ssh "${COMM_SSH_OPTS[@]}" -o ConnectTimeout=6 -- "$dev" true 2>/dev/null
 }
 
 # Best-effort Tailscale presence check for nicer diagnostics. Never fatal.

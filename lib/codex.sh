@@ -109,7 +109,8 @@ raise SystemExit(p.returncode)'
   else
     # Force no PTY: a host-level RequestTTY setting could otherwise transform
     # or buffer the NUL-delimited binary payload.
-    printf '%s\0%s' "$target" "$text" | ssh -T "${COMM_SSH_OPTS[@]}" "$dev" "$remote_cmd"
+    comm_check_dev "$dev"
+    printf '%s\0%s' "$target" "$text" | ssh -T "${COMM_SSH_OPTS[@]}" -- "$dev" "$remote_cmd"
   fi
 }
 
@@ -156,7 +157,8 @@ codex_ask() {
   if comm_is_local "$dev"; then
     out="$(printf '%s' "$text" | bash -c "$remote_cmd" 2>/dev/null)"; rc=$?
   else
-    out="$(printf '%s' "$text" | ssh "${COMM_SSH_OPTS[@]}" "$dev" "$remote_cmd" 2>/dev/null)"; rc=$?
+    comm_check_dev "$dev"
+    out="$(printf '%s' "$text" | ssh "${COMM_SSH_OPTS[@]}" -- "$dev" "$remote_cmd" 2>/dev/null)"; rc=$?
   fi
   if [ "$rc" -ne 0 ] && [ -z "$out" ]; then
     # Resume can fail if the stored session rolled off; retry fresh once.
