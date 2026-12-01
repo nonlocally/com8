@@ -229,6 +229,24 @@ class Daemon(unittest.TestCase):
             self.assertNothingCreated(before, "m")
             self.assertFalse(resp.get("ok"), (to, resp))
 
+    def test_a_trailing_newline_is_refused_by_every_name_check(self):
+        before = snapshot()
+        for req in ({"op": "claim", "name": "nlname\n"},
+                    {"op": "link", "device": "nldev\n", "sock": str(T / "nowhere.sock")},
+                    {"op": "user-set", "handle": "nlhandle\n"},
+                    {"op": "inbox", "name": "alice\n"},
+                    {"op": "wait", "name": "alice\n", "timeout": 0.2},
+                    {"op": "send", "to": "alice\n", "text": "x", "from": "bob"},
+                    {"op": "send", "to": "alice", "text": "x", "from": "bob\n"},
+                    {"op": "reply", "token": "alice\n@alpha~c", "text": "x", "from": "bob"},
+                    {"op": "reply", "token": "alice@beta\n~c", "text": "x", "from": "bob"}):
+            r = call(req)
+            self.assertFalse(r.get("ok"), (req, r))
+        resp = self.envelope({"v": 1, "kind": "r", "to": "nlr\n", "from": "bob",
+                              "msg_id": "nl-r", "corr": "c", "text": "x"})
+        self.assertFalse(resp.get("ok"), resp)
+        self.assertEqual(snapshot(), before)
+
     # -- every legitimate form still stores and delivers ----------------------
 
     def test_local_identity_mail_stores_and_is_delivered_to_a_pull(self):

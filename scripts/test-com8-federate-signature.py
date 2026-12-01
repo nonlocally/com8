@@ -365,6 +365,25 @@ class AcceptPetnameGuards(CardFixture):
         self.assertEqual(record.get("addr"), "mallory@evil.example")
         self.assertNotIn(PUB.split()[1], keys3)
 
+    def test_a_petname_with_a_trailing_newline_writes_nothing(self):
+        # `$` matches before a final newline; the petname checks end in \Z.
+        card = signed_card(fleet="peer\n", user="peer\n")
+        rc, out, keys, record = self.accept("peer\n", card)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("bad peer-fleet name", out)
+        self.assertEqual(keys, "")
+        self.assertIsNone(record)
+        home = T / "home-authkeys-nl"
+        home.mkdir(mode=0o700)
+        old_home = os.environ["HOME"]
+        os.environ["HOME"] = str(home)
+        try:
+            with self.assertRaises(ValueError):
+                com8._authkeys_add(PUB, "peer\n", None)
+        finally:
+            os.environ["HOME"] = old_home
+        self.assertFalse((home / ".ssh" / "authorized_keys").exists())
+
     def test_accepting_the_same_card_again_is_a_re_verify(self):
         home = T / "home-again"
         card = signed_card(fleet="carol", user="carol")

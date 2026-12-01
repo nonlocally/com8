@@ -329,7 +329,7 @@ def validate_client_args(cli, args):
             "model connections launch local coding sessions; remote, shared-server and background modes are not supported")
     for arg in args:
         require(arg.split("=", 1)[0] not in forbidden and not
-                (cli == "codex" and re.match(r"^-[cmp].+", arg)),
+                (cli == "codex" and re.match(r"^-[cmp].+", arg, re.S)),  # re.S: a newline must not slip past
                 "client arguments cannot override the selected model connection or detach its launch")
 
 

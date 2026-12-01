@@ -16,6 +16,7 @@ sessions directory; a fake tmux keeps the daemon off any real tmux server.
 import contextlib
 import io
 import json
+import re
 import os
 from pathlib import Path
 import shutil
@@ -339,6 +340,11 @@ class AddressValidation(Checks):
         for addr in ("", None, 7, ["host"]):
             self.assertFalse(com8._valid_ssh_addr(addr), addr)
 
+    def test_key_shape_takes_no_trailing_newline(self):
+        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample0 peer"
+        self.assertTrue(com8._PUBKEY_RE.match(key))
+        self.assertIsNone(com8._PUBKEY_RE.match(key + "\n"))
+
 
 class CardEntry(Checks):
     """A peer's card: `connect --code` and `federate accept --card`. Its addr
@@ -404,6 +410,63 @@ class CardEntry(Checks):
             self.assertEqual(rc, 0, (verb.__name__, out))
             self.assertEqual([r.get("addr") for r in links], ["alice@host.example"])
             self.assertIn("com8-fleet:peer", keys)
+
+
+class TrailingNewline(Checks):
+    """Python's `$` matches before a final newline: every name, device and
+    address check must refuse a value that carries one."""
+
+    def test_address_checks(self):
+        for fn in (com8._ssh_addr_error, com8._move_addr_error,
+                   lambda a: com8._plain_addr_error(a, "pair copies the kernel with scp")):
+            self.assertIsNone(fn("user@host"))
+            self.assertIn("whitespace", fn("user@host\n"))
+        self.assertIsNone(com8._SSH_ADDR_CHARS.match("user@host\n"))
+
+    def test_name_and_device_patterns(self):
+        rig = object.__new__(com8.Com8)
+        rig.root = str(T / "nl-rig")
+        for pattern, good in ((com8.Com8._NAME_RE, "alice"), (com8.Com8._DEV_RE, "beta"),
+                              (com8._HANDLE_RE, "me"), (com8._IP_RE, "100.64.0.9"),
+                              (com8._PUBKEY_RE, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample0 x")):
+            self.assertTrue(pattern.match(good), (pattern.pattern, good))
+            self.assertIsNone(pattern.match(good + "\n"), pattern.pattern)
+        for name in ("alice\n", "carol@acme\n"):
+            self.assertFalse(rig._valid_mailbox_name(name), name)
+            self.assertIsNotNone(rig._mailbox_name_error(name), name)
+
+    def test_other_modules_name_checks(self):
+        import model_connections
+        import com8_seat
+        with self.assertRaises(model_connections.ConnectionError):
+            model_connections.valid_name("glm\n")
+        with self.assertRaises(model_connections.ConnectionError):
+            model_connections.validate_client_args("codex", ["-m\nother-model"])
+        with self.assertRaises(com8_seat.SeatError):
+            com8_seat.adopt_pane("w\n", "%1", str(T / "sess"))
+        with self.assertRaises(com8_seat.SeatError):
+            com8_seat.adopt_pane("w", "%1\n", str(T / "sess"))
+
+    def test_pair_adopt_and_move_refuse_before_any_ssh(self):
+        with mock.patch.object(com8, "_pair_ssh", lambda *a, **k: self.fail("ssh ran")), \
+                mock.patch.dict(os.environ, {"COMM_STATE": str(T / "pair-state")}):
+            for args in (["user@host\n"], ["user@host", "--addr-me", "me@hub\n"]):
+                rc, out = quiet(com8._cli_pair, args)
+                self.assertEqual(rc, 1, (args, out))
+        with mock.patch.dict(os.environ, {"COMM_STATE": str(T / "adopt-state")}):
+            for args in (["user@host\n"], ["user@host", "--spawn", "w\n"]):
+                rc, out = quiet(com8._cli_adopt, args)
+                self.assertEqual(rc, 1, (args, out))
+        self.assertEqual(records(), [])
+
+    def test_bash_checks(self):
+        for bash in BASHES:
+            r = subprocess.run([bash, "-c", '. "$1/common.sh"; comm_check_dev "$2" && echo ACCEPT',
+                                "_", str(LIB), "user@host\n"], capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0, (bash, r.stdout))
+            r = subprocess.run([bash, "-c", '. "$1/common.sh"; . "$1/codex.sh"; _codex_check_thread "$2" && echo ACCEPT',
+                                "_", str(LIB), "default\n"], capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0, (bash, r.stdout))
 
 
 class PairEntry(Checks):
@@ -586,6 +649,20 @@ class MoveEntry(Checks):
             r = self.move(**kw)
             self.assertFalse(r.get("ok"), (kw, r))
             self.assertEqual(records(), [], (kw, r))
+
+    def test_a_trailing_newline_in_the_name_or_device_is_refused_first(self):
+        # `$` matches before a final newline; move's name rules end in \Z.
+        calls = []
+
+        def caller(req):
+            calls.append(req)
+            return {"ok": False, "err": "fixture"}
+        for name, dev in (("agent\n", "dev"), ("agent", "dev\n")):
+            r = com8._move_run(caller, name, dev, addr="user@host")
+            self.assertFalse(r.get("ok"), r)
+            self.assertIn("invalid", r.get("err", ""), r)
+        self.assertEqual(calls, [])
+        self.assertEqual(records(), [])
 
     def test_stored_normal_address_dials_after_double_dash(self):
         for addr in ("host", "user@host"):

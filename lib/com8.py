@@ -3910,7 +3910,7 @@ def _authkeys_path():
 _PUBKEY_RE = re.compile(
     r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|"
     r"ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com) "
-    r"[A-Za-z0-9+/]+={0,3}( [^\r\n]*)?$")
+    r"[A-Za-z0-9+/]+={0,3}( [^\r\n]*)?\Z")  # \Z: `$` would pass a trailing newline
 _IP_RE = re.compile(r"^[0-9a-fA-F:.]{3,45}\Z")  # \Z: `$` would pass a trailing newline
 
 
@@ -4184,7 +4184,7 @@ def _authkeys_add(pubkey, peer_fleet, from_ip):
         raise ValueError("refusing card: pubkey is not a single well-formed ssh key")
     if from_ip and not _IP_RE.match(from_ip):
         raise ValueError("refusing card: tailscale_ip is not an IP")
-    if not re.match(r"^[a-z0-9][a-z0-9._-]{0,63}$", peer_fleet or ""):
+    if not re.match(r"^[a-z0-9][a-z0-9._-]{0,63}\Z", peer_fleet or ""):
         raise ValueError("refusing card: bad fleet name")
     marker = "com8-fleet:%s" % peer_fleet
     p = _authkeys_path()
@@ -5207,7 +5207,7 @@ def _cli_federate(args):
         if err:
             sys.stderr.write(err + "\n")
             return 1
-        if not re.match(r"^[a-z0-9][a-z0-9._-]{0,63}$", peer_fleet):
+        if not re.match(r"^[a-z0-9][a-z0-9._-]{0,63}\Z", peer_fleet):
             sys.stderr.write("bad peer-fleet name\n")
             return 1
         # The petname is typed, not signed: bind it to the card's own (signed)
@@ -5434,8 +5434,8 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
     report = []
     # Names/devices flow into ssh + rsync REMOTE paths (passed through the remote
     # login shell). Validate strictly so a crafted name can't inject a command.
-    NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-    DEV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")  # \Z: `$` passes a final newline
+    DEV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
     if not NAME_RE.match(name):
         return {"ok": False, "err": "invalid agent name\n", "lines": report}
     if not DEV_RE.match(dev):
