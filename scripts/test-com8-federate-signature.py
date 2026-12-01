@@ -543,6 +543,23 @@ class CardFieldsAreShownSafely(CardFixture):
         self.assertEqual(rc, 1, out)
         self.assertIn("it names itself 'x\\' (user \\'trusted\\')' (user 'x')", out)
 
+    def test_a_link_refusal_from_the_daemon_is_shown_escaped(self):
+        # The daemon's own link error, whatever words it carries, reaches the
+        # screen escaped from both verbs; nothing is written.
+        real_call = com8._call
+
+        def link_refused(req, timeout=10.0):
+            if req.get("op") == "link":
+                return {"ok": False, "err": "refusing link: " + self.ESC_DEVICE}
+            return real_call(req, timeout)
+        with mock.patch.object(com8, "_call", link_refused):
+            for verb, name in ((self.accept, "show-l"), (self.connect, "show-m")):
+                rc, out, keys, record = verb(name, signed_card(fleet=name, user=name))
+                self.assertEqual(rc, 1, (name, out))
+                self.assertIn("refusing link: ", out, name)
+                self.assertNoRawControls(out)
+                self.assertEqual((keys, record), ("", None), name)
+
     def test_an_address_refusal_shows_the_address_escaped(self):
         card = signed_card(fleet="show-e", user="show-e", addr="me@\x1b[31mhost\nFAKE: ok")
         for verb in (self.accept, self.connect):

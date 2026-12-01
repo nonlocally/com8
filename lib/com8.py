@@ -3924,6 +3924,17 @@ _shown_body = com8_text.shown_body
 _framed = com8_text.framed
 
 
+def _err_text(r, default="failed"):
+    """A daemon's error for the terminal. It can carry another machine's words
+    (a send or reply relayed to a far daemon, a link, a seat), so it is one
+    line through _shown, as the ask, seat and link-check errors are: no
+    control character and no line break of its own reach the screen."""
+    err = r.get("err") or default
+    if isinstance(err, str):
+        err = err.rstrip("\n")
+    return _shown(err, 500)
+
+
 _SSH_ADDR_CHARS = re.compile(r"[A-Za-z0-9_.@:%+/\[\]-]{1,255}\Z")
 
 
@@ -4823,7 +4834,7 @@ def _cli_pair(args):
     else:
         r = _call(dict({"op": "link", "device": fardev}, **transport))
         if not r.get("ok"):
-            print("  [4/7] link here -> there    FAILED: %s" % r.get("err"))
+            print("  [4/7] link here -> there    FAILED: %s" % _shown(r.get("err") or "failed", 300))
             return 1
         print("  [4/7] link here -> there    created (%s)"
               % (transport.get("addr") or transport.get("sock")))
@@ -4974,7 +4985,7 @@ def _cli_connect(args):
             return 1
         r = _call({"op": "card", "signed": True})
         if not r.get("ok"):
-            sys.stderr.write((r.get("err") or "failed") + "\n")
+            sys.stderr.write(_err_text(r, "failed") + "\n")
             return 1
         card = r["card"]
         who = card.get("user") or card.get("fleet")
@@ -5091,7 +5102,7 @@ def _cli_connect(args):
         req["addr"] = card.get("addr")  # checked by _card_fields_error
     r = _call(req)
     if not r.get("ok"):
-        sys.stderr.write((r.get("err") or "link failed") + "\n")
+        sys.stderr.write(_err_text(r, "link failed") + "\n")
         return 1
     bad = _ensure_fleet_key()
     if not bad and "--no-authkey" not in rest and card.get("pubkey"):
@@ -5170,10 +5181,10 @@ def _cli_federate(args):
         if unsigned:
             sys.stderr.write("! could not sign the card (%s); issuing it UNSIGNED — "
                              "the acceptor must add --allow-unsigned\n"
-                             % (r.get("err") or "card signing failed"))
+                             % _err_text(r, "card signing failed"))
             r = _call({"op": "card"})
         if not r.get("ok"):
-            sys.stderr.write((r.get("err") or "failed") + "\n")
+            sys.stderr.write(_err_text(r, "failed") + "\n")
             return 1
         card = r["card"]
         blob = _encode_card(card)
@@ -5273,7 +5284,7 @@ def _cli_federate(args):
                "key_fp": real_fp}
         r = _call(req)
         if not r.get("ok"):
-            sys.stderr.write((r.get("err") or "link failed") + "\n")
+            sys.stderr.write(_err_text(r, "link failed") + "\n")
             return 1
         bad = _ensure_fleet_key()
         if not bad and "--no-authkey" not in rest and peer.get("pubkey"):
@@ -6002,7 +6013,7 @@ def cli_call(argv):
         if "--json" in args:
             print(json.dumps(st, indent=1))
         elif not st.get("ok"):
-            sys.stderr.write((st.get("err") or "status failed") + "\n")
+            sys.stderr.write(_err_text(st, "status failed") + "\n")
         else:
             print(_human_status(st))
         return 0 if st.get("ok") else 1
@@ -6015,7 +6026,7 @@ def cli_call(argv):
         if "--json" in args:
             print(json.dumps(r, indent=1))
         elif not r.get("ok"):
-            sys.stderr.write((r.get("err") or "agents failed") + "\n")
+            sys.stderr.write(_err_text(r, "agents failed") + "\n")
         else:
             for a in r.get("agents", []):
                 seat = ("  seat:" + a["seat"]) if a.get("seat") else ""
@@ -6046,7 +6057,7 @@ def cli_call(argv):
                 print("%s:" % _shown(m.get("from_name") or "?"))
                 print(_framed(m.get("text", "")))
         else:
-            sys.stderr.write((r.get("err") or "timeout") + "\n")
+            sys.stderr.write(_err_text(r, "timeout") + "\n")
         return 0 if r.get("ok") else 1
     if op in ("claim", "release"):
         boxed = "--boxed" in args
@@ -6093,7 +6104,7 @@ def cli_call(argv):
             else:
                 print("%s %s" % (op + ("ed" if op == "claim" else "d"), args[0]))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     if op == "describe":
         what = askfor = None
@@ -6112,7 +6123,7 @@ def cli_call(argv):
         if r.get("ok"):
             print("described %s: %s" % (r["name"], r["card"]["what"]))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     if op == "send":
         literal = []
@@ -6145,7 +6156,7 @@ def cli_call(argv):
                     "reply addressed to that name will fail\n"
                     "         (communicate com8 claim %s)\n" % (_fn, _fn))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     if op == "ask":
         literal = []
@@ -6204,7 +6215,7 @@ def cli_call(argv):
         if r.get("ok"):
             print("replied" + (" (resolved)" if r.get("resolved") else ""))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     if op == "group":
         frm = "cli"
@@ -6236,7 +6247,7 @@ def cli_call(argv):
             sys.stderr.write("usage: communicate com8 notify <reason...> [--from NAME]\n")
             return 1
         r = _call({"op": "notify", "reason": " ".join(args), "from": frm})
-        print("notified" if r.get("ok") else (r.get("err") or "failed"))
+        print("notified" if r.get("ok") else _err_text(r))
         return 0 if r.get("ok") else 1
     if op in ("spawn", "fan", "consult"):
         # --cli claude|codex|<command>, or a raw command after --. adopt (via
@@ -6313,7 +6324,7 @@ def cli_call(argv):
             r = _call(req, timeout=60)
             print(json.dumps(r) if want_json
                   else (("%s -> %s" % (r.get("name"), r.get("seat")))
-                        if r.get("ok") else (r.get("err") or "failed")))
+                        if r.get("ok") else _err_text(r)))
             return 0 if r.get("ok") else 1
         if op == "fan":
             req = {"op": "fan", "n": n, "cmd": cmd,
@@ -6332,7 +6343,7 @@ def cli_call(argv):
                    "text": " ".join(rest), "timeout": timeout, "adopt": adopt}
             r = _call(req, timeout=timeout + 30)
             print(json.dumps(r) if want_json
-                  else (_framed(r.get("reply", "")) if r.get("ok") else (r.get("err") or "failed")))
+                  else (_framed(r.get("reply", "")) if r.get("ok") else _err_text(r)))
             return 0 if r.get("ok") else 1
     if op == "statepath":
         print(state_root())
@@ -6345,7 +6356,7 @@ def cli_call(argv):
         if r.get("ok"):
             print("restarted %s on %s" % (r["name"], r["seat"]))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     if op == "premove":
         if not args:
@@ -6516,7 +6527,7 @@ def cli_call(argv):
         if r.get("ok"):
             print("%s: %s" % (r["fleet"], ", ".join(r.get("granted") or []) or "(none)"))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     if op == "grants":
         r = _call({"op": "grants"})
@@ -6537,12 +6548,12 @@ def cli_call(argv):
             print(json.dumps(r["card"], indent=1) if "--json" in args
                   else _encode_card(r["card"]))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     if op == "user":
         r = _call({"op": "user"})
         if not r.get("ok"):
-            sys.stderr.write((r.get("err") or "failed") + "\n")
+            sys.stderr.write(_err_text(r, "failed") + "\n")
             return 1
         if "--json" in args:
             print(json.dumps(r, indent=1))
@@ -6601,7 +6612,7 @@ def cli_call(argv):
                   % (u.get("handle"), (" (%s)" % u["display"])
                      if u.get("display") else ""))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     if op == "board":
         # The fabric's front end — a VIEW over the measured ops, extracted to
@@ -6634,7 +6645,7 @@ def cli_call(argv):
             if result.get("ok"):
                 print("session in %s adopted '%s' (its sidecar confirms)" % (options.pane, options.name))
                 return 0
-            sys.stderr.write((result.get("err") or "adoption unconfirmed") + "\n")
+            sys.stderr.write(_err_text(result, "adoption unconfirmed") + "\n")
             return 2 if result.get("sent") else 1
         return _cli_adopt(args)
     if op == "connect":
@@ -6708,7 +6719,7 @@ def cli_call(argv):
                 seatnote = " (seats %s)" % ("granted" if r["allow_seats"] else "denied")
             print("%sed %s%s" % (op, args[0], seatnote))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     sys.stderr.write("unknown op: %s\n" % op)
     return 1

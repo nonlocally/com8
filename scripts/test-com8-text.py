@@ -145,6 +145,98 @@ class MessageCommands(unittest.TestCase):
         self.assertEqual(run_cli(["ask", "bob", "q", "--json"], r)[1], json.dumps(r) + "\n")
 
 
+class DaemonErrors(unittest.TestCase):
+    """A daemon's error line can carry another machine's words (a send or a
+    reply relayed to a far daemon, a link, a spawned seat's text): every one
+    reaches the terminal as one escaped line, and a legitimate one unchanged."""
+
+    HOSTILE_ERR = "refused: \x1b[2J\x1b]0;owned\x07 \u009b31m \u202eevil\r\nFAKE: ok"
+    LEGIT_ERR = "refused 'bob@beta': \u0645\u0631\u062d\u0628\u0627 \u4f60\u597d (no route to beta)"
+
+    # Each cli_call site that writes a daemon's error, by the words that reach it.
+    SITES = (
+        ("status", ["status"]),
+        ("agents", ["agents"]),
+        ("wait", ["wait", "alice", "--timeout", "1"]),
+        ("claim", ["claim", "alice"]),
+        ("release", ["release", "alice"]),
+        ("describe", ["describe", "alice", "--what", "x"]),
+        ("send", ["send", "bob@beta", "hi"]),
+        ("reply", ["reply", "tok", "hi"]),
+        ("notify", ["notify", "why"]),
+        ("spawn", ["spawn", "w1", "--", "bash"]),
+        ("consult", ["consult", "q", "--cli", "claude"]),
+        ("restart", ["restart", "w1"]),
+        ("grant", ["grant", "fl", "alice"]),
+        ("ungrant", ["ungrant", "fl", "alice"]),
+        ("card", ["card"]),
+        ("user", ["user"]),
+        ("init", ["init", "--handle", "me"]),
+        ("link", ["link", "beta", "--addr", "user@host"]),
+        ("unlink", ["unlink", "beta"]),
+    )
+
+    def test_each_daemon_error_reaches_the_terminal_escaped(self):
+        for site, argv in self.SITES:
+            with self.subTest(site=site):
+                rc, out = run_cli(argv, {"ok": False, "err": self.HOSTILE_ERR})
+                self.assertEqual(rc, 1, out)
+                self.assertEqual(raw_controls(out), [], out)
+                self.assertIn("\\x1b[2J", out)
+                self.assertIn(MARKER, out)
+                self.assertEqual(out.count("\n"), 1, out)  # no line of its own
+
+    def test_a_legitimate_daemon_error_is_unchanged(self):
+        for site, argv in self.SITES:
+            with self.subTest(site=site):
+                rc, out = run_cli(argv, {"ok": False, "err": self.LEGIT_ERR})
+                self.assertEqual(rc, 1, out)
+                self.assertEqual(out, self.LEGIT_ERR + "\n")
+
+    def test_an_error_ending_in_a_line_break_prints_one_line(self):
+        for site, argv in self.SITES:
+            with self.subTest(site=site):
+                rc, out = run_cli(argv, {"ok": False, "err": "invalid device name\n"})
+                self.assertEqual(out, "invalid device name\n")
+
+    def test_an_adopted_panes_error_reaches_the_terminal_escaped(self):
+        for err, want in ((self.HOSTILE_ERR, None), (self.LEGIT_ERR, self.LEGIT_ERR + "\n")):
+            with mock.patch.object(com8.com8_seat, "adopt_pane",
+                                   lambda *a, **k: {"ok": False, "err": err}):
+                rc, out = run_cli(["adopt", "alice", "--pane", "%1"], {})
+            self.assertEqual(rc, 1, out)
+            self.assertEqual(raw_controls(out), [], out)
+            if want is not None:
+                self.assertEqual(out, want)
+
+    def test_pairs_link_step_shows_the_daemons_error_escaped(self):
+        def far_side(addr, cmd, timeout=25):
+            if cmd == "true":
+                return 0, ""
+            if "current/vendor/bin/com8;" in cmd:
+                return 0, "/far/share/communicate/current/vendor/bin/com8"
+            if "status --json" in cmd:
+                return 0, json.dumps({"self": {"device": "fardev", "version": com8.COM8_VERSION}})
+            return 0, ""
+
+        def near_daemon(req, timeout=10.0):
+            if req.get("op") == "user":
+                return {"ok": True, "device": "mydev", "user": {"handle": "me"}}
+            if req.get("op") == "link":
+                return {"ok": False, "err": self.HOSTILE_ERR}
+            return {"ok": False, "err": "fixture"}
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as state, \
+                mock.patch.object(com8, "_pair_ssh", far_side), \
+                mock.patch.object(com8, "_call", near_daemon), \
+                mock.patch.dict(os.environ, {"COMM_STATE": state}), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = com8._cli_pair(["user@host", "--addr-me", "me@hub"])
+        self.assertEqual(rc, 1, out.getvalue())
+        self.assertIn("link here -> there    FAILED: refused: \\x1b[2J", out.getvalue())
+        self.assertEqual(raw_controls(out.getvalue()), [], out.getvalue())
+
+
 class SeatRead(unittest.TestCase):
     def test_read_always_escapes_and_raw_only_turns_off_redaction(self):
         # What a capture keeps (C1 U+0085/U+009B, bidi override, ZWSP), and a
