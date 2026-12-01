@@ -9,8 +9,8 @@ import { isDeepStrictEqual } from "node:util";
 import { copyRuntimeDependencies, hasRuntimeDependencies } from "./runtime-deps.mjs";
 import { home, dataRoot, currentLink, ledgerPath, readJson, writeJson, hash, linkTarget, switchCurrent,
   withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus,
-  resolveDevice, describeDevice } from "./lifecycle.mjs";
-import { communicateCli } from "./paths.mjs";
+  resolveDevice, describeDevice, python } from "./lifecycle.mjs";
+import { communicateCli, kernelFile } from "./paths.mjs";
 import { buildIntegration, removeIntegration } from "./integration.mjs";
 import { readCodexSettings, writeCodexSettings } from "./codex-settings.mjs";
 import { antigravityStore, antigravityRun, antigravityPlan, antigravityUninstall, antigravityLeave, antigravityShipped,
@@ -27,6 +27,18 @@ const PLUGIN_ID = "communicate@communicate";
 const log = (s) => console.log(s);
 const clientExec = (command, args) => spawnSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30000 });
 const hasCodex = () => clientExec("codex", ["--version"]).status === 0;
+// Where the daemon binds its own sockets (identity plants), from the kernel's resolver. Never fatal to doctor.
+const SOCKET_SOURCES = { explicit: "set by COM8_SOCK_DIR", recorded: "kept where an earlier daemon's identities live",
+  runtime: "this account's XDG_RUNTIME_DIR", "per-user": "this account's own folder" };
+const socketLine = (daemon) => {
+  if (daemon?.ok && daemon.self?.sock_dir)
+    return `${daemon.self.sock_dir} (${SOCKET_SOURCES[daemon.self.sock_dir_source] || "reported by the running daemon"})`;
+  try {
+    const r = spawnSync(python(), ["-B", kernelFile, "sockdir", "--json"], { encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"] });
+    const answer = JSON.parse(r.stdout);
+    return `${answer.sock_dir} (${SOCKET_SOURCES[answer.source] || answer.source}); the daemon is not running`;
+  } catch (error) { return `unknown (${error.message})`; }
+};
 // The name this device's daemon runs (or will run) under, from the one shared resolver. Never fatal to a plan.
 const deviceLine = (priorEnvironment) => {
   try { return describeDevice(resolveDevice({ priorEnvironment })); }
@@ -848,6 +860,7 @@ export async function runDoctor() {
   rows.push(["device name", daemon?.ok && daemon.self?.device
     ? describeDevice({ device: daemon.self.device, source: daemon.self.device_source || "running" })
     : `${deviceLine(ledgerService?.environment)}; the daemon is not running`]);
+  rows.push(["COM8 sockets", socketLine(daemon)]);
   if (daemon?.self?.source_file) rows.push(["daemon loaded source", daemon.self.source_file]);
   if (daemon?.self?.source_commit) rows.push(["daemon loaded commit", daemon.self.source_commit]);
   if (daemon?.self?.user?.handle) rows.push(["user claimed", `@${daemon.self.user.handle}`]);

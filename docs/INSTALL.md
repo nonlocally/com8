@@ -402,6 +402,26 @@ COM8_SELF=studio com8 setup --no-clients --service   # the managed service keeps
 Renaming a device that is already linked breaks the links other devices filed
 under the old name; pair them again afterwards.
 
+### Where COM8 keeps its sockets
+
+Each claimed name is a socket (`com8-NAME.sock`) that Claude Code sessions list,
+message and answer through its session file, wherever it lives. COM8 keeps
+these sockets in a folder of your own: `$XDG_RUNTIME_DIR/cc-socks` when that
+runtime folder is yours (as on most Linux logins), otherwise
+`~/.local/run/cc-socks`, created private (mode 700). Set `COM8_SOCK_DIR` to
+choose another; a long home path can make a long name's socket path exceed the
+platform limit (about 100 bytes on macOS), and the claim then says so.
+
+COM8 never creates the shared `/tmp/cc-socks`. On a machine with several
+accounts, that folder belongs to whichever account creates it first, and no
+other account can use it. Claude Code itself puts its sessions' sockets there
+when `XDG_RUNTIME_DIR` is unset; COM8 still reaches those sessions through their
+session files. An upgrade whose names already live in a `/tmp/cc-socks` that
+is yours, private and still there keeps them there, so addresses in earlier
+messages keep working. One that is missing, belongs to another account, or is
+writable by others is never used or changed; the names move to your own
+folder. `com8 doctor` shows the folder in use.
+
 ## Update, roll back, uninstall
 
 If you installed optional profiles, remove their configuration separately with

@@ -21,15 +21,33 @@ COMM_STATE="${COMM_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/communicate}"
 # Claude Code's per-user session sidecar directory and messaging socket dir.
 comm_sessions_dir() { printf '%s\n' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions"; }
 
-# The directory Claude Code keeps its messaging sockets in. When we are running
-# *inside* a Claude session, $CLAUDE_CODE_MESSAGING_SOCKET is authoritative;
-# otherwise fall back to the documented default.
+# The directory our own sockets go in (Codex peers, ask's reply listener, a
+# bridge's forwards). Inside a Claude session, the session's own directory: it
+# exists and is ours, and one directory keeps Claude's delivery receipts.
+# Outside one, never the shared /tmp/cc-socks: the first account to create it
+# blocks every other account on the machine. So $XDG_RUNTIME_DIR/cc-socks when
+# that runtime dir is ours, else ~/.local/run/cc-socks, as the daemon does.
 comm_socket_dir() {
   if [ -n "${CLAUDE_CODE_MESSAGING_SOCKET:-}" ]; then
     printf '%s\n' "${CLAUDE_CODE_MESSAGING_SOCKET%/*}"
+  elif [ -n "${XDG_RUNTIME_DIR:-}" ] && comm_private_dir "$XDG_RUNTIME_DIR"; then
+    printf '%s\n' "$XDG_RUNTIME_DIR/cc-socks"
   else
-    printf '%s\n' "${XDG_RUNTIME_DIR:-/tmp}/cc-socks"
+    printf '%s\n' "$HOME/.local/run/cc-socks"
   fi
+}
+
+# Is DIR an existing directory of ours that nobody else can write (not a link,
+# owned by us, not group- or world-writable)? Reads only.
+comm_private_dir() {
+  local dir="$1" owner mode
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+  # Each attempt separate, as in comm_ensure_socket_dir below.
+  owner="$(stat -c '%u' "$dir" 2>/dev/null)" || owner="$(stat -f '%u' "$dir" 2>/dev/null)" || return 1
+  mode="$(stat -c '%a' "$dir" 2>/dev/null)" || mode="$(stat -f '%Lp' "$dir" 2>/dev/null)" || return 1
+  [ "$owner" = "$(id -u)" ] || return 1
+  case "$mode" in ''|*[!0-7]*) return 1;; esac
+  (( (8#$mode & 8#022) == 0 ))
 }
 
 # ---- logging ---------------------------------------------------------------

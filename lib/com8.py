@@ -33,6 +33,9 @@ State layout ($COM8_STATE = ${COMM_STATE:-~/.local/state/communicate}/com8):
   seen/<device>                        dedup ring of received msg_ids
   routes.json                          materialized routes + measured liveness
 
+Identity sockets live in a per-user directory (see resolve_sock_dir), never a
+newly created shared /tmp/cc-socks; the device name is resolve_device's.
+
 Env: COMM_STATE, COM8_SOCK_DIR, COM8_SESSIONS_DIR, COM8_SELF, COM8_TICK, COM8_PROBE.
 """
 from concurrent.futures import ThreadPoolExecutor
@@ -70,14 +73,72 @@ def state_root():
     return os.path.join(base, "com8")
 
 
+# ---- where COM8 binds its own sockets --------------------------------------------
+#
+# COM8's own sockets are identity plants (<dir>/com8-<name>.sock), proxies and
+# the sockets boxed identities publish. Claude Code's sessions keep their
+# sockets wherever Claude Code puts them (${XDG_RUNTIME_DIR:-/tmp}/cc-socks by
+# default) and are found through their sidecars' messagingSocketPath, so the
+# two need not share a directory: a plant elsewhere is still listed, messaged
+# and answered by its sidecar's path (only Claude Code's delivery receipts,
+# which COM8 does not read, need one directory).
+#
+# The shared /tmp/cc-socks belongs to whichever account creates it first, and
+# a 0700 directory of one account blocks every other account on the machine.
+# So COM8 never creates it, and keeps sockets there only when it is where an
+# earlier daemon's identities already live (so their addresses keep working)
+# and it is this account's own, not group- or world-writable. Otherwise:
+#
+#   1. COM8_SOCK_DIR, when set;
+#   2. the directory an earlier daemon of this state root kept its identities
+#      in (routes.json), if it still exists and is this account's own;
+#   3. $XDG_RUNTIME_DIR/cc-socks, if XDG_RUNTIME_DIR is this account's own;
+#   4. ~/.local/run/cc-socks.
+
+_CLAUDE_ADDRESS_RE = re.compile(r"[A-Za-z0-9%:_/.\-]+\Z")  # what Claude Code accepts after "uds:"
+
+
+def private_dir_ok(d, uid=None):
+    """An existing directory COM8 may keep sockets in without taking it from
+    anyone: a real directory (not a link), owned by this account and writable
+    by nobody else."""
+    try:
+        st = os.lstat(d)
+    except OSError:
+        return False
+    uid = os.getuid() if uid is None else uid
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == uid and not st.st_mode & 0o022
+
+
+def _recorded_sock_dir(root):
+    """The socket directory an earlier daemon of this state root reported in
+    routes.json, when it left identities whose addresses point there."""
+    routes = _read_json(os.path.join(root, "routes.json"), None)
+    me = routes.get("self") if isinstance(routes, dict) else None
+    d = me.get("sock_dir") if isinstance(me, dict) else None
+    if not isinstance(d, str) or not os.path.isabs(d):
+        return None
+    identities = _read_json(os.path.join(root, "identities.json"), None)
+    return d if isinstance(identities, dict) and identities else None
+
+
+def resolve_sock_dir(root=None, uid=None):
+    """Where COM8 binds its own sockets, and why: (dir, source), source one of
+    "explicit", "recorded", "runtime", "per-user". Reads only."""
+    explicit = os.environ.get("COM8_SOCK_DIR")
+    if explicit:
+        return explicit, "explicit"
+    recorded = _recorded_sock_dir(root or state_root())
+    if recorded and private_dir_ok(recorded, uid):
+        return recorded, "recorded"
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isabs(runtime) and private_dir_ok(runtime, uid):
+        return os.path.join(runtime, "cc-socks"), "runtime"
+    return os.path.join(os.path.expanduser("~"), ".local", "run", "cc-socks"), "per-user"
+
+
 def sock_dir():
-    d = os.environ.get("COM8_SOCK_DIR")
-    if d:
-        return d
-    m = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
-    if m:
-        return os.path.dirname(m)
-    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "cc-socks")
+    return resolve_sock_dir()[0]
 
 
 def sessions_dir():
@@ -413,7 +474,7 @@ _FROM_NAME_RE = re.compile(r'<cross-session-message\b[^>]*\bfrom-name="([^"]*)"'
 class Com8:
     def __init__(self):
         self.root = state_root()
-        self.sockdir = sock_dir()
+        self.sockdir, self.sockdir_source = resolve_sock_dir(self.root)
         self.sessdir = sessions_dir()
         self.device, self.device_source = resolve_device(self.root)
         self.pid = os.getpid()
@@ -478,6 +539,10 @@ class Com8:
 
     def setup_dirs(self):
         ensure_dir_0700(self.root)
+        if self.sockdir_source == "per-user":
+            # ~/.local/run is this account's runtime folder, as adopt and pair
+            # make it on a shared machine: private from its first moment.
+            os.makedirs(os.path.dirname(self.sockdir), mode=0o700, exist_ok=True)
         ensure_dir_0700(self.sockdir)
         for sub in ("mail", "in", "links", "out", "seen"):
             os.makedirs(self.path(sub), exist_ok=True)
@@ -3591,6 +3656,7 @@ class Com8:
                          "release": COM8_RELEASE.get("version"),
                          "source_commit": (COM8_RELEASE.get("source") or {}).get("commit"),
                          "state_root": self.root, "sock_dir": self.sockdir,
+                         "sock_dir_source": self.sockdir_source,
                          "socks": socks},
                 "identities": idents,
                 "links": links,
@@ -3918,8 +3984,13 @@ class Com8:
         # main thread may already hold (a handler calling it would deadlock).
         signal.signal(signal.SIGTERM, self._on_signal)
         signal.signal(signal.SIGINT, self._on_signal)
-        self.log("com8 starting: device=%s (%s) pid=%d root=%s sockdir=%s"
-                 % (self.device, self.device_source, self.pid, self.root, self.sockdir))
+        self.log("com8 starting: device=%s (%s) pid=%d root=%s sockdir=%s (%s)"
+                 % (self.device, self.device_source, self.pid, self.root, self.sockdir,
+                    self.sockdir_source))
+        if not _CLAUDE_ADDRESS_RE.match(self.sockdir):
+            self.log("warning: Claude Code refuses a reply address with characters other than "
+                     "letters, digits and %:_/.- — sessions may not answer names planted in",
+                     self.sockdir, "; set COM8_SOCK_DIR to a plain path")
         # Saved once the singleton is ours: a daemon that loses the race must
         # not write, and the next start without COM8_SELF keeps this name.
         try:
@@ -6523,7 +6594,7 @@ def cli_retitle(argv):
 
 def main():
     if len(sys.argv) < 2:
-        sys.stderr.write("usage: com8.py {daemon|call|retitle|selfname [--json]} ...\n")
+        sys.stderr.write("usage: com8.py {daemon|call|retitle|selfname [--json]|sockdir [--json]} ...\n")
         sys.exit(1)
     mode = sys.argv[1]
     if mode == "daemon":
@@ -6536,6 +6607,13 @@ def main():
             print(json.dumps({"device": name, "source": source}))
         else:
             print(name)
+    elif mode == "sockdir":
+        # Reads only, like selfname: where a start would bind COM8's sockets.
+        d, source = resolve_sock_dir()
+        if "--json" in sys.argv[2:]:
+            print(json.dumps({"sock_dir": d, "source": source}))
+        else:
+            print(d)
     elif mode == "retitle":
         sys.exit(cli_retitle(sys.argv[2:]))
     elif mode == "call":
