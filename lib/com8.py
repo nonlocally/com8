@@ -5796,7 +5796,8 @@ def cli_call(argv):
             boundary = args.index("--")
             args, literal = args[:boundary], args[boundary + 1:]
         frm = "cli"
-        if "--from" in args:
+        explicit_from = "--from" in args
+        if explicit_from:
             i = args.index("--from")
             try:
                 frm = args[i + 1]
@@ -5815,11 +5816,18 @@ def cli_call(argv):
             if r.get("from_unclaimed"):
                 # Locally honest, globally false — the write succeeded, but
                 # the return address does not exist, so a reply to it dies.
-                _fn = r.get("from_name") or ""
-                sys.stderr.write(
-                    "warning: --from %r is not claimed on this device, so a "
-                    "reply addressed to that name will fail\n"
-                    "         (communicate com8 claim %s)\n" % (_fn, _fn))
+                # The daemon's answer carries no sender name: name the one
+                # this command sent.
+                if explicit_from:
+                    sys.stderr.write(
+                        "warning: --from %r is not claimed on this device, so a "
+                        "reply addressed to that name will fail\n"
+                        "         (claim it first: com8 claim %s)\n" % (frm, frm))
+                else:
+                    sys.stderr.write(
+                        "warning: sent as %r (no --from given), which is not claimed "
+                        "on this device, so a reply cannot reach you\n"
+                        "         (com8 claim NAME, then send with --from NAME)\n" % frm)
             return 0
         sys.stderr.write((r.get("err") or "failed") + "\n")
         return 1
