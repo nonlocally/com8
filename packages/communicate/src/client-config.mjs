@@ -28,21 +28,33 @@ export class ClientConfigRefusal extends Error {
   }
 }
 
-// A user-private group: this user's primary group, named after the user, with no other member (none listed in
-// /etc/group, and no other account has it as its primary group in /etc/passwd). Debian, Ubuntu, Fedora and RHEL give
-// each user one with a umask of 002, so dotfiles there are group-writable, yet only this user can write them. Only the
-// local files are read: a group they do not show is not vouched for. (The launchd service check also takes a group
-// named after the user as the user's own.)
+// A user-private group: this user's primary group, named after the user, with no other member. Debian, Ubuntu,
+// Fedora and RHEL give each user one with a umask of 002, so dotfiles there are group-writable, yet only this user can
+// write them. It is vouched for only where the local files are the whole account database, since a directory (LDAP,
+// SSSD, NIS, Directory Services) can add members or a group with the same gid that these files do not show:
+//   - on Linux only (macOS answers from Directory Services, and gives no user a private group);
+//   - /etc/nsswitch.conf names `files` alone for both passwd and group;
+//   - neither file has an NIS line (+ or -);
+//   - exactly one group in /etc/group has this gid: the user's, with no other member listed, and no other account
+//     in /etc/passwd has it as its primary group.
 const localFile = (file) => { try { return fs.readFileSync(file, "utf8"); } catch { return ""; } };
 let accountFiles;
+const entries = (text) => text.split("\n").filter((line) => line.trim() && !line.trimStart().startsWith("#"));
+const filesAlone = (nsswitch, database) => {
+  const line = entries(nsswitch).map((entry) => entry.replace(/#.*/, "")).filter((entry) => entry.trim().startsWith(`${database}:`)).at(-1);
+  return !!line && line.slice(line.indexOf(":") + 1).trim().split(/\s+/).join(" ") === "files";
+};
 export function isUserPrivateGroup(gid, options = {}) {
-  accountFiles ??= { group: localFile("/etc/group"), passwd: localFile("/etc/passwd") };
-  const { group = accountFiles.group, passwd = accountFiles.passwd, user = os.userInfo().username, uid = process.getuid(), primary = process.getgid() } = options;
-  if (gid !== primary) return false;
-  const entry = group.split("\n").map((line) => line.split(":")).find((fields) => /^\d+$/.test(fields[2] || "") && Number(fields[2]) === gid);
-  if (!entry || entry[0] !== user) return false;
-  if ((entry[3] || "").split(",").map((name) => name.trim()).some((name) => name && name !== user)) return false;
-  return !passwd.split("\n").map((line) => line.split(":"))
+  accountFiles ??= { group: localFile("/etc/group"), passwd: localFile("/etc/passwd"), nsswitch: localFile("/etc/nsswitch.conf") };
+  const { platform = process.platform, nsswitch = accountFiles.nsswitch, group = accountFiles.group, passwd = accountFiles.passwd,
+    user = os.userInfo().username, uid = process.getuid(), primary = process.getgid() } = options;
+  if (platform !== "linux" || gid !== primary) return false;
+  if (!filesAlone(nsswitch, "passwd") || !filesAlone(nsswitch, "group")) return false;
+  if ([...entries(group), ...entries(passwd)].some((line) => /^[+-]/.test(line))) return false;
+  const sameGid = entries(group).map((line) => line.split(":")).filter((fields) => /^\d+$/.test(fields[2] || "") && Number(fields[2]) === gid);
+  if (sameGid.length !== 1 || sameGid[0][0] !== user) return false;
+  if ((sameGid[0][3] || "").split(",").map((name) => name.trim()).some((name) => name && name !== user)) return false;
+  return !entries(passwd).map((line) => line.split(":"))
     .some(([name, , id, primaryGid]) => name && name !== user && Number(id) !== uid && /^\d+$/.test(primaryGid || "") && Number(primaryGid) === gid);
 }
 // Whether an account other than the owner can write it: world write, or group write by a group other than this user's

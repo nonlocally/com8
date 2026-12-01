@@ -733,7 +733,7 @@ test("update's help says it keeps the clients this installation registered", () 
 test("group write is accepted only for this user's private group", async () => {
   const { isUserPrivateGroup } = await import(path.join(pkg, "src/client-config.mjs"));
   const files = { group: "root:x:0:\nstaff:x:20:alice,bob\nalice:x:1000:\n", passwd: "root:x:0:0::/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/bash\n" };
-  const alice = { ...files, user: "alice", uid: 1000, primary: 1000 };
+  const alice = { ...files, user: "alice", uid: 1000, primary: 1000, platform: "linux", nsswitch: "passwd: files\ngroup: files\nhosts: files dns\n" };
   assert.equal(isUserPrivateGroup(1000, alice), true, "alice's private group");
   assert.equal(isUserPrivateGroup(20, { ...alice, primary: 20 }), false, "a group named for nobody, with other members");
   assert.equal(isUserPrivateGroup(1000, { ...alice, group: "alice:x:1000:bob\n" }), false, "a group named for alice with another member");
@@ -741,6 +741,15 @@ test("group write is accepted only for this user's private group", async () => {
     "a group another account has as its primary group");
   assert.equal(isUserPrivateGroup(1000, { ...alice, primary: 20 }), false, "a group that is not alice's primary group");
   assert.equal(isUserPrivateGroup(1000, { ...alice, group: "" }), false, "a group the local files do not show");
+  // Only where the local files are the whole account database, and only on Linux.
+  assert.equal(isUserPrivateGroup(1000, { ...alice, group: files.group + "devs:x:1000:bob\n" }), false, "a second group with the same gid");
+  assert.equal(isUserPrivateGroup(1000, { ...alice, group: files.group + "+:::\n" }), false, "an NIS line in /etc/group");
+  assert.equal(isUserPrivateGroup(1000, { ...alice, passwd: files.passwd + "+::::::\n" }), false, "an NIS line in /etc/passwd");
+  for (const nsswitch of ["passwd: files systemd\ngroup: files systemd\n", "passwd: files sss\ngroup: files sss\n", "passwd: files\ngroup: files ldap\n",
+    "passwd: compat\ngroup: compat\n", "hosts: files\n", ""])
+    assert.equal(isUserPrivateGroup(1000, { ...alice, nsswitch }), false, `account data from more than the local files: ${JSON.stringify(nsswitch)}`);
+  assert.equal(isUserPrivateGroup(1000, { ...alice, nsswitch: "# comment\npasswd:   files   # local\ngroup: files\n" }), true, "files alone, with comments");
+  assert.equal(isUserPrivateGroup(1000, { ...alice, platform: "darwin" }), false, "macOS keeps its groups in Directory Services");
   // Here (a macOS staff group, or a Linux primary group with other members), group write is refused, with the fix.
   if (!isUserPrivateGroup(process.getgid())) {
     const box = sandbox();
