@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import subprocess
 import sys
@@ -287,12 +288,15 @@ else:
 
 class StopPathsTest(unittest.TestCase):
     """The wait of `com8 stop` against real processes, with the control socket
-    replaced: the reply to stop and whether the socket answers are set here."""
+    replaced: the reply to stop and whether the socket answers are set here.
+    The daemon's lock is there, as it is while a daemon runs, so a stop that
+    fell back to the lock would wait to its bound: a case that expects a
+    quick stop passes only by the process it named."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="com8-stop-", dir="/tmp")
         self.root = Path(self.temp.name)
-        (self.root / "state/com8").mkdir(parents=True)
+        (self.root / "state/com8/daemon.lock").mkdir(parents=True)
         self.env = mock.patch.dict(os.environ, {
             "HOME": str(self.root / "home"), "COMM_STATE": str(self.root / "state"),
             "CLAUDE_CONFIG_DIR": str(self.root / "home/.claude"), "CODEX_HOME": str(self.root / "home/.codex"),
@@ -307,11 +311,20 @@ class StopPathsTest(unittest.TestCase):
             if child.poll() is None:
                 child.kill()
             child.wait(timeout=5)
+            child.stdout.close()
         self.temp.cleanup()
 
-    def child(self, *argv):
-        child = subprocess.Popen([sys.executable, "-c", *argv])
+    def child(self, script, *args):
+        """A Python child that runs its script by the time this returns. A
+        framework build of Python executes itself again just after it starts,
+        and until then its command shows no arguments, so no "com8". A daemon
+        that has answered its control socket is long past that; a child that
+        has printed its first line is too."""
+        child = subprocess.Popen([sys.executable, "-c", "print('running', flush=True)\n" + script, *args],
+                                 stdout=subprocess.PIPE, text=True)
         self.children.append(child)
+        ready = select.select([child.stdout], [], [], 10)[0]
+        self.assertTrue(ready and child.stdout.readline() == "running\n", "the child did not start")
         return child
 
     def stop(self, reply, answers, args=("--timeout", "5")):
@@ -339,6 +352,8 @@ class StopPathsTest(unittest.TestCase):
         self.assertLess(took, 4)
 
     def test_a_pid_that_runs_something_else_is_not_waited_on(self):
+        # No daemon holds the lock: what the stop falls back to has gone.
+        (self.root / "state/com8/daemon.lock").rmdir()
         other = self.child("import time; time.sleep(30)")
         code, out, err, took = self.stop({"ok": True, "pid": other.pid}, answers=False)
         self.assertEqual((code, out), (0, "stopped\n"), err)
