@@ -117,7 +117,7 @@ downloads. `update` remains the explicit release activation command.
 | `--no-service` | Leave an existing managed service untouched during an update. |
 | `--service-inherit=NAME` | Add an allowed variable to the service environment, such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Repeat for each variable. |
 | `--service-new-path` | Compose the service PATH again from where setup finds the programs now, instead of reusing the saved one. Implies `--service`. Refused together with `--service-inherit=PATH`, which copies this shell's PATH instead. |
-| `--service-domain=gui\|user` | macOS: move the service to that launchd domain, even while it runs. The domain must exist now. Implies `--service`. |
+| `--service-domain=gui\|user\|auto` | macOS: move the service to that launchd domain, even while it runs, and keep it there on later setups while that domain exists. The domain must exist now. `auto` clears the choice. Implies `--service`. |
 | `--dry-run` | Print the selected setup/dependency plan and change nothing. Use `com8 profile preview` for the exact profile paths and conflicts. |
 
 ### Choosing a model
@@ -430,7 +430,9 @@ not logged in at the console: it moves to `user/<uid>`, and a console login is
 not expected to start it. `com8 doctor` says beforehand when a `gui/<uid>`
 service would move. To move a service yourself, even while it runs, use
 `com8 setup --service-domain=gui` or `--service-domain=user`. Setup stops the
-service, loads it in the other domain and says so. `gui/<uid>` exists only
+service, loads it in the other domain and says so. Later setups then keep it in
+the domain you chose whenever that domain exists, even after a restart;
+`com8 setup --service-domain=auto` clears the choice. `gui/<uid>` exists only
 while you are logged in at the console, so run the `gui` move from there.
 Uninstall, rollback and a failed activation find the service and remove it in
 either domain. If your account has neither domain, setup stops before it changes

@@ -41,10 +41,11 @@ function parseFlags(argv) {
     else if (a === "--no-clients") f.noClients = true;
     // Compose the service PATH again rather than replay the saved one; implies --service.
     else if (a === "--service-new-path") { f.serviceNewPath = true; f.service = true; }
-    // Move the launchd service to this domain, even while it runs; implies --service.
+    // Move the launchd service to this domain, even while it runs, and keep it
+    // there on later setups; auto clears that choice. Implies --service.
     else if (a.startsWith("--service-domain=")) {
       f.serviceDomain = a.slice("--service-domain=".length);
-      if (!["gui", "user"].includes(f.serviceDomain)) throw new Error("--service-domain takes gui or user");
+      if (!["gui", "user", "auto"].includes(f.serviceDomain)) throw new Error("--service-domain takes gui, user or auto");
       f.service = true;
     }
     else if (a.startsWith("--service-inherit=")) {

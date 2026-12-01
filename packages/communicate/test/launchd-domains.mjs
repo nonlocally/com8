@@ -462,13 +462,13 @@ test("--service-domain moves a running service on request, says so, and refuses 
   });
 });
 
-test("com8 setup --service-domain takes gui or user, implies --service, and is refused where it cannot apply", async () => {
+test("com8 setup --service-domain takes gui, user or auto, implies --service, and is refused where it cannot apply", async () => {
   const cli = new URL("../src/com8.mjs", import.meta.url).pathname;
   await withFixture({ gui: true, user: true }, async (f) => {
     const env = { ...process.env, CLAUDE_CONFIG_DIR: path.join(f.home, ".claude"), CODEX_HOME: path.join(f.home, ".codex"), XDG_CONFIG_HOME: path.join(f.home, ".config") };
     for (const key of ["CLAUDE_CODE_MESSAGING_SOCKET", "CODEX_THREAD_ID", "COM8_SOCK", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR"]) delete env[key];
     const setup = (...flags) => spawnSync(process.execPath, [cli, "setup", "--no-clients", ...flags], { env, encoding: "utf8", timeout: 60000 });
-    assert.match(setup("--service-domain=elsewhere").stderr, /--service-domain takes gui or user/);
+    assert.match(setup("--service-domain=elsewhere").stderr, /--service-domain takes gui, user or auto/);
     assert.match(setup("--service-domain=gui", "--no-service").stderr, /--service-domain and --no-service cannot be combined/);
     if (realPlatform !== "darwin") assert.match(setup("--service-domain=user").stderr, /--service-domain applies to macOS/);
   });
@@ -545,5 +545,39 @@ test("accepting a Python on an unchanged service still saves the acceptance (a 0
       process.env.PATH = prior.PATH;
       if (prior.COM8_PYTHON === undefined) delete process.env.COM8_PYTHON; else process.env.COM8_PYTHON = prior.COM8_PYTHON;
     }
+  });
+});
+
+test("an explicit --service-domain choice is kept by plain setups while that domain exists, and --service-domain=auto clears it", async () => {
+  await withFixture({ gui: true, user: true }, async (f) => {
+    const gui = await f.quiet(() => installService());
+    const chosen = await f.said(() => installService(false, () => {}, gui, { serviceDomain: "user" }));
+    assert.equal(chosen.value.domain, "user");
+    assert.equal(chosen.value.domainChoice, "user", "the choice is not in the service record");
+    assert.match(chosen.text, new RegExp(`stays in user/${uid} on later setups while that domain exists.*--service-domain=auto`));
+    assert.match(lifecycle.serviceDomainReport(chosen.value), /--service-domain=auto/);
+    // A restart with a console login: the job is not loaded and gui/<uid> exists. A plain setup keeps the choice.
+    const restart = () => { const jobs = f.read(); jobs.jobs = {}; f.write(jobs); };
+    restart();
+    const kept = await f.said(() => installService(false, () => {}, chosen.value));
+    assert.equal(kept.value.domain, "user", "a plain setup moved a service the person had put in user/<uid>");
+    assert.doesNotMatch(kept.text, /moved the service/);
+    assert.equal(kept.value.domainChoice, "user");
+    // auto clears the choice without moving the running service; after the next restart setup uses gui/<uid> again.
+    const cleared = await f.said(() => installService(false, () => {}, kept.value, { serviceDomain: "auto" }));
+    assert.equal(cleared.value, kept.value, "clearing the choice restarted an unchanged service");
+    assert.equal(cleared.value.domainChoice, undefined);
+    assert.match(cleared.text, /cleared the domain choice/);
+    restart();
+    const back = await f.said(() => installService(false, () => {}, cleared.value));
+    assert.equal(back.value.domain, "gui");
+    // A chosen domain that does not exist now gives way, as before, with a note.
+    const again = await f.quiet(() => installService(false, () => {}, back.value, { serviceDomain: "gui" }));
+    assert.equal(again.domainChoice, "gui");
+    const gone = f.read(); gone.jobs = {}; gone.domains.gui = false; f.write(gone);
+    const away = await f.said(() => installService(false, () => {}, again));
+    assert.equal(away.value.domain, "user");
+    assert.match(away.text, /moved the service/);
+    assert.equal(away.value.domainChoice, "gui", "the choice was lost when its domain was missing for a while");
   });
 });

@@ -376,22 +376,36 @@ function launchdState(definition) {
   if (!loaded.length) return { active: false, enabled: false, loaded, available };
   return { active: true, enabled: true, path: domains[loaded[0]].path, domain: loaded[0], loaded, available };
 }
-// Where a darwin service is (re)installed: where its job is loaded now, so a
-// running service is never moved; otherwise gui/<uid> when it exists, as
-// earlier releases did, otherwise user/<uid>. setup says when this moves a
-// service from the domain recorded for it (launchdMoveNote).
-function launchdDomainFor(status, loaded) {
-  return loaded && status.available.includes(loaded) ? loaded : status.available[0];
+// Where a darwin service is (re)installed. --service-domain=gui|user is obeyed,
+// even for a running job, and is remembered in the record (`choice`); auto
+// clears that. Otherwise a running job stays where it is loaded; one that is
+// not loaded goes to the remembered domain while it exists, else gui/<uid>
+// when it exists, as earlier releases did, else user/<uid>. setup says when
+// this moves a service from the domain recorded for it (launchdMoveNote).
+function chooseLaunchdDomain(status, requested, choice) {
+  if (requested && requested !== "auto") return requestedDomain(requested, status.available);
+  if (status.domain && status.available.includes(status.domain)) return status.domain;
+  const kept = requested === "auto" ? undefined : choice;
+  return kept && status.available.includes(kept) ? kept : status.available[0];
 }
 // A domain asked for with --service-domain must exist now.
 function requestedDomain(requested, available) {
-  if (!requested || available.includes(requested)) return requested;
+  if (available.includes(requested)) return requested;
   throw new Error(`${launchdTarget(requested)} does not exist now` + (requested === "gui"
     ? ": it exists while this user is logged in at the console, so log in there first and run this again." : "."));
 }
 // The plist of a user-domain service names only the Background session, so a
 // console login is not expected to load it (a gui domain refused such a plist on
 // a test Mac; loading at login time was not observed).
+// The remembered --service-domain choice for a new record: gui or user as asked,
+// none after auto, otherwise whatever the previous record remembered.
+const domainChoice = (prior, requested) => {
+  const choice = requested ? (requested === "auto" ? undefined : requested) : prior?.domainChoice;
+  return choice ? { domainChoice: choice } : {};
+};
+const domainChoiceNote = (requested, domain) => requested === "auto"
+  ? "cleared the domain choice: setup keeps a running service where it runs, and otherwise uses gui/<uid> when it exists, else user/<uid>."
+  : `the service stays in ${launchdTarget(domain)} on later setups while that domain exists; com8 setup --service-domain=auto clears this choice.`;
 function launchdMoveNote(from, to, asked) {
   if (from === to) return null;
   const moved = `moved the service from ${launchdTarget(from)} to ${launchdTarget(to)}` + (asked ? ", as --service-domain asked" : "");
@@ -413,7 +427,7 @@ export function launchdPreflight(priorRecord, requested) {
   const domains = Object.fromEntries(LAUNCHD_DOMAINS.map((domain) => [domain, launchdLookup(domain, label)]));
   const available = LAUNCHD_DOMAINS.filter((domain) => domains[domain].available);
   if (!available.length) throw new Error(noLaunchdDomain(domains));
-  const domain = requestedDomain(requested, available) || launchdDomainFor({ available }, LAUNCHD_DOMAINS.find((d) => domains[d].loaded));
+  const domain = chooseLaunchdDomain({ available, domain: LAUNCHD_DOMAINS.find((d) => domains[d].loaded) }, requested, priorRecord?.domainChoice);
   return { domain, note: domains.gui.available ? undefined
     : `no console login for this account (${launchdTarget("gui")}: ${domains.gui.reason}), so the service goes in ${launchdTarget("user")}. ` +
       `For a service there, ${USER_DOMAIN_UNKNOWN}; com8 doctor shows whether it is loaded` };
@@ -421,6 +435,10 @@ export function launchdPreflight(priorRecord, requested) {
 // One line for doctor and setup: the domain, whether the job is loaded now, and
 // what launchd does with it. Read-only; never throws.
 export function serviceDomainReport(record) {
+  const report = launchdReport(record);
+  return report && record.domainChoice ? `${report}. Kept in ${launchdTarget(record.domainChoice)} by --service-domain; com8 setup --service-domain=auto clears that` : report;
+}
+function launchdReport(record) {
   if (record?.platform !== "darwin") return null;
   const recorded = record.domain || "gui", target = launchdTarget(recorded);
   let status;
@@ -601,7 +619,7 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
   if (process.platform === "darwin") {
     // --service-domain moves even a running job: unloadService below boots it out
     // of every domain and waits before the plist is loaded where it was asked.
-    const domain = requestedDomain(options.serviceDomain, active.available) || launchdDomainFor(active, active.domain);
+    const domain = chooseLaunchdDomain(active, options.serviceDomain, priorRecord?.domainChoice);
     definition = serviceDefinition(process.platform, py, device, { ...options, environment: saved, domain });
     receipt.domain = launchdTarget(domain);
   }
@@ -621,6 +639,11 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
     // an unchanged service (nothing to restore) and save it with the ledger.
     if (chosenPython.accepted) priorRecord.pythonAccepted = chosenPython.accepted;
     else delete priorRecord.pythonAccepted;
+    if (options.serviceDomain) {
+      delete priorRecord.domainChoice;
+      Object.assign(priorRecord, domainChoice(null, options.serviceDomain));
+      console.log(domainChoiceNote(options.serviceDomain, definition.domain));
+    }
     return priorRecord;
   }
   fs.mkdirSync(path.join(stateRoot(), "com8"), { recursive: true, mode: 0o700 });
@@ -654,10 +677,11 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
         console.log(`managed service: ${JSON.stringify(receipt)}`);
         const record = { ...definition, hash: hash(definition.content), original, backup, previousActive: active.active, previousEnabled: active.enabled, previousUnitFileState: active.unitFileState,
           ...(active.domain ? { previousDomain: active.domain } : {}), previousMode: beforeMode, state: stateRoot(),
-          ...(chosenPython.accepted ? { pythonAccepted: chosenPython.accepted } : {}) };
+          ...(chosenPython.accepted ? { pythonAccepted: chosenPython.accepted } : {}), ...domainChoice(priorRecord, options.serviceDomain) };
         // A record from 0.7.0 or earlier names no domain; those releases used gui/<uid>.
-        const moved = priorRecord && launchdMoveNote(priorRecord.domain || "gui", definition.domain, !!options.serviceDomain);
+        const moved = priorRecord && launchdMoveNote(priorRecord.domain || "gui", definition.domain, !!options.serviceDomain && options.serviceDomain !== "auto");
         if (moved) console.log(moved);
+        if (options.serviceDomain) console.log(domainChoiceNote(options.serviceDomain, definition.domain));
         if (definition.domain === "user") console.log(`service domain: ${serviceDomainReport(record)}`);
         for (const line of servicePathNotes(py, definition, pathSource)) console.log(line);
         return record;

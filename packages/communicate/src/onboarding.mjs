@@ -42,7 +42,7 @@ export function parseOnboardingArgs(argv) {
     }
     else if (a.startsWith("--service-inherit=") && SERVICE_ENV.includes(a.slice(18))) o.setupArgs.push(a);
     // Passed on to setup, which they ask to install or refresh the service.
-    else if (a === "--service-new-path" || /^--service-domain=(gui|user)$/.test(a)) { o.service = true; o.setupArgs.push(a); }
+    else if (a === "--service-new-path" || /^--service-domain=(gui|user|auto)$/.test(a)) { o.service = true; o.setupArgs.push(a); }
     else throw new Error(`unknown guided setup flag: ${a}`);
   }
   if (o.noClients && (o.claude || o.codex)) throw new Error("--no-clients cannot be combined with --claude or --codex");
