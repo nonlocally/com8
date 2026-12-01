@@ -397,20 +397,23 @@ without serving.
 
 ### macOS: the launchd domain
 
-launchd holds a user's agents in two domains (`man launchctl`):
+launchd holds a user's agents in two domains:
 
-- `gui/<uid>` exists only while you are logged in at the Mac's console. Setup
-  uses it when it exists, as earlier releases did. launchd loads the plist from
-  `~/Library/LaunchAgents` when you log in at the console and stops it when you
-  log out.
-- `user/<uid>` "may exist independently of a logged-in user", and an ssh login
-  is placed in it. On a Mac whose console belongs to another account, or a Mac
-  you reach only over ssh, `gui/<uid>` does not exist: `launchctl print
-  gui/<uid>` answers `125: Domain does not support specified action`. Setup
-  then installs the service in `user/<uid>`. That plist sets
-  `LimitLoadToSessionType` to `Background`. A plist without that key is an
-  Aqua agent, which launchd loads only at a console login. The key also stops
-  a later console login from loading a second copy into `gui/<uid>`.
+- `gui/<uid>` is created when you log in at the Mac's console (`man launchctl`).
+  Setup uses it when it exists, as earlier releases did. Apple's Daemons and
+  Services Programming Guide says launchd loads the agents in
+  `~/Library/LaunchAgents` when you log in and stops them when you log out.
+- `user/<uid>` "may exist independently of a logged-in user" (`man launchctl`).
+  sshd moves an ssh login into the user's launchd namespace (`pam_launchd` in
+  `/etc/pam.d/sshd`, `man pam_launchd`). On a Mac whose console belongs to
+  another account, or a Mac you reach only over ssh, `gui/<uid>` does not
+  exist: `launchctl print gui/<uid>` answers `125: Domain does not support
+  specified action`. Setup then installs the service in `user/<uid>`, with
+  `LimitLoadToSessionType` set to `Background`. A plist without that key is an
+  Aqua agent (Apple's TN2083), and `man launchctl` says Aqua agents load only
+  at a console login. `man launchd.plist` says the key limits a plist to the
+  session types it names. The key is there so that a later console login does
+  not load a second copy into `gui/<uid>`.
 
 A running service stays in the domain it runs in. A service that is not loaded
 goes to `gui/<uid>` when that exists, otherwise to `user/<uid>`, and setup says
@@ -423,15 +426,16 @@ either domain. If your account has neither domain, setup stops before it changes
 anything and says why. Until then, `com8 start` runs the daemon until it is
 stopped or the Mac restarts.
 
-What is known about `user/<uid>`: launchd runs the service there apart from the
-ssh session that installed it, and restarts it if it exits (`KeepAlive`). It is
-not known whether macOS loads the service again after a restart when nobody
-logs in at the console. Apple's documentation describes user agents as loaded
-when the user logs in. `man launchctl` says Aqua agents load only at a console
-login and that "Background agents may be loaded independently of a GUI login".
-It does not say whether launchd loads a Background agent from
-`~/Library/LaunchAgents` when it creates `user/<uid>` after a restart. After a
-restart, read the `service domain` line of `com8 doctor`. If it says
+What is shown, and what is not, for a service in `user/<uid>`: setup checks that
+the daemon answers from the installed release after launchd starts it there. Its
+plist asks launchd to restart it if it exits (`KeepAlive`, `man launchd.plist`).
+Two things are not established. One is whether it keeps running after your last
+ssh session ends. The other is whether macOS loads it again after a restart.
+`man launchctl` says that a user domain "may exist independently of a logged-in
+user" and that "Background agents may be loaded independently of a GUI login".
+It does not say when launchd creates `user/<uid>`, or which agents from
+`~/Library/LaunchAgents` it loads into it then. After you log out of ssh, or
+after a restart, read the `service domain` line of `com8 doctor`. If it says
 `not loaded`, run `com8 setup --service` from an ssh login. Starting at boot
 with no login at all needs a system LaunchDaemon installed by root (`UserName`
 applies only in the system domain, `man launchd.plist`). COM8 does not install

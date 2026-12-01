@@ -361,3 +361,22 @@ test("moving between domains: setup moves a service only when it is not loaded, 
     assert.doesNotMatch(stay.text, /moved the service/);
   });
 });
+
+test("what setup, doctor and the docs say about user/<uid> is only what is shown or cited", async () => {
+  const unshown = /does not depend on an ssh session|apart from the ssh session|may not, without a console login|when nobody logs in at the console/;
+  await withFixture({ gui: false, user: true }, async (f) => {
+    const placement = lifecycle.launchdPreflight(null);
+    assert.doesNotMatch(placement.note, unshown);
+    assert.match(placement.note, /not established/);
+    const installed = await f.said(() => installService());
+    assert.doesNotMatch(installed.text, unshown);
+    const loaded = lifecycle.serviceDomainReport(installed.value);
+    assert.doesNotMatch(loaded, unshown);
+    assert.match(loaded, /KeepAlive.*whether it keeps running after your last ssh session ends, or after a restart, is not established/i);
+    const cleared = f.read(); cleared.jobs = {}; f.write(cleared);
+    assert.doesNotMatch(lifecycle.serviceDomainReport(installed.value), unshown);
+  });
+  const docs = fs.readFileSync(new URL("../../../docs/INSTALL.md", import.meta.url), "utf8");
+  assert.doesNotMatch(docs, unshown);
+  assert.match(docs, /pam_launchd/, "the ssh-login claim does not cite where it comes from");
+});

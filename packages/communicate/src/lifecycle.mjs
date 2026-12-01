@@ -288,11 +288,12 @@ export function serviceDefinition(platform, py, device, options = {}) {
   const linuxLabel = "communicate-com8" + (scope.suffix ? "-" + scope.suffix : "") + ".service";
   if (platform === "darwin" && ![undefined, ...LAUNCHD_DOMAINS].includes(options.domain))
     throw new Error(`Unsupported launchd domain: ${options.domain}`);
-  // A plist without LimitLoadToSessionType is an Aqua agent, which launchd
-  // loads only at a GUI login (launchctl(1), legacy load -S); user/<uid> is the
-  // Background session. Background alone also keeps a later console login from
-  // loading this plist into gui/<uid> beside the running copy. A gui plist keeps
-  // the bytes earlier releases wrote.
+  // A plist without LimitLoadToSessionType is an Aqua agent (TN2083), which
+  // launchd loads only at a GUI login (launchctl(1), legacy load -S); user/<uid>
+  // reports session Background. launchd.plist(5): the key limits a plist to the
+  // session types it names, so Background alone is meant to keep a later
+  // console login from loading it into gui/<uid> beside the running copy (shown
+  // with the fake launchctl only so far). A gui plist keeps 0.7.0's bytes.
   const session = options.domain === "user" ? "<key>LimitLoadToSessionType</key><string>Background</string>\n" : "";
   if (platform === "darwin") return { platform, label: macLabel, scope, environment: vars, python: py,
     ...(options.domain ? { domain: options.domain } : {}),
@@ -370,7 +371,10 @@ function launchdMoveNote(from, to) {
     : `${moved}: it was not loaded and ${launchdTarget("gui")} exists now. It runs while this user is logged in at the console and stops at logout; ` +
       `to put it back in ${launchdTarget("user")}, run com8 setup --service over ssh while this account has no console login.`;
 }
-const USER_DOMAIN_NOTE = "it does not depend on an ssh session staying open, and launchd restarts it if it exits. Whether macOS loads it again after a restart with no console login is not established";
+// Only what is shown or documented: setup checks that the daemon answers after
+// launchd starts it, and the plist's KeepAlive asks launchd to restart it.
+// Surviving the end of the last ssh session, or a restart, is not shown yet.
+const USER_DOMAIN_UNKNOWN = "whether it keeps running after your last ssh session ends, or after a restart, is not established";
 // Before setup changes anything: the domain a service would go in, and why, or
 // the reason no domain can hold it. Read-only.
 export function launchdPreflight(priorRecord) {
@@ -381,7 +385,8 @@ export function launchdPreflight(priorRecord) {
   if (!available.length) throw new Error(noLaunchdDomain(domains));
   const domain = launchdDomainFor({ available }, LAUNCHD_DOMAINS.find((d) => domains[d].loaded));
   return { domain, note: domains.gui.available ? undefined
-    : `no console login for this account (${launchdTarget("gui")}: ${domains.gui.reason}), so the service goes in ${launchdTarget("user")}: ${USER_DOMAIN_NOTE}; com8 doctor shows whether it is loaded` };
+    : `no console login for this account (${launchdTarget("gui")}: ${domains.gui.reason}), so the service goes in ${launchdTarget("user")}. ` +
+      `For a service there, ${USER_DOMAIN_UNKNOWN}; com8 doctor shows whether it is loaded` };
 }
 // One line for doctor and setup: the domain, whether the job is loaded now, and
 // what launchd does with it. Read-only; never throws.
@@ -399,8 +404,8 @@ export function serviceDomainReport(record) {
   if (recorded === "gui") return `${target}, ${loaded}: launchd loads it when this user logs in at the console and stops it at logout` +
     (status.loaded.length ? "" : "; run com8 setup --service to load it now");
   return `${target}, ${loaded}: ` + (status.loaded.length
-    ? `${USER_DOMAIN_NOTE}; after a restart, check this line`
-    : "launchd has not loaded it (after a restart it may not, without a console login); run com8 setup --service from a console or ssh login of this account to load it");
+    ? `its plist asks launchd to restart it if it exits (KeepAlive). ${USER_DOMAIN_UNKNOWN[0].toUpperCase() + USER_DOMAIN_UNKNOWN.slice(1)}; check this line again after either`
+    : "run com8 setup --service from a console or ssh login of this account to load it");
 }
 function serviceState(definition) {
   const expected = serviceDefinition(definition.platform, definition.python || "python3", "scope-check");
