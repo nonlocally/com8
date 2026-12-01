@@ -488,3 +488,27 @@ test("a plist refused for its session type: the error says which session the pli
     assert.deepEqual(f.read().jobs, {});
   });
 });
+
+test("the service flags: listed in help, passed on by guided setup, and --service-new-path refused with --service-inherit=PATH", async () => {
+  const pkg = new URL("..", import.meta.url).pathname;
+  const { parseOnboardingArgs } = await import("../src/onboarding.mjs");
+  const guided = parseOnboardingArgs(["--guided", "--service-new-path"]);
+  assert(guided.service && guided.setupArgs.includes("--service-new-path"), "guided setup dropped or refused --service-new-path");
+  if (realPlatform === "darwin") {
+    const moved = parseOnboardingArgs(["--install-missing", "--service-domain=user"]);
+    assert(moved.service && moved.setupArgs.includes("--service-domain=user"));
+  }
+  assert.throws(() => parseOnboardingArgs(["--guided", "--service-new-path", "--service-inherit=PATH"]), /choose one/);
+  await withFixture({ gui: true, user: true }, async (f) => {
+    const env = { ...process.env, CLAUDE_CONFIG_DIR: path.join(f.home, ".claude"), CODEX_HOME: path.join(f.home, ".codex"), XDG_CONFIG_HOME: path.join(f.home, ".config") };
+    for (const key of ["CLAUDE_CODE_MESSAGING_SOCKET", "CODEX_THREAD_ID", "COM8_SOCK", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR"]) delete env[key];
+    const both = spawnSync(process.execPath, [path.join(pkg, "src/com8.mjs"), "setup", "--dry-run", "--no-clients", "--service-new-path", "--service-inherit=PATH"], { env, encoding: "utf8", timeout: 60000 });
+    assert.notEqual(both.status, 0, "both PATH choices were accepted: " + both.stdout);
+    assert.match(both.stderr, /--service-new-path.*--service-inherit=PATH.*choose one/);
+    const help = spawnSync(process.execPath, [path.join(pkg, "src/cli.mjs"), "help"], { env, encoding: "utf8", timeout: 60000 }).stdout;
+    for (const flag of ["--service-new-path", "--service-domain=gui|user"]) {
+      assert(help.includes(flag), `communicate help does not list ${flag}`);
+      assert(fs.readFileSync(path.join(pkg, "../../bin/com8"), "utf8").includes(flag), `com8 help does not list ${flag}`);
+    }
+  });
+});

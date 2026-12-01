@@ -59,6 +59,8 @@ function parseFlags(argv) {
   if (f.noClients && (f.claude || f.codex || f.antigravity)) throw new Error("--no-clients cannot be combined with --claude, --codex or --antigravity");
   if (f.serviceNewPath && f.noService) throw new Error("--service-new-path and --no-service cannot be combined");
   if (f.serviceDomain && f.noService) throw new Error("--service-domain and --no-service cannot be combined");
+  if (f.serviceNewPath && f.serviceInherit.includes("PATH"))
+    throw new Error("--service-new-path composes the service PATH and --service-inherit=PATH copies this shell's; choose one");
   if (f.serviceDomain && process.platform !== "darwin") throw new Error("--service-domain applies to macOS launchd services only");
   if (f.service && f.noService) throw new Error("--service and --no-service cannot be combined");
   f.selective = f.claude || f.codex || f.antigravity;

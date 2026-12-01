@@ -41,10 +41,16 @@ export function parseOnboardingArgs(argv) {
       if (!path.isAbsolute(o.busInviteFile)) throw new Error("The invitation file must use an absolute path");
     }
     else if (a.startsWith("--service-inherit=") && SERVICE_ENV.includes(a.slice(18))) o.setupArgs.push(a);
+    // Passed on to setup, which they ask to install or refresh the service.
+    else if (a === "--service-new-path" || /^--service-domain=(gui|user)$/.test(a)) { o.service = true; o.setupArgs.push(a); }
     else throw new Error(`unknown guided setup flag: ${a}`);
   }
   if (o.noClients && (o.claude || o.codex)) throw new Error("--no-clients cannot be combined with --claude or --codex");
   if (o.service && o.noService) throw new Error("--service and --no-service cannot be combined");
+  if (o.setupArgs.includes("--service-new-path") && o.setupArgs.includes("--service-inherit=PATH"))
+    throw new Error("--service-new-path composes the service PATH and --service-inherit=PATH copies this shell's; choose one");
+  if (o.setupArgs.some((a) => a.startsWith("--service-domain=")) && process.platform !== "darwin")
+    throw new Error("--service-domain applies to macOS launchd services only");
   if (o.bus !== null && o.busInviteFile !== null) throw new Error("Choose --bus or --bus-invite-file, not both");
   if (o.ghostty) o.terminal = true;
   if ((o.loginClaude && !o.claude) || (o.loginCodex && !o.codex))
