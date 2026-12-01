@@ -9,8 +9,10 @@ import { dispatchActive, lifecycleArgs, versionReport } from "./runtime-selectio
 const [command = "help", ...given] = process.argv.slice(2);
 const lifecycle = ["setup", "update", "uninstall", "rollback", "doctor"].includes(command);
 // version names the active release and, when it differs, this launcher, so it is answered here.
-const local = lifecycle || command === "version" || command === "--version";
+const local = lifecycle || command === "version" || command === "--version" || command === "upgrade";
 try {
+  // upgrade picks the newest upgrade code itself (see upgrade.mjs), so an older
+  // active release never receives it blindly and a newer one is preferred.
   const args = lifecycle ? lifecycleArgs("com8.mjs", command, given) : given;
   if (args === null || (!local && dispatchActive("com8.mjs", [command, ...args]))) {
     // The selected release supplied the result and exit status.
@@ -33,6 +35,9 @@ try {
       break;
     case "rollback":
       await (await import("./setup.mjs")).runRollback(args);
+      break;
+    case "upgrade":
+      await (await import("./upgrade.mjs")).runUpgrade(args);
       break;
     case "doctor":
       await (await import("./setup.mjs")).runDoctor(args);

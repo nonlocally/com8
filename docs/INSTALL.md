@@ -515,7 +515,9 @@ If you installed optional profiles, remove their configuration separately with
 `com8 profile uninstall` before removing COM8 itself.
 
 ```sh
-/path/to/com8-0.7.0/bin/com8 update     # from the newly verified archive
+com8 upgrade --check                    # active, launcher and latest versions; changes nothing
+com8 upgrade                            # move to the latest published release
+/path/to/com8-0.7.0/bin/com8 update     # or update from an archive you verified yourself
 com8 rollback --dry-run
 com8 rollback
 com8 uninstall --claude                 # remove only this client's registration
@@ -548,6 +550,101 @@ Rules that hold throughout:
   owner's PID and start time. `doctor` shows it. After confirming that process is
   gone, rename that exact directory out of the way and retry; COM8 never removes
   another process's lock.
+
+### Upgrade with `com8 upgrade`
+
+`com8 upgrade` (0.7.1 and later) moves your per-user installation, the release
+that `~/.local/share/communicate/current` points to, to the latest published
+release or to `--version X`. It runs only when you ask; COM8 never checks for
+releases in the background. In order, it:
+
+1. finds the latest release through GitHub's redirect from
+   `https://github.com/nonlocally/com8/releases/latest` to the release tag, which
+   is not subject to the API's rate limit. If that gives no tag, it asks
+   `https://api.github.com/repos/nonlocally/com8/releases/latest` (60
+   unauthenticated requests an hour per address). `--version X` skips this step.
+2. downloads `com8-X.tar.gz` and `com8-X.tar.gz.sha256` into a new private
+   temporary folder (mode 0700) under `TMPDIR`, or the system's temporary folder
+   when it is unset;
+3. checks the archive against that SHA-256 before reading anything in it;
+4. extracts it, refusing absolute paths, `..`, links that leave the release
+   folder, writes through a link, and anything other than files, folders and links;
+5. checks that the archive's `package.json` and `vendor/release.json` both name X;
+6. runs that release's own `com8 update` through `bash`, exactly as
+   `bash ./com8-X/bin/com8 update` from the archive would;
+7. removes the temporary folder, also when a step fails or the command is
+   interrupted. An interrupt before the update starts changes nothing.
+
+The temporary folder needs room for the archive and its extracted copy, about
+40 MB for 0.7.0. Running the launcher through `bash` means a temporary folder on
+a `noexec` mount works. If the default folder is too small or shared, point
+`TMPDIR` at a private folder of your own for the command.
+
+```sh
+com8 upgrade --dry-run                  # download and verify, then run the new release's update --dry-run
+com8 upgrade --version 0.7.1            # a specific release
+com8 upgrade --version 0.7.0 --allow-downgrade
+com8 upgrade --version 0.7.1 --reinstall  # 0.7.1 again, when 0.7.1 is the active release
+com8 upgrade --no-clients               # client and service flags pass to the new release's update
+```
+
+An older release needs `--allow-downgrade`, and the release that is already active
+needs `--reinstall`. Without them, `com8 upgrade` says the active release is
+current, exits 0 and changes nothing; naming an older release with `--version`
+fails. `--check` and `--dry-run` never change anything. A failure before the new
+release's `update` starts changes nothing either; if that `update` fails, it
+restores the previous release as `update` always does. An interrupt while that
+`update` runs is reported once it returns: if it finished, the upgrade stands and
+`com8 upgrade` exits 0 with a note; if it failed or was cut short, the command
+says so, asks you to run `com8 doctor`, and exits with the signal's status (130
+for Ctrl-C). `--reinstall` alone
+reinstalls only when the active release is also the latest; otherwise it
+upgrades.
+
+`com8 upgrade` adds no client flags of its own: which clients get registered is
+up to the new release's `update`, exactly as when you run that `update` from the
+archive. From 0.7.1, `update` keeps the clients you chose at setup; earlier
+releases register Claude Code and Codex whenever their CLIs are on PATH, so when
+moving to one of those, pass `--no-clients` or the client flags you chose at setup
+to keep a narrower selection. Client and service flags you give `com8 upgrade`
+are passed to that `update` unchanged.
+
+Which code runs: a launcher older than the active release hands `upgrade` to that
+release, so the newest upgrade code available runs; a launcher at least as new
+keeps it. Launchers from 0.6.0 to 0.7.0 have no `upgrade` and pass it to the
+active release, which handles it from 0.7.1 on. Older launchers do not pass it
+on; with one of those, run the active release's own
+`~/.local/share/communicate/bin/com8 upgrade`. A source checkout always runs its
+own code.
+
+Trust: requests go only to `https://github.com/nonlocally/com8/releases/...` and
+`https://api.github.com/repos/nonlocally/com8/...`, plus the redirect GitHub
+itself issues for a release download to `release-assets.githubusercontent.com` or
+`objects.githubusercontent.com`. Any other redirect, or one to plain HTTP, is
+refused. Nothing from the archive is extracted or run before its checksum
+matches. The checksum is published in the same GitHub release as the archive, so
+it proves the download arrived intact, not who built it: origin rests on TLS to
+GitHub and on who can publish releases in this repository. That is the Homebrew
+tap's model as well, TLS plus a published SHA-256, with one difference: the tap's
+formula keeps its own copy of the checksum in the tap repository, so it would
+also notice an archive replaced after the formula was written. Neither path
+checks a signature.
+
+Proxies: `com8 upgrade` honors `HTTPS_PROXY` (or `https_proxy`) naming an
+`http://` proxy, through which it tunnels HTTPS with CONNECT, and `NO_PROXY`.
+Credentials in the proxy URL are sent as proxy authorization and never printed.
+A TLS-inspecting proxy needs its CA in `NODE_EXTRA_CA_CERTS`. Node's built-in
+`fetch` ignores these variables, so COM8 reads them itself.
+
+Homebrew, release archives and other copies: `com8 upgrade` changes only your
+per-user installation. A Homebrew `com8` stays at its version until Homebrew
+upgrades it, and an extracted release archive's `bin/com8` stays at the version
+it was. Runtime commands through either already use the active release. While
+such a copy is older, run `setup` and `update` by the active release's full path,
+`~/.local/share/communicate/bin/com8`, because an older copy's `update`
+re-activates that copy's own, older release. `com8 upgrade` names each such copy
+it finds on PATH, and prints the Homebrew command for Homebrew's. On a shared Mac where Homebrew
+belongs to another account, `com8 upgrade` upgrades your installation without it.
 
 Upgrading from Communicate 0.1.x or 0.2.x keeps the original payload. Use the
 new release's `bin/com8` for lifecycle commands; the old package has no `com8`
@@ -742,10 +839,17 @@ machine by itself.
 Homebrew upgrades make a new release available; activate it explicitly:
 
 ```sh
-brew upgrade nonlocally/tap/com8
+HOMEBREW_NO_INSTALL_CLEANUP=1 brew upgrade nonlocally/tap/com8
 "$(brew --prefix nonlocally/tap/com8)/bin/com8" update
 com8 doctor
 ```
+
+`brew upgrade` also upgrades the formula's outdated dependencies (Node, Python
+and their libraries) and can run a full `brew cleanup` afterwards;
+`HOMEBREW_NO_INSTALL_CLEANUP=1` skips that cleanup. To move only your per-user
+installation and leave Homebrew alone, run `com8 upgrade` instead (see
+[Upgrade with `com8 upgrade`](#upgrade-with-com8-upgrade)); the formula then stays
+at its version until you upgrade it.
 
 Calling the formula's full path ensures that `update` uses the new installer
 even if an older COM8 launcher comes first on PATH.

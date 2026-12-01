@@ -163,7 +163,7 @@ function stabilize(dry) {
   const tmp = dest + `.tmp-${process.pid}`;
   rmSync(tmp, { recursive: true, force: true });
   mkdirSync(tmp, { recursive: true });
-  for (const item of ["vendor", "src", "package.json", "LICENSE"]) cpSync(path.join(pkgDir, item), path.join(tmp, item), { recursive: true });
+  for (const item of ["vendor", "src", "package.json", "LICENSE"]) cpSync(path.join(pkgDir, item), path.join(tmp, item), { recursive: true, verbatimSymlinks: true });
   for (const file of ["cli.mjs", "com8.mjs"]) chmodSync(path.join(tmp, "src", file), 0o755);
   if (hasDeps) copyRuntimeDependencies(pkgDir, tmp);
   // The release's plugin launcher is relative to its bundled Node source.

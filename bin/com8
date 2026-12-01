@@ -44,6 +44,8 @@ COM8 — persistent agent identities, communication, and execution
              [--terminal] [--mesh] [--ghostty] [--service|--no-service]
              [--yes] [--dry-run]
   com8 doctor | version | update | rollback | uninstall
+  com8 upgrade [--check] [--version X] [--dry-run]
+                                   move your installation to a published release
 
   com8 start | status | agents
   com8 claim NAME ...              assign a durable identity
@@ -100,7 +102,7 @@ case "$cmd" in
   help|-h|--help)
     usage
     ;;
-  setup|update|rollback|uninstall|doctor|serve)
+  setup|update|upgrade|rollback|uninstall|doctor|serve)
     package_cli "$@"
     ;;
   version|--version)
