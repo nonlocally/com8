@@ -1,0 +1,586 @@
+#!/usr/bin/env node
+// `com8 upgrade` against loopback release fixtures. Archives are built the way
+// scripts/build-release.py builds the real one (its own launcher text, PAX tar,
+// normalized metadata). Every child runs with DNS sealed, so no test can reach
+// github.com even if a code path ignored the test origin or the proxy.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const pkg = fileURLToPath(new URL("..", import.meta.url));
+const repo = path.resolve(pkg, "../..");
+const cli = path.join(pkg, "src/com8.mjs");
+const shared = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "com8-upgrade-fixtures-")));
+test.after(() => fs.rmSync(shared, { recursive: true, force: true }));
+const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+
+const GUARD = `import dns from "node:dns";
+import fs from "node:fs";
+const refuse = (hostname, ...rest) => {
+  fs.appendFileSync(process.env.COM8_TEST_SEAL_LOG, hostname + "\\n");
+  const done = rest.find((item) => typeof item === "function");
+  const error = Object.assign(new Error("sealed test network: no lookup of " + hostname), { code: "ENOTFOUND" });
+  if (done) process.nextTick(done, error); else throw error;
+};
+dns.lookup = refuse;
+dns.promises.lookup = async (hostname) => refuse(hostname);
+`;
+const guard = path.join(shared, "seal.mjs");
+fs.writeFileSync(guard, GUARD);
+
+// The archive half of build-release.py: its launchers and its tar loop, plus
+// optional crafted entries for the extraction-safety cases.
+const PACKER = `import gzip, importlib.util, io, json, sys, tarfile
+from pathlib import Path
+repo, spec = Path(sys.argv[1]), json.loads(Path(sys.argv[2]).read_text())
+loader = importlib.util.spec_from_file_location("com8_release_builder", repo / "scripts/build-release.py")
+builder = importlib.util.module_from_spec(loader)
+loader.loader.exec_module(builder)
+stage, epoch = Path(spec["stage"]), 1700000000
+(stage / "bin").mkdir()
+for name, entry in (("com8", "com8.mjs"), ("communicate", "cli.mjs")):
+    path = stage / "bin" / name
+    path.write_text(builder.launcher(entry))
+    path.chmod(0o755)
+with open(spec["output"], "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=epoch) as zipped:
+    with tarfile.open(fileobj=zipped, mode="w", format=tarfile.PAX_FORMAT) as archive:
+        for file in [stage, *sorted(stage.rglob("*"))]:
+            info = archive.gettarinfo(str(file), arcname=file.relative_to(stage.parent).as_posix())
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            info.mtime = epoch
+            info.pax_headers = {}
+            info.mode = 0o755 if file.is_dir() or file.stat().st_mode & 0o111 else 0o644
+            if info.isfile():
+                with file.open("rb") as stream:
+                    archive.addfile(info, stream)
+            else:
+                archive.addfile(info)
+        for extra in spec.get("extra", []):
+            info = tarfile.TarInfo(extra["name"])
+            info.mtime, info.mode = epoch, 0o644
+            if extra["type"] == "file":
+                data = extra.get("data", "").encode()
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+                continue
+            info.type = {"dir": tarfile.DIRTYPE, "symlink": tarfile.SYMTYPE, "hardlink": tarfile.LNKTYPE}[extra["type"]]
+            info.linkname = extra.get("linkname", "")
+            archive.addfile(info)
+`;
+const packer = path.join(shared, "pack.py");
+fs.writeFileSync(packer, PACKER);
+
+// The new release's update: record the call, then activate the way setup does
+// (a new release folder, an atomic current switch, the ledger's current).
+const FAKE_UPDATE = `import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+const pkgDir = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+const version = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8")).version;
+const [command, ...args] = process.argv.slice(2);
+const temp = path.dirname(path.dirname(pkgDir));
+fs.appendFileSync(process.env.COM8_FIXTURE_LOG, JSON.stringify({ command, args, pkgDir, temp,
+  tempMode: fs.statSync(temp).mode & 0o777, version }) + "\\n");
+if (command !== "update") { console.error("the fixture release implements only update"); process.exit(2); }
+if (process.env.COM8_FIXTURE_UPDATE_FAIL) { console.error("fixture update failed on purpose"); process.exit(3); }
+if (args.includes("--dry-run")) { console.log("[dry-run] fixture " + version + " would stage and switch current"); process.exit(0); }
+const data = process.env.COMMUNICATE_DATA, dest = path.join(data, version + "-fixture");
+fs.mkdirSync(path.join(dest, "src"), { recursive: true });
+fs.writeFileSync(path.join(dest, "package.json"), JSON.stringify({ version, type: "module" }));
+fs.writeFileSync(path.join(dest, "src/com8.mjs"), "console.log('ACTIVE-RAN');\\n");
+const ledger = JSON.parse(fs.readFileSync(path.join(data, "install.json"), "utf8"));
+const tmp = path.join(data, "current.tmp-fixture");
+fs.rmSync(tmp, { force: true });
+fs.symlinkSync(dest, tmp);
+fs.renameSync(tmp, path.join(data, "current"));
+Object.assign(ledger, { previous: ledger.current, current: dest });
+fs.writeFileSync(path.join(data, "install.json"), JSON.stringify(ledger));
+console.log("fixture " + version + ": current -> " + dest);
+`;
+
+const built = new Map();
+function release(version, { packageVersion = version, vendorVersion = version, extra = [], key = "" } = {}) {
+  const id = `${version}${key}`;
+  if (built.has(id)) return built.get(id);
+  const base = path.join(shared, "build", id);
+  const stage = path.join(base, `com8-${version}`);
+  const write = (relative, text, mode = 0o644) => {
+    fs.mkdirSync(path.dirname(path.join(stage, relative)), { recursive: true });
+    fs.writeFileSync(path.join(stage, relative), text, { mode });
+  };
+  write("package.json", JSON.stringify({ name: "@aadarwal/communicate", version: packageVersion, type: "module" }, null, 2) + "\n");
+  write("package-lock.json", "{}\n");
+  write("README.md", "fixture\n");
+  write("LICENSE", "MIT fixture\n");
+  write("src/com8.mjs", FAKE_UPDATE, 0o755);
+  write("src/cli.mjs", "console.log('fixture cli');\n", 0o755);
+  write("vendor/release.json", JSON.stringify({ schema: 1, product: "COM8", version: vendorVersion }) + "\n");
+  write("release.json", JSON.stringify({ product: "COM8", version: packageVersion }) + "\n");
+  // Longer than tar's 100-byte name field, so the archive needs PAX headers.
+  const deep = "node_modules/fixture-dependency/lib/a-folder-name-long-enough/to-push-this-entry-past-the-ustar-limit/index.js";
+  write(deep, "export default 1;\n");
+  fs.mkdirSync(path.join(stage, "node_modules/.bin"), { recursive: true });
+  fs.symlinkSync("../fixture-dependency/lib/a-folder-name-long-enough/to-push-this-entry-past-the-ustar-limit/index.js",
+    path.join(stage, "node_modules/.bin/fixture"));
+  const output = path.join(base, `com8-${version}.tar.gz`);
+  const spec = path.join(base, "spec.json");
+  fs.writeFileSync(spec, JSON.stringify({ stage, output, extra }));
+  const packed = spawnSync("python3", ["-I", "-B", packer, repo, spec], { encoding: "utf8" });
+  assert.equal(packed.status, 0, packed.stderr);
+  const archive = fs.readFileSync(output);
+  const result = { archive, sum: Buffer.from(`${sha256(archive)}  com8-${version}.tar.gz\n`) };
+  built.set(id, result);
+  return result;
+}
+
+function routesFor({ latest, releases }) {
+  return (req, res) => {
+    if (req.url === "/nonlocally/com8/releases/latest") {
+      res.writeHead(302, { location: `/nonlocally/com8/releases/tag/v${latest}` });
+      return res.end();
+    }
+    const match = req.url.match(/^\/nonlocally\/com8\/releases\/download\/v([^/]+)\/com8-([^/]+)\.tar\.gz(\.sha256)?$/);
+    const found = match && match[1] === match[2] && releases[match[1]];
+    if (!found) { res.writeHead(404); return res.end("not found"); }
+    const body = match[3] ? found.sum : found.archive;
+    res.writeHead(200, { "content-length": body.length });
+    res.end(body);
+  };
+}
+
+async function listen(t, server, host = "127.0.0.1") {
+  await new Promise((resolve) => server.listen(0, host, resolve));
+  t.after(() => new Promise((resolve) => { server.closeAllConnections?.(); server.close(resolve); }));
+  return server.address().port;
+}
+
+async function origin(t, { latest = "9.2.0", releases = {}, routes = {} } = {}) {
+  const requests = [];
+  const standard = routesFor({ latest, releases });
+  const server = http.createServer((req, res) => {
+    requests.push(req.url);
+    (routes[req.url] || standard)(req, res);
+  });
+  return { url: `http://127.0.0.1:${await listen(t, server)}`, requests };
+}
+
+function installRelease(data, version, entry = "console.log('ACTIVE-RAN');\n") {
+  const dir = path.join(data, `${version}-fixture`);
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ version, type: "module" }));
+  fs.writeFileSync(path.join(dir, "src/com8.mjs"), entry);
+  return dir;
+}
+
+function world(t, { active = "9.1.0", activeEntry } = {}) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "com8-upgrade-test-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dirs = Object.fromEntries(["home", "data", "state", "tmp", "bin"].map((name) => [name, path.join(root, name)]));
+  for (const dir of Object.values(dirs)) fs.mkdirSync(dir, { mode: 0o700 });
+  const current = installRelease(dirs.data, active, activeEntry);
+  fs.symlinkSync(current, path.join(dirs.data, "current"));
+  fs.writeFileSync(path.join(dirs.data, "install.json"), JSON.stringify({ schema: 1, current, releases: [current] }));
+  fs.mkdirSync(path.join(dirs.data, "bin"));
+  fs.symlinkSync("../current/src/com8.mjs", path.join(dirs.data, "bin/com8"));
+  // Only this Node on PATH: a package manager's real com8 beside it must not leak in.
+  fs.symlinkSync(process.execPath, path.join(dirs.bin, "node"));
+  const log = path.join(root, "fixture.log"), seal = path.join(root, "seal.log");
+  // A whole private home: nothing here may reach a real installation, daemon, socket or session sidecar.
+  fs.mkdirSync(path.join(dirs.home, ".claude/sessions"), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(root, "socks"), { mode: 0o700 });
+  const env = { HOME: dirs.home, COMMUNICATE_DATA: dirs.data, COMM_STATE: dirs.state, TMPDIR: dirs.tmp,
+    CLAUDE_CONFIG_DIR: path.join(dirs.home, ".claude"), CODEX_HOME: path.join(dirs.home, ".codex"),
+    COM8_SESSIONS_DIR: path.join(dirs.home, ".claude/sessions"), COM8_SOCK_DIR: path.join(root, "socks"),
+    PATH: [dirs.bin, "/usr/bin", "/bin"].join(path.delimiter),
+    COM8_FIXTURE_LOG: log, COM8_TEST_SEAL_LOG: seal, NODE_OPTIONS: `--import=${pathToFileURL(guard).href}` };
+  return { root, ...dirs, env,
+    calls: () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [],
+    lookups: () => fs.existsSync(seal) ? fs.readFileSync(seal, "utf8").trim() : "",
+    active: () => fs.realpathSync(path.join(dirs.data, "current")) };
+}
+
+function snapshot(dir) {
+  const lines = [];
+  const walk = (current) => {
+    for (const name of fs.readdirSync(current).sort()) {
+      const file = path.join(current, name), stat = fs.lstatSync(file), relative = path.relative(dir, file);
+      if (stat.isSymbolicLink()) lines.push(`${relative} -> ${fs.readlinkSync(file)}`);
+      else if (stat.isDirectory()) { lines.push(`${relative}/`); walk(file); }
+      else lines.push(`${relative} ${sha256(fs.readFileSync(file))}`);
+    }
+  };
+  walk(dir);
+  return lines.join("\n");
+}
+
+function run(w, args, { env = {}, entry = cli } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [entry, "upgrade", ...args], { env: { ...w.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("close", (status) => resolve({ status, stdout, stderr, out: stdout + stderr }));
+  });
+}
+
+// Nothing changed: the installation is byte-for-byte the same, no update ran,
+// the private temporary folder is gone and no name was looked up.
+function assertUnchanged(w, before, result) {
+  assert.equal(snapshot(w.data), before, "the installation changed");
+  assert.deepEqual(w.calls(), [], "the new release's update ran");
+  assert.deepEqual(fs.readdirSync(w.tmp), [], "the temporary folder was left behind");
+  assert.equal(w.lookups(), "", "a host name was looked up: " + result.out);
+}
+
+const good = () => ({ "9.0.0": release("9.0.0"), "9.1.0": release("9.1.0"), "9.2.0": release("9.2.0") });
+
+test("a good upgrade verifies, runs the new release's update and moves current", { timeout: 60000 }, async (t) => {
+  const w = world(t);
+  const fixture = await origin(t, { releases: good() });
+  const result = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+  assert.equal(result.status, 0, result.out);
+  assert.equal(w.active(), path.join(w.data, "9.2.0-fixture"));
+  assert.match(result.stdout, /COM8 upgraded: 9\.1\.0 -> 9\.2\.0/);
+  assert.match(result.stdout, /verified com8-9\.2\.0\.tar\.gz sha256 [0-9a-f]{64}/);
+  assert.deepEqual(fixture.requests, ["/nonlocally/com8/releases/latest",
+    "/nonlocally/com8/releases/download/v9.2.0/com8-9.2.0.tar.gz.sha256",
+    "/nonlocally/com8/releases/download/v9.2.0/com8-9.2.0.tar.gz"]);
+  const [call] = w.calls();
+  assert.deepEqual([call.command, call.args, call.version], ["update", [], "9.2.0"]);
+  assert.equal(call.tempMode, 0o700, "the extraction folder was not private");
+  assert.ok(call.pkgDir.startsWith(w.tmp + path.sep), `update did not run from the extracted archive: ${call.pkgDir}`);
+  assert.equal(fs.existsSync(call.temp), false, "the temporary folder survived");
+  assert.deepEqual(fs.readdirSync(w.tmp), []);
+  assert.equal(w.lookups(), "");
+});
+
+test("a checksum mismatch is refused before anything is extracted or run", { timeout: 60000 }, async (t) => {
+  const w = world(t);
+  const releases = good();
+  releases["9.2.0"] = { ...releases["9.2.0"], sum: Buffer.from(`${"0".repeat(64)}  com8-9.2.0.tar.gz\n`) };
+  const fixture = await origin(t, { releases });
+  const before = snapshot(w.data);
+  const result = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+  assert.equal(result.status, 1, result.out);
+  assert.match(result.stderr, /checksum mismatch for com8-9\.2\.0\.tar\.gz/);
+  assert.match(result.stderr, /Nothing was extracted or run/);
+  assertUnchanged(w, before, result);
+});
+
+test("already on the latest release: says so, exits 0 and changes nothing", { timeout: 60000 }, async (t) => {
+  const w = world(t, { active: "9.2.0" });
+  const fixture = await origin(t, { releases: good() });
+  const before = snapshot(w.data);
+  const result = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+  assert.equal(result.status, 0, result.out);
+  assert.match(result.stdout, /COM8 9\.2\.0 is already active and is the latest release; nothing changed/);
+  assert.deepEqual(fixture.requests, ["/nonlocally/com8/releases/latest"]);
+  assertUnchanged(w, before, result);
+  // The same version by name is a reinstall, which also needs asking for.
+  const named = await run(w, ["--version", "9.2.0"], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+  assert.equal(named.status, 0, named.out);
+  assert.match(named.stdout, /already active and is the requested release; nothing changed\. Pass --reinstall/);
+  assertUnchanged(w, before, named);
+  const reinstall = await run(w, ["--version", "9.2.0", "--reinstall"], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+  assert.equal(reinstall.status, 0, reinstall.out);
+  assert.deepEqual(w.calls().map((call) => [call.command, call.version]), [["update", "9.2.0"]]);
+});
+
+test("a downgrade is refused unless --allow-downgrade asks for it", { timeout: 60000 }, async (t) => {
+  const w = world(t);
+  const fixture = await origin(t, { releases: good() });
+  const before = snapshot(w.data);
+  const refused = await run(w, ["--version", "9.0.0"], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+  assert.equal(refused.status, 1, refused.out);
+  assert.match(refused.stderr, /Refusing to downgrade COM8 9\.1\.0 to 9\.0\.0; pass --allow-downgrade/);
+  assert.deepEqual(fixture.requests, []);
+  assertUnchanged(w, before, refused);
+  // A latest release older than the active one is not an upgrade either.
+  const older = await origin(t, { latest: "9.0.0", releases: good() });
+  const implicit = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: older.url } });
+  assert.equal(implicit.status, 0, implicit.out);
+  assert.match(implicit.stdout, /newer than the latest published release 9\.0\.0; nothing changed/);
+  assertUnchanged(w, before, implicit);
+  const allowed = await run(w, ["--version", "9.0.0", "--allow-downgrade"], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+  assert.equal(allowed.status, 0, allowed.out);
+  assert.equal(w.active(), path.join(w.data, "9.0.0-fixture"));
+});
+
+test("--check reports active, launcher and latest versions and changes nothing", { timeout: 60000 }, async (t) => {
+  const w = world(t);
+  const fixture = await origin(t, { releases: good() });
+  const before = snapshot(w.data);
+  const result = await run(w, ["--check"], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+  assert.equal(result.status, 0, result.out);
+  assert.match(result.stdout, new RegExp(`^active: +9\\.1\\.0 \\(${w.data.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/9\\.1\\.0-fixture\\)$`, "m"));
+  assert.match(result.stdout, /^launcher: +\S+ \(source checkout, /m);
+  assert.match(result.stdout, /^latest: +9\.2\.0$/m);
+  assert.match(result.stdout, /An upgrade is available: com8 upgrade/);
+  assert.deepEqual(fixture.requests, ["/nonlocally/com8/releases/latest"]);
+  assertUnchanged(w, before, result);
+  // Without a release redirect, the API names the latest release.
+  const api = await origin(t, { routes: {
+    "/nonlocally/com8/releases/latest": (req, res) => { res.writeHead(200, { "content-type": "text/html" }); res.end("<html></html>"); },
+    "/repos/nonlocally/com8/releases/latest": (req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ tag_name: "v9.3.0", draft: false, prerelease: false }));
+    } } });
+  const fallback = await run(w, ["--check"], { env: { COM8_UPGRADE_TEST_ORIGIN: api.url } });
+  assert.equal(fallback.status, 0, fallback.out);
+  assert.match(fallback.stdout, /^latest: +9\.3\.0$/m);
+  // An exhausted unauthenticated API limit is named, with the way around it.
+  const limited = await origin(t, { routes: {
+    "/nonlocally/com8/releases/latest": (req, res) => { res.writeHead(404); res.end(); },
+    "/repos/nonlocally/com8/releases/latest": (req, res) => {
+      res.writeHead(403, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1900000000" });
+      res.end("{}");
+    } } });
+  const exhausted = await run(w, ["--check"], { env: { COM8_UPGRADE_TEST_ORIGIN: limited.url } });
+  assert.equal(exhausted.status, 1, exhausted.out);
+  assert.match(exhausted.stderr, /rate limit for unauthenticated requests is used up; retry after 2030-03-17T17:46:40\.000Z, or pass --version X/);
+  assertUnchanged(w, before, exhausted);
+});
+
+test("--dry-run verifies the archive and runs the new release's update --dry-run without changes", { timeout: 60000 }, async (t) => {
+  const w = world(t);
+  const fixture = await origin(t, { releases: good() });
+  const before = snapshot(w.data);
+  const result = await run(w, ["--dry-run"], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+  assert.equal(result.status, 0, result.out);
+  assert.match(result.stdout, /Dry run: COM8 9\.1\.0 -> 9\.2\.0/);
+  assert.match(result.stdout, /\[dry-run\] fixture 9\.2\.0 would stage and switch current/);
+  assert.match(result.stdout, /Dry run complete: nothing changed; COM8 9\.1\.0 is still active/);
+  assert.deepEqual(w.calls().map((call) => [call.command, call.args]), [["update", ["--dry-run"]]]);
+  assert.equal(snapshot(w.data), before);
+  assert.deepEqual(fs.readdirSync(w.tmp), []);
+});
+
+test("network failures are named and change nothing", { timeout: 60000 }, async (t) => {
+  const w = world(t);
+  const before = snapshot(w.data);
+  // A port that was just free: the connection is refused.
+  const probe = net.createServer();
+  const port = await new Promise((resolve) => probe.listen(0, "127.0.0.1", () => resolve(probe.address().port)));
+  await new Promise((resolve) => probe.close(resolve));
+  const refused = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: `http://127.0.0.1:${port}` } });
+  assert.equal(refused.status, 1, refused.out);
+  assert.match(refused.stderr, /network error: 127\.0\.0\.1:\d+ refused the connection/);
+  assertUnchanged(w, before, refused);
+  // The connection drops halfway through the archive.
+  const releases = good();
+  const cut = await origin(t, { releases, routes: {
+    "/nonlocally/com8/releases/download/v9.2.0/com8-9.2.0.tar.gz": (req, res) => {
+      res.writeHead(200, { "content-length": releases["9.2.0"].archive.length });
+      res.write(releases["9.2.0"].archive.subarray(0, 64), () => res.socket.destroy());
+    } } });
+  const dropped = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: cut.url } });
+  assert.equal(dropped.status, 1, dropped.out);
+  assert.match(dropped.stderr, /network error: .*(ended early|closed before the response was complete|was reset)/);
+  assert.match(dropped.stderr, /Nothing was changed/);
+  assertUnchanged(w, before, dropped);
+  // A release without assets.
+  const missing = await origin(t, { latest: "9.4.0", releases });
+  const absent = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: missing.url } });
+  assert.equal(absent.status, 1, absent.out);
+  assert.match(absent.stderr, /release asset not found: .*com8-9\.4\.0\.tar\.gz\.sha256/);
+  assertUnchanged(w, before, absent);
+  // The test origin is loopback HTTP only.
+  const remote = await run(w, ["--check"], { env: { COM8_UPGRADE_TEST_ORIGIN: "http://example.com:8080" } });
+  assert.equal(remote.status, 1, remote.out);
+  assert.match(remote.stderr, /COM8_UPGRADE_TEST_ORIGIN is for tests only/);
+  assertUnchanged(w, before, remote);
+});
+
+test("archives that leave their folder or misname their version are refused before update", { timeout: 120000 }, async (t) => {
+  const w = world(t);
+  const before = snapshot(w.data);
+  const top = "com8-9.2.0";
+  const cases = [
+    ["dotdot", [{ name: `${top}/../../../../escaped-dotdot`, type: "file", data: "x" }], /leaves the release folder/],
+    ["absolute", [{ name: `${w.root}/escaped-absolute`, type: "file", data: "x" }], /absolute path/],
+    ["outside-top", [{ name: "elsewhere/file", type: "file", data: "x" }], /outside com8-9\.2\.0\//],
+    ["link-out", [{ name: `${top}/out`, type: "symlink", linkname: "../../../../escaped-link" }], /points outside the release folder/],
+    ["link-absolute", [{ name: `${top}/abs`, type: "symlink", linkname: `${w.root}/escaped-target` }], /absolute or empty target/],
+    ["through-link", [{ name: `${top}/through`, type: "symlink", linkname: "." },
+      { name: `${top}/through/written`, type: "file", data: "x" }], /passes through a link/],
+    ["link-chain", [{ name: `${top}/deep`, type: "dir" }, { name: `${top}/deep/up`, type: "symlink", linkname: ".." },
+      { name: `${top}/chain`, type: "symlink", linkname: "deep/up/.." }], /does not resolve inside the release folder/],
+    ["hardlink-out", [{ name: `${top}/hard`, type: "hardlink", linkname: "/etc/hosts" }], /absolute path/],
+  ];
+  for (const [key, extra, message] of cases) {
+    const releases = { "9.2.0": release("9.2.0", { extra, key: `-${key}` }) };
+    const fixture = await origin(t, { releases });
+    const result = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+    assert.equal(result.status, 1, `${key}: ${result.out}`);
+    assert.match(result.stderr, message, key);
+    assertUnchanged(w, before, result);
+    for (const name of ["escaped-dotdot", "escaped-absolute", "escaped-link", "escaped-target"])
+      assert.equal(fs.existsSync(path.join(w.root, name)), false, `${key} wrote ${name}`);
+  }
+  for (const [key, options, message] of [
+    ["package-version", { packageVersion: "9.3.0" }, /says it is "9\.3\.0" in package\.json/],
+    ["vendor-version", { vendorVersion: "9.1.0" }, /says it is "9\.1\.0" in vendor\/release\.json/],
+  ]) {
+    const fixture = await origin(t, { releases: { "9.2.0": release("9.2.0", { ...options, key: `-${key}` }) } });
+    const result = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+    assert.equal(result.status, 1, `${key}: ${result.out}`);
+    assert.match(result.stderr, message, key);
+    assertUnchanged(w, before, result);
+  }
+});
+
+// A launcher that is not a source checkout: a copy of this package's code.
+function launcherCopy(w, version, where) {
+  const dir = path.join(w.root, where);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.cpSync(path.join(pkg, "src"), path.join(dir, "src"), { recursive: true });
+  const manifest = JSON.parse(fs.readFileSync(path.join(pkg, "package.json"), "utf8"));
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ ...manifest, version }));
+  return dir;
+}
+
+test("routing: an older launcher hands upgrade to a newer active release; a newer launcher keeps it", { timeout: 60000 }, async (t) => {
+  const echo = "console.log(JSON.stringify({ active: true, args: process.argv.slice(2), launcher: process.env.COM8_UPGRADE_LAUNCHER })); process.exit(7);\n";
+  const newer = world(t, { active: "9.2.0", activeEntry: echo });
+  const old = launcherCopy(newer, "9.1.5", "dist/com8-9.1.5");
+  const handed = await run(newer, ["--check", "--future-flag"], { entry: path.join(old, "src/com8.mjs") });
+  assert.equal(handed.status, 7, handed.out);
+  assert.match(handed.stdout, /Using the active release's upgrade: COM8 9\.2\.0 is newer than this launcher \(9\.1\.5\)/);
+  const echoed = JSON.parse(handed.stdout.trim().split("\n").at(-1));
+  assert.deepEqual(echoed, { active: true, args: ["upgrade", "--check", "--future-flag"], launcher: old });
+
+  const older = world(t, { active: "9.1.0" });
+  const fresh = launcherCopy(older, "9.1.5", "dist/com8-9.1.5");
+  const fixture = await origin(t, { releases: good() });
+  const kept = await run(older, ["--check"], { entry: path.join(fresh, "src/com8.mjs"), env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+  assert.equal(kept.status, 0, kept.out);
+  assert.doesNotMatch(kept.out, /ACTIVE-RAN/);
+  assert.match(kept.stdout, /^launcher: +9\.1\.5 \(release, /m);
+  assert.match(kept.stdout, /^active: +9\.1\.0 /m);
+});
+
+test("a Homebrew com8 is upgraded around and told how to follow", { timeout: 60000 }, async (t) => {
+  const w = world(t);
+  const cellar = path.join(w.root, "brew/Cellar/com8/9.1.5");
+  const libexec = launcherCopy(w, "9.1.5", "brew/Cellar/com8/9.1.5/libexec");
+  fs.mkdirSync(path.join(cellar, "bin"));
+  fs.writeFileSync(path.join(cellar, "bin/com8"), `#!/bin/sh\nexec node "${libexec}/src/com8.mjs" "$@"\n`, { mode: 0o755 });
+  fs.mkdirSync(path.join(w.root, "brew/bin"));
+  fs.symlinkSync("../Cellar/com8/9.1.5/bin/com8", path.join(w.root, "brew/bin/com8"));
+  const fixture = await origin(t, { releases: good() });
+  // Started through Homebrew's launcher.
+  const result = await run(w, [], { entry: path.join(libexec, "src/com8.mjs"), env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+  assert.equal(result.status, 0, result.out);
+  assert.equal(w.active(), path.join(w.data, "9.2.0-fixture"));
+  assert.match(result.stdout, /Homebrew's com8 9\.1\.5 \(.*\/brew\/Cellar\/com8\/9\.1\.5\/bin\/com8\) stays at 9\.1\.5 until Homebrew upgrades it/);
+  assert.match(result.stdout, /HOMEBREW_NO_INSTALL_CLEANUP=1 brew upgrade nonlocally\/tap\/com8/);
+  assert.ok(result.stdout.includes(`run setup and update\nby the active release's full path, or that copy's own release replaces this one:\n  ${path.join(w.data, "bin/com8")} update`), result.stdout);
+  // A Homebrew com8 on PATH is named even when another launcher ran the upgrade.
+  const onPath = { PATH: [path.join(w.root, "brew/bin"), w.env.PATH].join(path.delimiter), COM8_UPGRADE_TEST_ORIGIN: fixture.url };
+  const check = await run(w, ["--check"], { env: onPath });
+  assert.equal(check.status, 0, check.out);
+  assert.match(check.stdout, /^copy: +9\.1\.5 \(Homebrew, .*\/brew\/bin\/com8\)$/m);
+  const latest = await run(w, [], { env: onPath });
+  assert.equal(latest.status, 0, latest.out);
+  assert.match(latest.stdout, /already active and is the latest release/);
+  assert.match(latest.stdout, /Homebrew's com8 9\.1\.5 .* stays at 9\.1\.5/);
+});
+
+function certificate(dir) {
+  if (spawnSync("openssl", ["version"]).status !== 0) return null;
+  fs.writeFileSync(path.join(dir, "cert.cnf"), [
+    "[req]", "prompt = no", "distinguished_name = dn", "x509_extensions = ext",
+    "[dn]", "CN = com8 upgrade fixture",
+    "[ext]", "basicConstraints = critical, CA:TRUE", "keyUsage = critical, digitalSignature, keyCertSign",
+    "subjectAltName = DNS:github.com, DNS:api.github.com, DNS:release-assets.githubusercontent.com, DNS:evil.example", ""].join("\n"));
+  const made = spawnSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "2",
+    "-keyout", path.join(dir, "key.pem"), "-out", path.join(dir, "cert.pem"), "-config", path.join(dir, "cert.cnf")], { encoding: "utf8" });
+  assert.equal(made.status, 0, made.stderr);
+  return { key: fs.readFileSync(path.join(dir, "key.pem")), cert: fs.readFileSync(path.join(dir, "cert.pem")), file: path.join(dir, "cert.pem") };
+}
+
+test("HTTPS_PROXY carries the real GitHub URLs; redirects leave GitHub's release hosts only by refusal", { timeout: 60000 }, async (t) => {
+  const w = world(t);
+  const tlsFiles = certificate(w.root);
+  if (!tlsFiles) return t.skip("UNQUALIFIED: openssl is not installed");
+  const releases = good();
+  let sumTarget = null;
+  const seen = [];
+  const site = https.createServer({ key: tlsFiles.key, cert: tlsFiles.cert }, (req, res) => {
+    const where = `${req.headers.host}${req.url}`;
+    seen.push(where);
+    const send = (body) => { res.writeHead(200, { "content-length": body.length }); res.end(body); };
+    if (where === "github.com/nonlocally/com8/releases/latest") {
+      res.writeHead(302, { location: "https://github.com/nonlocally/com8/releases/tag/v9.2.0" }); return res.end();
+    }
+    if (where === "github.com/nonlocally/com8/releases/download/v9.2.0/com8-9.2.0.tar.gz.sha256") {
+      if (sumTarget) { res.writeHead(302, { location: sumTarget }); return res.end(); }
+      return send(releases["9.2.0"].sum);
+    }
+    if (where === "github.com/nonlocally/com8/releases/download/v9.2.0/com8-9.2.0.tar.gz") {
+      res.writeHead(302, { location: "https://release-assets.githubusercontent.com/fixture/com8-9.2.0.tar.gz?token=fixture" }); return res.end();
+    }
+    if (where === "release-assets.githubusercontent.com/fixture/com8-9.2.0.tar.gz?token=fixture") return send(releases["9.2.0"].archive);
+    res.writeHead(404); res.end();
+  });
+  const sitePort = await listen(t, site);
+  // A CONNECT proxy that sends every tunnel to the fixture site, whatever host it names.
+  const tunnels = [];
+  const proxy = net.createServer((client) => {
+    let buffered = Buffer.alloc(0);
+    const onData = (chunk) => {
+      buffered = Buffer.concat([buffered, chunk]);
+      const end = buffered.indexOf("\r\n\r\n");
+      if (end < 0) return;
+      client.off("data", onData);
+      const [method, target] = buffered.subarray(0, end).toString("latin1").split("\r\n")[0].split(" ");
+      if (method !== "CONNECT") return client.end("HTTP/1.1 405 Method Not Allowed\r\n\r\n");
+      tunnels.push(target);
+      const rest = buffered.subarray(end + 4);
+      const upstream = net.connect(sitePort, "127.0.0.1", () => {
+        client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (rest.length) upstream.write(rest);
+        upstream.pipe(client);
+        client.pipe(upstream);
+      });
+      for (const [one, other] of [[client, upstream], [upstream, client]]) {
+        one.on("error", () => other.destroy());
+        one.on("close", () => other.destroy());
+      }
+    };
+    client.on("data", onData);
+  });
+  const proxyPort = await listen(t, proxy);
+  const env = { HTTPS_PROXY: `http://127.0.0.1:${proxyPort}`, NODE_EXTRA_CA_CERTS: tlsFiles.file };
+  const result = await run(w, [], { env });
+  assert.equal(result.status, 0, result.out);
+  assert.equal(w.active(), path.join(w.data, "9.2.0-fixture"));
+  assert.deepEqual(tunnels, ["github.com:443", "github.com:443", "github.com:443", "release-assets.githubusercontent.com:443"]);
+  assert.deepEqual(seen, ["github.com/nonlocally/com8/releases/latest",
+    "github.com/nonlocally/com8/releases/download/v9.2.0/com8-9.2.0.tar.gz.sha256",
+    "github.com/nonlocally/com8/releases/download/v9.2.0/com8-9.2.0.tar.gz",
+    "release-assets.githubusercontent.com/fixture/com8-9.2.0.tar.gz?token=fixture"]);
+  assert.equal(w.lookups(), "");
+
+  const settled = snapshot(w.data);
+  for (const target of ["https://evil.example/com8-9.2.0.tar.gz.sha256", "http://release-assets.githubusercontent.com/x"]) {
+    sumTarget = target;
+    tunnels.length = 0;
+    const redirected = await run(w, ["--version", "9.2.0", "--reinstall"], { env });
+    assert.equal(redirected.status, 1, redirected.out);
+    assert.match(redirected.stderr, /refusing to fetch from \S+: COM8 upgrade only downloads from GitHub's release hosts/);
+    assert.deepEqual(tunnels, ["github.com:443"]);
+    assert.equal(snapshot(w.data), settled);
+    assert.equal(w.calls().length, 1, "an update ran after a refused redirect");
+    assert.deepEqual(fs.readdirSync(w.tmp), []);
+  }
+});

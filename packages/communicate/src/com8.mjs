@@ -8,7 +8,9 @@ import { dispatchActive } from "./runtime-selection.mjs";
 
 const [command = "help", ...args] = process.argv.slice(2);
 try {
-  if (!["setup", "update", "uninstall", "rollback", "doctor"].includes(command) &&
+  // upgrade picks the newest upgrade code itself (see upgrade.mjs), so an older
+  // active release never receives it blindly and a newer one is preferred.
+  if (!["setup", "update", "uninstall", "rollback", "doctor", "upgrade"].includes(command) &&
       dispatchActive("com8.mjs", [command, ...args])) {
     // The selected release supplied the result and exit status.
   } else {
@@ -30,6 +32,9 @@ try {
       break;
     case "rollback":
       await (await import("./setup.mjs")).runRollback(args);
+      break;
+    case "upgrade":
+      await (await import("./upgrade.mjs")).runUpgrade(args);
       break;
     case "doctor":
       await (await import("./setup.mjs")).runDoctor();

@@ -59,6 +59,16 @@ class EntrypointTest(unittest.TestCase):
         self.assertEqual(result.returncode, 127)
         self.assertIn("unavailable", result.stderr)
 
+    def test_upgrade_goes_to_the_package_cli(self):
+        # upgrade is a lifecycle command: the kernel never sees it.
+        package = Path(self.temp.name) / "package.mjs"
+        package.write_text("console.log(JSON.stringify(process.argv.slice(2)));\n")
+        result = subprocess.run([str(self.cli), "upgrade", "--version", "0.7.1", "--dry-run"], capture_output=True,
+                                text=True, env={**os.environ, "COM8_PACKAGE_CLI": str(package)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["upgrade", "--version", "0.7.1", "--dry-run"])
+        self.assertIn("com8 upgrade", self.run_cli("--help").stdout)
+
     def test_help_needs_no_runtime(self):
         result = self.run_cli("--help")
         self.assertEqual(result.returncode, 0, result.stderr)
