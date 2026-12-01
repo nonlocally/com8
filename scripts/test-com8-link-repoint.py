@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""A link never re-points to another device without confirmation.
+
+Links are filed under device names. Two devices can end up with one name (cloned machines share the identifier the
+neutral name is derived from; two people can pick the same COM8_SELF), and a link pointed at the second device would
+carry the first one's mail and keep its seat-control grant. So an existing link refuses a different address, socket
+or key unless the caller confirms it with --repoint, and a confirmed re-point drops the seat grant unless it grants it
+again. A link with no transport yet is filled in, and a fleet link whose pinned key matches is the same peer at a new
+address.
+
+A real isolated daemon with its own HOME, state, sessions and socket folder. A stand-in ssh that refuses everything is
+first on PATH, so no link ever dials. COM8_KERNEL_DIR (test-only) points the suite at another copy of lib/.
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+LIB = Path(os.environ.get("COM8_KERNEL_DIR") or ROOT / "lib")
+KERNEL = str(LIB / "com8.py")
+
+
+class LinkRepointTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(tempfile.mkdtemp(prefix="com8-link-", dir="/tmp"))
+        self.state = self.temp / "state"
+        for sub in ("home", "sessions", "socks", "bin"):
+            (self.temp / sub).mkdir()
+        ssh = self.temp / "bin" / "ssh"
+        ssh.write_text("#!/bin/sh\necho 'ssh is a stand-in in this test' >&2\nexit 255\n")
+        ssh.chmod(0o755)
+        self.env = dict(os.environ, HOME=str(self.temp / "home"), COMM_STATE=str(self.state),
+                        COM8_SOCK_DIR=str(self.temp / "socks"), COM8_SESSIONS_DIR=str(self.temp / "sessions"),
+                        CLAUDE_CONFIG_DIR=str(self.temp / "claude"), COMMUNICATE_DATA=str(self.temp / "data"),
+                        COM8_SELF="linkhost", COM8_TICK="1", COM8_TMUX_SOCKET="com8-link-" + self.temp.name,
+                        PATH=str(self.temp / "bin") + os.pathsep + os.environ.get("PATH", ""),
+                        PYTHONDONTWRITEBYTECODE="1")
+        for key in ("CLAUDE_CODE_MESSAGING_SOCKET", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "COM8_SOCK"):
+            self.env.pop(key, None)
+        self.daemon = None
+        self.addCleanup(shutil.rmtree, self.temp, ignore_errors=True)
+        self.addCleanup(self.stop)
+        self.start()
+
+    def call(self, *args):
+        return subprocess.run([sys.executable, "-B", KERNEL, "call"] + list(args), env=self.env,
+                              capture_output=True, text=True, timeout=30)
+
+    def start(self):
+        (self.state / "com8").mkdir(parents=True, exist_ok=True)
+        log = open(self.state / "com8" / "test-daemon.log", "a")
+        self.daemon = subprocess.Popen([sys.executable, "-B", KERNEL, "daemon"], env=self.env,
+                                       stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd="/")
+        log.close()
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if self.call("status", "--json").returncode == 0:
+                return
+            self.assertIsNone(self.daemon.poll(), "daemon exited")
+            time.sleep(0.1)
+        self.fail("daemon did not answer")
+
+    def stop(self):
+        """Stop this fixture's own daemon, by the process this test started."""
+        if self.daemon is None:
+            return
+        self.call("stop")
+        try:
+            self.daemon.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self.daemon.send_signal(signal.SIGKILL)
+            self.daemon.wait(timeout=5)
+        self.daemon = None
+
+    def link(self, device):
+        return json.loads((self.state / "com8" / "links.json").read_text()).get(device)
+
+    def test_a_device_link_refuses_another_address_without_confirmation(self):
+        r = self.call("link", "studio", "--addr", "you@host-a.invalid", "--allow-seats")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.link("studio")["allow_seats"])
+        # A second device that calls itself "studio": refused, and nothing about the link changes.
+        r = self.call("link", "studio", "--addr", "you@host-b.invalid")
+        self.assertNotEqual(r.returncode, 0, "the link re-pointed silently: " + r.stdout)
+        self.assertIn("--repoint", r.stderr + r.stdout)
+        self.assertEqual(self.link("studio")["addr"], "you@host-a.invalid")
+        self.assertTrue(self.link("studio")["allow_seats"])
+        # The same address again is no re-point.
+        self.assertEqual(self.call("link", "studio", "--addr", "you@host-a.invalid").returncode, 0)
+        # Confirmed: it moves, and the seat grant does not follow it.
+        r = self.call("link", "studio", "--addr", "you@host-b.invalid", "--repoint")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.link("studio")["addr"], "you@host-b.invalid")
+        self.assertFalse(self.link("studio")["allow_seats"], "the seat grant followed a re-point")
+        # Confirmed and granted again in the same request.
+        r = self.call("link", "studio", "--addr", "you@host-c.invalid", "--repoint", "--allow-seats")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.link("studio")["allow_seats"])
+        # From an address to a socket is a re-point too.
+        r = self.call("link", "studio", "--sock", str(self.temp / "elsewhere.sock"))
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_a_link_without_a_transport_is_filled_in(self):
+        self.assertEqual(self.call("link", "phone").returncode, 0)
+        r = self.call("link", "phone", "--addr", "you@phone.invalid")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.link("phone")["addr"], "you@phone.invalid")
+
+    def test_a_fleet_link_follows_its_key_not_its_name(self):
+        base = ["--fleet", "--remote-in", "/remote/in/linkhost.sock"]
+        r = self.call("link", "alice", "--addr", "alice@a.invalid", "--key-fp", "SHA256:aaaa", *base)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # The same pinned key at a new address is the same peer.
+        r = self.call("link", "alice", "--addr", "alice@b.invalid", "--key-fp", "SHA256:aaaa", *base)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.link("alice")["addr"], "alice@b.invalid")
+        # Another key under the same name is refused, even at the same address.
+        r = self.call("link", "alice", "--addr", "alice@b.invalid", "--key-fp", "SHA256:bbbb", *base)
+        self.assertNotEqual(r.returncode, 0, "the link took another key silently")
+        self.assertEqual(self.link("alice")["key_fp"], "SHA256:aaaa")
+
+
+if __name__ == "__main__":
+    unittest.main()

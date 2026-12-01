@@ -20,11 +20,12 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 LIB = Path(os.environ.get("COM8_KERNEL_DIR") or ROOT / "lib")
 KERNEL = str(LIB / "com8.py")
-NEUTRAL = re.compile(r"(mac|linux|device)-[0-9a-f]{6}\Z")
+NEUTRAL = re.compile(r"(mac|linux|device)-[0-9a-f]{10}\Z")
 
 
 class DeviceNameTest(unittest.TestCase):
@@ -127,7 +128,7 @@ class DeviceNameTest(unittest.TestCase):
             sys.path.remove(str(LIB))
         secret = "1234ABCD-0000-4000-8000-00000000ABCD"
         one = com8.default_device_name(identifier=secret, uid=501, platform="darwin")
-        self.assertRegex(one, r"mac-[0-9a-f]{6}\Z")
+        self.assertRegex(one, r"mac-[0-9a-f]{10}\Z")
         self.assertEqual(one, com8.default_device_name(identifier=secret, uid=501, platform="darwin"))
         self.assertNotEqual(one, com8.default_device_name(identifier=secret, uid=502, platform="darwin"),
                             "two accounts on one machine share a name")
@@ -135,7 +136,18 @@ class DeviceNameTest(unittest.TestCase):
                                                           platform="darwin"))
         self.assertNotIn(secret.lower()[:6], one)
         self.assertRegex(com8.default_device_name(identifier=secret, uid=501, platform="linux"),
-                         r"linux-[0-9a-f]{6}\Z")
+                         r"linux-[0-9a-f]{10}\Z")
+        # No stable identifier at all (a container without a machine-id and with a made-up address): the hostname
+        # stands in, so the name is still reproducible, and differs between such hosts.
+        with mock.patch.object(com8, "_machine_identifier", return_value=None):
+            a1 = com8.default_device_name(uid=0, platform="linux", hostname="c0ffee01")
+            self.assertEqual(a1, com8.default_device_name(uid=0, platform="linux", hostname="c0ffee01"))
+            self.assertNotEqual(a1, com8.default_device_name(uid=0, platform="linux", hostname="c0ffee02"))
+            self.assertNotIn("c0ffee", a1)
+        with mock.patch.object(com8.uuid, "getnode", return_value=0x010000000001), \
+                mock.patch("builtins.open", side_effect=OSError), \
+                mock.patch.object(com8.subprocess, "run", side_effect=OSError):
+            self.assertIsNone(com8._machine_identifier(), "a made-up network address counted as an identifier")
 
     def test_upgrade_keeps_the_recorded_name_even_a_dhcp_one(self):
         # What a 0.7.0 daemon leaves: identities, and routes.json with the name it ran under. No device.json.

@@ -40,7 +40,7 @@ try {
 
   // A new installation: the kernel's neutral default, never the hostname.
   const fresh = await preview(null);
-  assert.match(fresh, /^(mac|linux|device)-[0-9a-f]{6}$/, `new installation got ${fresh}`);
+  assert.match(fresh, /^(mac|linux|device)-[0-9a-f]{10}$/, `new installation got ${fresh}`);
   assert.notEqual(fresh, os.hostname().split(".")[0].toLowerCase());
   assert.deepEqual(kernelName(), { device: fresh, source: "default" }, "the service and com8 start disagree");
 

@@ -380,13 +380,20 @@ it once, in this order, and the same rule serves `com8 start`, `com8 setup
 4. the name an earlier release's daemon last ran under (an upgrade keeps it,
    even a DHCP-assigned hostname; a running daemon records its name as it
    runs);
-5. on a new installation, a neutral name such as `mac-3f9a2c`.
+5. on a new installation, a neutral name such as `mac-3f9a2c1b7d`.
 
-The daemon saves the name it runs under in `device.json` at start. The neutral
-name is a hash of the machine's hardware or system identifier and your account's
-user ID: the same machine and account always get the same name, two accounts on
-one machine get different names, and the name shows neither the hostname, the
-account name nor the identifier. COM8 no longer defaults to the hostname or the
+The daemon saves the name it runs under in `device.json` at start, and keeps it
+from then on. The neutral name is a hash of the machine's hardware or system
+identifier and your account's user ID, so a preview shows the name a first start
+will take, two accounts on one machine get different names, and the name shows
+neither the hostname, the account name nor the identifier. A machine with no
+stable identifier (a container without a machine ID) uses its hostname at that
+moment instead. Cloned machines that share an identifier get the same name; set
+`COM8_SELF` on one of them. A link already filed under a name never moves to
+another address or key on its own: `com8 link NAME --addr ... --repoint` (or
+`com8 pair ... --repoint`) confirms that it is the same device at a new
+address, and drops the link's seat-control grant unless you grant it again with
+`--allow-seats`. COM8 no longer defaults to the hostname or the
 Tailscale machine name: both change (a DHCP lease, a rename) and both often
 carry a person's name ("alices-mac-mini"), which would travel to every device
 and hub that addresses this one. To reach this machine over SSH, cards, `pair`

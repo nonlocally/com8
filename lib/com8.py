@@ -191,7 +191,9 @@ _DEVICE_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 
 def _machine_identifier():
     """This machine's own stable identifier, never shown or sent anywhere:
-    macOS's IOPlatformUUID, else systemd/dbus's machine-id. None if neither."""
+    macOS's IOPlatformUUID, else systemd/dbus's machine-id, else a hardware
+    network address. None if there is none (a container without a machine-id,
+    whose address is random)."""
     if sys.platform == "darwin":
         try:
             out = subprocess.run(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
@@ -210,22 +212,30 @@ def _machine_identifier():
                 return value
         except OSError:
             pass
+    node = uuid.getnode()
+    if not (node >> 40) & 1:  # Python sets the multicast bit on an address it made up
+        return "node-%012x" % node
     return None
 
 
-def default_device_name(identifier=None, uid=None, platform=None):
-    """The neutral default: "mac-" or "linux-" and six hex digits. It is
-    derived, not drawn at random: a salted hash of the machine's identifier and
-    this account's uid. So every computation gives the same name (a preview
-    shows the name a first start will save), two accounts on one machine get
-    different names, and the name reveals neither the hostname, the account
-    nor the identifier. Without an identifier, the hash takes a node id that
-    may vary; the first start saves whatever it got."""
+def default_device_name(identifier=None, uid=None, platform=None, hostname=None):
+    """The neutral default: "mac-" or "linux-" and ten hex digits (40 bits). It
+    is derived, not drawn at random: a salted hash of the machine's identifier
+    and this account's uid. So a computation gives the name a first start will
+    save (a preview, a hub enrollment), two accounts on one machine get
+    different names, and the name reveals neither the hostname, the account nor
+    the identifier. Without any stable identifier, the hostname at that moment
+    stands in for it; the first start saves the result either way. Cloned
+    machines that share an identifier share this name: a link refuses to
+    re-point to another device without confirmation (_do_link)."""
     import hashlib
-    identifier = identifier or _machine_identifier() or "node-%012x" % uuid.getnode()
+    identifier = identifier or _machine_identifier()
+    if not identifier:
+        import platform as platform_module
+        identifier = "host-" + (hostname or platform_module.node() or "localhost")
     uid = os.getuid() if uid is None else uid
     digest = hashlib.sha256(("com8-device-name-v1\0%s\0%d" % (identifier, uid))
-                            .encode("utf-8")).hexdigest()[:6]
+                            .encode("utf-8")).hexdigest()[:10]
     platform = platform or sys.platform
     return "%s-%s" % ({"darwin": "mac", "linux": "linux"}.get(platform, "device"), digest)
 
@@ -3025,7 +3035,8 @@ class Com8:
 
     def _do_link(self, device, addr=None, sock=None, print_cmd=False,
                  allow_seats=None, fleet=False, remote_in=None,
-                 identity_file=None, key_fp=None, handle=None, card_v=None):
+                 identity_file=None, key_fp=None, handle=None, card_v=None,
+                 repoint=False):
         if not self._DEV_RE.match(device or ""):
             return {"ok": False, "err": "invalid device name"}
         if device == self.device:
@@ -3048,6 +3059,33 @@ class Com8:
             return {"ok": True,
                     "cmd": self._ssh_cmd(device, addr or stored.get("addr") or "<ADDR>",
                                          stored.get("remote_home"))}
+        # A link names ONE device, by name only (a device link has no key; a
+        # fleet link pins its peer's key). Pointing an existing link at another
+        # address or socket, or at another key, may be ANOTHER device that calls
+        # itself by the same name (a cloned machine, two devices left with one
+        # name): mail and any seat-control grant would follow it silently. So
+        # that needs the caller's confirmation (repoint), and a confirmed
+        # re-point drops the seat grant unless this request grants it again. A
+        # link with no transport yet is filled in, and a fleet link whose pinned
+        # key matches is the same peer at a new address.
+        old = (prior.get("addr") or None, prior.get("sock") or None)
+        moved = (addr or sock) and any(old) and (addr or None, sock or None) != old
+        rekeyed = bool(key_fp and prior.get("key_fp") and key_fp != prior.get("key_fp"))
+        same_peer = kind == "fleet" and bool(key_fp) and key_fp == prior.get("key_fp")
+        repointed = bool(rekeyed or (moved and not same_peer))
+        if repointed and not repoint:
+            return {"ok": False, "refused": "repoint",
+                    "err": ("link %s already points at %s%s; refusing to re-point it to %s%s. "
+                            "If it is the same device at a new address, repeat with --repoint "
+                            "(its seat-control grant is reset unless you add --allow-seats). "
+                            "If it is another device, give one of them another name "
+                            "(COM8_SELF on that device) first."
+                            % (device, old[0] or old[1],
+                               (" (key %s)" % prior.get("key_fp")) if prior.get("key_fp") else "",
+                               addr or sock or old[0] or old[1],
+                               (" (key %s)" % key_fp) if rekeyed else ""))}
+        if repointed and allow_seats is None:
+            prior_grant = False
         if device not in self.link_in:
             srv = self.bind_unix(self.link_in_sock(device))
             self.link_in[device] = srv
@@ -3079,9 +3117,9 @@ class Com8:
                                   "created_at": time.time()}
         self._persist_links()
         self.out_ev.set()
-        self.log("linked %s:" % kind, device, "->", sock or addr or "?",
-                 "(seats %s)" % ("granted" if grant else "denied"))
-        return {"ok": True, "allow_seats": grant, "kind": kind}
+        self.log("%s %s:" % ("re-pointed" if repointed else "linked", kind), device, "->",
+                 sock or addr or "?", "(seats %s)" % ("granted" if grant else "denied"))
+        return {"ok": True, "allow_seats": grant, "kind": kind, "repointed": repointed}
 
     def _do_unlink(self, device):
         with self.mu:
@@ -3765,7 +3803,8 @@ class Com8:
                                  identity_file=req.get("identity_file"),
                                  key_fp=req.get("key_fp"),
                                  handle=req.get("handle"),
-                                 card_v=req.get("card_v"))
+                                 card_v=req.get("card_v"),
+                                 repoint=bool(req.get("repoint")))
         if op == "move":
             # The MCP face can't shell out, so the daemon runs the SAME shared
             # orchestration, dispatching its own ops instead of socket calls.
@@ -4378,7 +4417,7 @@ def _cli_pair(args):
     if not pos:
         sys.stderr.write("usage: communicate com8 pair <user@host> "
                          "[--addr-me user@host] [--no-install] [--no-persist] "
-                         "[--force-handle] [--dry-run]\n")
+                         "[--force-handle] [--repoint] [--dry-run]\n")
         return 1
     addr = pos[0]
     if addr.startswith("-"):
@@ -4397,6 +4436,9 @@ def _cli_pair(args):
     no_install = "--no-install" in args
     no_persist = "--no-persist" in args
     force_handle = "--force-handle" in args
+    # Confirms that an existing link of the same name may move to this address
+    # (the same device, moved); without it a link never re-points (_do_link).
+    repoint = "--repoint" in args
     far_home = os.environ.get("COM8_PAIR_FAR_HOME")
 
     if dry:
@@ -4795,9 +4837,13 @@ def _cli_pair(args):
     if kept:
         print("  [4/7] link here -> there    kept (existed, transport unchanged)")
     else:
-        r = _call(dict({"op": "link", "device": fardev}, **transport))
+        r = _call(dict({"op": "link", "device": fardev, "repoint": repoint}, **transport))
         if not r.get("ok"):
             print("  [4/7] link here -> there    FAILED: %s" % r.get("err"))
+            if r.get("refused") == "repoint":
+                print("        %s calls itself %s, a name already linked here to %s. Re-run "
+                      "pair with --repoint only if it is that same device." %
+                      (addr, fardev, prior.get("addr") or prior.get("sock")))
             return 1
         print("  [4/7] link here -> there    created (%s)"
               % (transport.get("addr") or transport.get("sock")))
@@ -4818,7 +4864,8 @@ def _cli_pair(args):
                            % shlex.quote(my_addr), timeout=20)
         reverse_ok = (rc == 0)
         back = ("--addr %s" % shlex.quote(my_addr)) if reverse_ok else ""
-    rc2, out2 = far_cli(("link %s %s" % (shlex.quote(mydev), back)).strip())
+    rc2, out2 = far_cli(("link %s %s%s" % (shlex.quote(mydev), back,
+                                         " --repoint" if repoint else "")).strip())
     if rc2 != 0:
         print("  [5/7] link there -> here    FAILED to create: %s" % out2)
         fail = 1
@@ -6567,6 +6614,8 @@ def cli_call(argv):
             req["allow_seats"] = False
         if "--fleet" in args:
             req["fleet"] = True
+        if "--repoint" in args:
+            req["repoint"] = True
         for flag, key in (("--remote-in", "remote_in"),
                           ("--identity-file", "identity_file"),
                           ("--key-fp", "key_fp")):
