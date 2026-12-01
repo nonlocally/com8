@@ -509,3 +509,25 @@ test("a run that does not refresh a registered client says so, in the dry run an
   assert(none.includes("note: Claude Code stays registered to ") && none.includes(line), none);
   assert(!box.run(["update", "--dry-run"]).stdout.includes("note: "), "an update that refreshes every registered client printed a note");
 });
+
+// ---- A dry run says what the real run would do ----
+
+test("a dry run says a staged release is verified, not copied, and a replaced marketplace is replaced", () => {
+  const box = sandbox();
+  const first = box.run(["setup", "--no-clients", "--dry-run"]).stdout;
+  assert.match(first, /\[dry-run\] would copy payload -> /, first);
+  assert.match(first, /\[dry-run\] would point symlink /, first);
+  box.run(["setup", "--no-clients"]);
+  const again = box.run(["setup", "--no-clients", "--dry-run"]).stdout;
+  assert.match(again, /\[dry-run\] payload already staged at .*; would verify it/, again);
+  assert.match(again, /\[dry-run\] .*current already points at /, again);
+  assert(!again.includes("would copy payload"), again);
+
+  const oldMarket = path.join(box.home, "old checkout/plugins");
+  fs.mkdirSync(oldMarket, { recursive: true });
+  fs.writeFileSync(box.settings, JSON.stringify({ extraKnownMarketplaces: { communicate: { source: { source: "directory", path: oldMarket } } } }));
+  const replacing = box.run(["setup", "--claude", "--dry-run"]).stdout;
+  assert(replacing.includes(`[dry-run] would replace extraKnownMarketplaces.communicate (was ${oldMarket}) + enabledPlugins`), replacing);
+  fs.writeFileSync(box.settings, "{}");
+  assert.match(box.run(["setup", "--claude", "--dry-run"]).stdout, /\[dry-run\] would add extraKnownMarketplaces\.communicate \+ enabledPlugins/);
+});

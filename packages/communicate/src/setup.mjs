@@ -115,8 +115,12 @@ function stabilize(dry) {
   const hasDeps = hasRuntimeDependencies(pkgDir);
   if (!hasDeps) throw new Error("MCP runtime dependencies are missing; install the release package before setup");
   if (dry) {
-    log(`[dry-run] would copy payload -> ${dest} (vendor, src, package.json${hasDeps ? ", node_modules" : ""})`);
-    log(`[dry-run] would point symlink ${currentLink()} -> ${dest}`);
+    // Say what the real run does: a staged release is verified, not copied again.
+    log(existsSync(dest) ? `[dry-run] payload already staged at ${dest}; would verify it`
+      : `[dry-run] would copy payload -> ${dest} (vendor, src, package.json${hasDeps ? ", node_modules" : ""})`);
+    let current = null;
+    try { current = linkTarget(); } catch { /* the real run refuses it */ }
+    log(current === dest ? `[dry-run] ${currentLink()} already points at ${dest}` : `[dry-run] would point symlink ${currentLink()} -> ${dest}`);
     return dest;
   }
   // Verify the source artifact before staging. Never replace an immutable
@@ -238,9 +242,13 @@ function claudeInstall(dry, integration) {
         `These enabled plugins come from it and stop resolving while COM8 is installed: ${stranded.join(", ")}. ` +
         `They stay enabled in ${settingsPath()}; com8 uninstall restores the previous marketplace.`);
   }
+  // add, replace (naming what was there) or rewrite unchanged: the plan says which.
+  const market = `extraKnownMarketplaces.${MARKET_ID}`;
+  const change = !previous ? `add ${market}` : previousSource === marketRoot ? `rewrite ${market} (unchanged)`
+    : `replace ${market} (was ${previousSource ?? "an entry without a source"})`;
   s.extraKnownMarketplaces = { ...(s.extraKnownMarketplaces || {}), [MARKET_ID]: { source: { source: "directory", path: marketRoot } } };
   s.enabledPlugins = { ...(s.enabledPlugins || {}), [PLUGIN_ID]: true };
-  writeSettings(s, dry, `add extraKnownMarketplaces.${MARKET_ID} + enabledPlugins["${PLUGIN_ID}"]`);
+  writeSettings(s, dry, `${change} + enabledPlugins["${PLUGIN_ID}"]`);
   const commands = [["plugin", "marketplace", "add", marketRoot], ["plugin", "update", PLUGIN_ID, "--scope", "user"]];
   if (dry) {
     for (const args of commands) log(`[dry-run] would run: claude ${args.join(" ")}`);
