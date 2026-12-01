@@ -118,11 +118,24 @@ export function executable(name) {
   }
   return null;
 }
-export function python() {
-  const candidate = executable(process.env.COM8_PYTHON || "python3");
-  if (!candidate || spawnSync(candidate, ["-B", "-c", "import sys; assert sys.version_info >= (3,9)"], { stdio: "ignore", timeout: 10000 }).status !== 0)
-    throw new Error("COM8 requires Python 3.9 or later; set COM8_PYTHON to its executable");
-  return candidate;
+// The service's Python. COM8_PYTHON is an explicit choice and is used as given.
+// Otherwise the first python3 on PATH that no other account could change; a
+// copy another account could change is never chosen silently, so with only
+// such copies setup refuses and names COM8_PYTHON as the way to accept one.
+export function python({ searchPath = pathEntries(), check = untrustedPath } = {}) {
+  const works = (file) => spawnSync(file, ["-B", "-c", "import sys; assert sys.version_info >= (3,9)"], { stdio: "ignore", timeout: 10000 }).status === 0;
+  if (process.env.COM8_PYTHON) {
+    const chosen = executable(process.env.COM8_PYTHON);
+    if (!chosen || !works(chosen)) throw new Error("COM8 requires Python 3.9 or later; set COM8_PYTHON to its executable");
+    return chosen;
+  }
+  const found = candidates("python3", searchPath, check);
+  const usable = found.find((entry) => !entry.problem && works(entry.file));
+  if (usable) return usable.file;
+  const other = found.find((entry) => entry.problem);
+  if (other) throw new Error(`The service needs a Python 3.9 or later that no other account can change. The python3 at ${other.file} ` +
+    `on PATH is not one: ${other.problem.path} ${other.problem.why}. Install your own Python, or set COM8_PYTHON=${other.file} to accept it.`);
+  throw new Error("COM8 requires Python 3.9 or later; set COM8_PYTHON to its executable");
 }
 const xml = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 const unit = (s) => '"' + String(s).replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%").replaceAll("\n", "\\n") + '"';
@@ -190,35 +203,49 @@ export function untrustedPath(target) {
     current = parent;
   }
 }
-export function servicePathEntries(py, { platform = process.platform, resolve = executable, check = untrustedPath } = {}) {
-  const found = new Map(); // directory -> tools resolved there, in a fixed order
+const pathEntries = () => (process.env.PATH || "").split(path.delimiter);
+// Every executable `name` in the PATH folders, in order, with what (if
+// anything) another account could change about its folder or the program.
+function candidates(name, searchPath, check) {
+  const found = [];
+  for (const [index, dir] of searchPath.entries()) {
+    const file = path.join(dir, name);
+    if (path.isAbsolute(dir) && isExecutableFile(file)) found.push({ file, dir, index, problem: check(dir) || check(file) });
+  }
+  return found;
+}
+// The folders keep the order they have on setup's PATH, so the service finds
+// each program where setup found it and no folder shadows a later one. A folder
+// that holds a program (of those above) another account could change is left
+// out entirely, so no copy of it can come first.
+export function servicePathEntries(py, { platform = process.platform, searchPath = pathEntries(), check = untrustedPath } = {}) {
   const dropped = new Map();
-  const drop = (dir, problem, tools) => dropped.set(dir, { dir, problem, tools: [...(dropped.get(dir)?.tools || []), ...tools] });
+  const drop = (dir, problem, tool) => dropped.set(dir, { dir, problem: dropped.get(dir)?.problem || problem, tools: [...new Set([...(dropped.get(dir)?.tools || []), tool])] });
+  const found = Object.fromEntries([...SERVICE_TOOLS, "python3"].map((tool) => [tool, candidates(tool, searchPath, check)]));
+  for (const [tool, list] of Object.entries(found)) for (const entry of list) if (entry.problem) drop(entry.dir, entry.problem, tool);
+  const pyDir = path.dirname(py), pyProblem = check(pyDir) || check(py);
+  if (pyProblem) drop(pyDir, pyProblem, "python3");
+  const kept = new Map(); // folder -> its place on setup's PATH
   for (const tool of SERVICE_TOOLS) {
-    const file = resolve(tool);
-    if (!file || !path.isAbsolute(file)) continue;
-    const dir = path.dirname(file);
-    // The folder on PATH, and the program itself wherever its links lead.
-    const problem = check(dir) || check(file);
-    if (problem) drop(dir, problem, [tool]);
-    else found.set(dir, [...(found.get(dir) || []), tool]);
+    const pick = found[tool].find((entry) => !dropped.has(entry.dir));
+    if (pick) kept.set(pick.dir, Math.min(kept.get(pick.dir) ?? Infinity, pick.index));
   }
-  for (const dir of SHARED_BIN[platform] || []) if (!found.has(dir) && !dropped.has(dir)) found.set(dir, []);
-  // The selected Python's directory is the person's own choice and always comes first.
-  const entries = [path.dirname(py)];
-  for (const [dir, tools] of found) {
-    if (entries.includes(dir) || SYSTEM_BIN.includes(dir)) continue;
+  // A Python named outside PATH comes after every folder setup found on it.
+  if (!dropped.has(pyDir) && !kept.has(pyDir)) kept.set(pyDir, searchPath.indexOf(pyDir) === -1 ? searchPath.length : searchPath.indexOf(pyDir));
+  const entries = [...kept].sort((a, b) => a[1] - b[1]).map(([dir]) => dir);
+  for (const dir of SHARED_BIN[platform] || []) {
+    if (entries.includes(dir) || dropped.has(dir)) continue;
     const problem = check(dir);
-    if (problem) drop(dir, problem, tools); else entries.push(dir);
+    if (problem) drop(dir, problem, null); else entries.push(dir);
   }
-  return { entries: [...new Set([...entries, ...SYSTEM_BIN])], dropped: [...dropped.values()] };
+  return { entries: [...new Set([...entries, ...SYSTEM_BIN])], dropped: [...dropped.values()].map((entry) => ({ ...entry, tools: entry.tools.filter(Boolean) })) };
 }
 // What the service PATH left out, for setup to say. Nothing when the PATH came
 // from a saved record or --service-inherit and already names the directory.
 function servicePathNotes(py, definition) {
   const named = definition.environment.PATH.split(path.delimiter);
   return servicePathEntries(py, { platform: definition.platform }).dropped.filter(({ dir }) => !named.includes(dir)).map(({ dir, problem, tools }) =>
-    `service PATH leaves out ${dir}${tools.length ? ` (where ${tools.join(", ")} resolved)` : ""}: ${problem.path} ${problem.why}. ` +
+    `service PATH leaves out ${dir}${tools.length ? ` (${tools.join(", ")} there)` : ""}: ${problem.path} ${problem.why}. ` +
     "Install your own copy, or pass --service-inherit=PATH to give the service this shell's PATH.");
 }
 export function serviceDefinition(platform, py, device, options = {}) {

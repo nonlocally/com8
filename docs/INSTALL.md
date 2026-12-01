@@ -359,18 +359,27 @@ installs a managed one:
 
 The service runs the installed release with an explicit environment: your home,
 the state directory, the device name, and a PATH that setup builds from where it
-found the daemon's programs. The selected Python comes first. Then come the
-directories where `node`, `tmux`, `bash`, `claude` and `codex` resolve on your
-PATH, including a version manager's shims or wrappers. Then come the shared
-package directories (`/opt/homebrew/bin` and `/usr/local/bin` on macOS,
-`/usr/local/bin` on Linux), and last `/usr/bin:/bin:/usr/sbin:/sbin`. Setup
-leaves out, and names, any folder or program that another account could change.
-That is one that belongs to another account, sits inside a folder that does, or
-can be written by other accounts. Setup follows links to where they lead before
-it checks. A group whose members can already act as root (`wheel`, `admin`,
-`sudo`) does not count as another account, nor does your own private group, so
-Homebrew's `admin`-writable `bin` folder is yours. The usual case left out is the
-console owner's Homebrew on a shared Mac.
+found the daemon's programs. It takes the folders on your PATH where it found
+`python3`, `node`, `tmux`, `bash`, `claude` and `codex`, including a version
+manager's shims or wrappers. They keep the order they have on your PATH, so the
+service finds each program where setup found it. A Python named by
+`COM8_PYTHON` outside your PATH comes after them. Then come the shared package
+folders (`/opt/homebrew/bin` and `/usr/local/bin` on macOS, `/usr/local/bin` on
+Linux), and last whichever of `/usr/bin:/bin:/usr/sbin:/sbin` are not already
+named.
+
+Setup leaves out, and names, any folder or program that another account could
+change. That is one that belongs to another account, sits inside a folder that
+does, or can be written by other accounts. Setup follows links to where they
+lead before it checks. A group whose members can already act as root (`wheel`,
+`admin`, `sudo`) does not count as another account, nor does your own private
+group, so Homebrew's `admin`-writable `bin` folder is yours. A folder that holds
+such a program is left out whole, so no copy of it can come first. The usual
+case is the console owner's Homebrew on a shared Mac. The service's Python is
+the first `python3` on your PATH that no other account can change. If the only
+one is another account's, setup does not install the service: install your own
+Python 3.9 or later, or set `COM8_PYTHON` to that Python to accept it. Its
+folder still stays off the service PATH.
 Use `--service-inherit=PATH` to give the service your current PATH instead. The
 first installation saves the PATH, and later setups reuse it, so an unchanged
 service is not rewritten. A service installed by an earlier release keeps the

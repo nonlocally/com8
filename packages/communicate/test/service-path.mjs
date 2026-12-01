@@ -72,9 +72,64 @@ test("the account check, on real folders: other owners, folders others can write
 test("a tool in a folder other accounts can write stays off the service PATH, and setup names it", () => {
   const s = scratch();
   try {
-    const open = s.dir("open", 0o777), tmux = s.tool(open, "tmux");
-    const result = lifecycle.servicePathEntries("/usr/bin/python3", { platform: "linux", resolve: (tool) => tool === "tmux" ? tmux : null });
+    const open = s.dir("open", 0o777); s.tool(open, "tmux");
+    const result = lifecycle.servicePathEntries("/usr/bin/python3", { platform: "linux", searchPath: [open] });
     assert(!result.entries.includes(open), "the service PATH names a folder anyone can write");
     assert.deepEqual(result.dropped.map((d) => [d.dir, d.tools]), [[open, ["tmux"]]]);
+  } finally { s.done(); }
+});
+
+// A stand-in python3 that passes setup's version probe, in a folder of its own.
+const fakePython = (s, folder) => s.tool(folder, "python3");
+
+test("setup's Python: the first one no other account can change; with only such a copy it refuses unless COM8_PYTHON names it", () => {
+  const s = scratch();
+  const priorChoice = process.env.COM8_PYTHON;
+  delete process.env.COM8_PYTHON;
+  try {
+    // A folder other accounts can write stands in for the console owner's Homebrew.
+    const open = s.dir("open", 0o777), own = s.dir("own");
+    const theirs = fakePython(s, open), mine = fakePython(s, own);
+    assert.equal(withPath([open, own], () => lifecycle.python()), mine, "another account's python3 was chosen ahead of this account's own");
+    assert.throws(() => withPath([open], () => lifecycle.python()), (error) =>
+      error.message.includes(theirs) && error.message.includes(`COM8_PYTHON=${theirs}`) && /other accounts can change it/.test(error.message));
+    // Named explicitly, it is used; its folder still stays off the service PATH, and setup says so.
+    process.env.COM8_PYTHON = theirs;
+    assert.equal(withPath([open], () => lifecycle.python()), theirs);
+    const composed = lifecycle.servicePathEntries(theirs, { platform: "linux", searchPath: [open] });
+    assert(!composed.entries.includes(open), "the explicit Python's folder put another account's programs on the service PATH");
+    assert.deepEqual(composed.dropped.map((d) => [d.dir, d.tools]), [[open, ["python3"]]]);
+  } finally {
+    if (priorChoice === undefined) delete process.env.COM8_PYTHON; else process.env.COM8_PYTHON = priorChoice;
+    s.done();
+  }
+});
+
+test("service PATH order: folders keep their place on setup's PATH, so each program is the one setup found", () => {
+  const s = scratch();
+  try {
+    // setup's PATH: a version manager (node, claude), a package manager (tmux, codex), then a system-like folder
+    // with python3 and older node and tmux. Python's folder must not come first and shadow the others.
+    const mise = s.dir("mise"), brew = s.dir("brew"), sys = s.dir("sys");
+    s.tool(mise, "node"); s.tool(mise, "claude"); s.tool(brew, "tmux"); s.tool(brew, "codex");
+    const py = fakePython(s, sys); s.tool(sys, "node"); s.tool(sys, "tmux"); s.tool(sys, "bash");
+    const searchPath = [mise, brew, sys];
+    const { entries } = lifecycle.servicePathEntries(py, { platform: "linux", searchPath });
+    assert.deepEqual(entries.slice(0, 3), [mise, brew, sys]);
+    const first = (tool) => entries.map((dir) => path.join(dir, tool)).find((file) => fs.existsSync(file));
+    for (const tool of ["node", "claude", "tmux", "codex", "bash", "python3"])
+      assert.equal(first(tool), searchPath.map((dir) => path.join(dir, tool)).find((file) => fs.existsSync(file)), `the service finds a different ${tool}`);
+    // A folder holding a program another account could change is left out whole, even if it also holds a good one.
+    const open = s.dir("open", 0o777); s.tool(open, "tmux");
+    const mixed = s.dir("mixed"); s.tool(mixed, "node"); fs.symlinkSync(path.join(open, "tmux"), path.join(mixed, "tmux"));
+    const left = lifecycle.servicePathEntries(py, { platform: "linux", searchPath: [mixed, mise, brew, sys] });
+    assert(!left.entries.includes(mixed));
+    assert.equal(left.entries[0], mise, "node no longer comes from the next folder that has it");
+    assert.deepEqual(left.dropped.map((d) => [d.dir, d.tools]), [[mixed, ["tmux"]]]);
+    // A relative PATH entry is never written into a service; the same input gives the same output.
+    assert.deepEqual(lifecycle.servicePathEntries(py, { platform: "linux", searchPath: ["bin", ...searchPath] }).entries, entries);
+    for (const platform of ["darwin", "linux"])
+      assert.equal(lifecycle.serviceDefinition(platform, py, "fixture").environment.PATH, lifecycle.servicePathEntries(py, { platform }).entries.join(path.delimiter),
+        `${platform} service PATH is not the composed one`);
   } finally { s.done(); }
 });
