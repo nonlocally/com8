@@ -640,3 +640,23 @@ test("com8 X, com8 daemon X, communicate com8 X and com8 native com8 X answer he
     fs.rmSync(short, { recursive: true, force: true });
   }
 });
+
+test("native commands answer -h and --help and act on nothing", () => {
+  const box = sandbox();
+  const com8Bin = path.join(repo, "bin/com8"), communicate = path.join(repo, "bin/communicate");
+  // A wake record that `down` would tear down.
+  const wake = path.join(box.env.COMM_STATE, "wakes/fakewake");
+  fs.mkdirSync(wake, { recursive: true });
+  fs.writeFileSync(path.join(wake, "meta"), "name=fakewake\n");
+  for (const [entry, args] of [[com8Bin, ["native", "down", "--help"]], [communicate, ["down", "-h"]],
+    [communicate, ["send", "some-peer", "--help"]], [communicate, ["route", "some-agent", "hello", "-h"]],
+    [communicate, ["wake", "fakewake", "--every", "60", "--help"]], [communicate, ["codex", "queue", "some-device", "some-session", "--help"]],
+    [communicate, ["claude", "bridge", "some-device", "--help"]], [communicate, ["ask", "some-agent", "--help"]]]) {
+    const { stdout, stderr } = box.run(args, { entry });
+    assert(stdout.includes("Nothing was run"), `${path.basename(entry)} ${args.join(" ")} did not answer with help\n${stdout}${stderr}`);
+  }
+  assert(fs.existsSync(path.join(wake, "meta")), "a help request tore down a wake");
+  assert.deepEqual([...box.calls("codex"), ...box.calls("claude")], [], "a help request ran a client CLI");
+  // bus parses its own help.
+  assert.match(box.run(["bus", "--help"], { entry: communicate }).stdout, /usage:/i);
+});

@@ -174,8 +174,27 @@ cmd_codex() {
   esac
 }
 
+# -h or --help before a literal `--` asks for help: answer it and run nothing.
+# Several verbs act on whatever follows them: down tears everything down, and
+# send, route, ask and codex queue deliver their text. bus parses its own help,
+# and com8 answers it in com8_cmd.
+native_wants_help() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --) return 1 ;;
+      -h|--help) return 0 ;;
+    esac
+  done
+  return 1
+}
+
 main() {
   local cmd="${1:-}"; shift || true
+  case "$cmd" in
+    bus|com8|''|-h|--help|help|__*) ;;
+    *) if native_wants_help "$@"; then usage; printf 'Nothing was run.\n'; return 0; fi ;;
+  esac
   case "$cmd" in
     bus)     COMM_STATE="$COMM_STATE" python3 "$COMM_HOME/lib/bus.py" "$@";;
     link)    cmd_link "$@";;
