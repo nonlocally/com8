@@ -821,83 +821,112 @@ export async function runRollback(argv = []) {
 
 export async function runDoctor(argv = []) {
   if (wantsHelp(argv)) return printHelp("doctor");
+  // Doctor is a diagnosis. A check that fails is one row that says why, and every other check still runs.
   const rows = [];
-  const cur = currentLink();
-  const payloadOk = existsSync(cur) && existsSync(path.join(cur, "vendor", "bin", "communicate"));
-  const ver = payloadOk && existsSync(path.join(cur, "vendor", "VERSION")) ? readFileSync(path.join(cur, "vendor", "VERSION"), "utf8").trim() : "-";
-  rows.push(["invoked package", pkgDir]);
-  rows.push(["selected CLI", communicateCli]);
-  rows.push(["package version", pkg.version]);
-  rows.push(["payload", payloadOk ? `ok (${ver} at ${realpathSync(cur)})` : "MISSING — run setup"]);
-  rows.push(["runtime state", stateRoot()]);
-  const bus = inspectBus();
-  rows.push(["bus connection", busSummary(bus)]);
-  if (bus.user) rows.push(["bus account", bus.user]);
-  if (bus.device) rows.push(["bus device", bus.device]);
-  if (bus.deviceId) rows.push(["bus device ID", bus.deviceId]);
-  if (bus.configured) rows.push(["bus worker", bus.workerRecent ? "recent heartbeat (not proof of model activity)" : "no recent heartbeat; registration starts its worker"]);
-  const lock = installLockStatus();
-  rows.push(["installation lock", lock ? `${lock.path}: pid=${lock.pid ?? "unknown"}, ${lock.status}, started=${lock.started || "unrecorded"}` : "none"]);
-  if (lock) rows.push(["lock recovery", lock.recovery]);
-  rows.push(["Claude configuration", path.dirname(settingsPath())]);
-  rows.push(["Codex configuration", codexHome()]);
-  const legacyPointer = path.join(dataRoot(), "repo-path");
-  if (existsSync(legacyPointer)) rows.push(["legacy checkout pointer", readFileSync(legacyPointer, "utf8").trim()]);
-  for (const command of ["com8", "communicate"]) {
-    const resolved = executable(command);
-    rows.push([`${command} on PATH`, resolved ? `${resolved} -> ${realpathSync(resolved)}` : "not on PATH"]);
+  let failed = false;
+  const check = async (label, inspect) => {
+    try { for (const row of (await inspect()) || []) rows.push(row); }
+    catch (error) { failed = true; rows.push([label, `FAILED: ${String(error?.message ?? error).replace(/\s+/g, " ").trim()}`]); }
+  };
+  try {
+    const cur = currentLink();
+    let payloadOk = false;
+    rows.push(["invoked package", pkgDir]);
+    rows.push(["selected CLI", communicateCli]);
+    rows.push(["package version", pkg.version]);
+    await check("payload", () => {
+      payloadOk = existsSync(cur) && existsSync(path.join(cur, "vendor", "bin", "communicate"));
+      const ver = payloadOk && existsSync(path.join(cur, "vendor", "VERSION")) ? readFileSync(path.join(cur, "vendor", "VERSION"), "utf8").trim() : "-";
+      return [["payload", payloadOk ? `ok (${ver} at ${realpathSync(cur)})` : "MISSING — run setup"]];
+    });
+    rows.push(["runtime state", stateRoot()]);
+    await check("bus connection", () => {
+      const bus = inspectBus();
+      const found = [["bus connection", busSummary(bus)]];
+      if (bus.user) found.push(["bus account", bus.user]);
+      if (bus.device) found.push(["bus device", bus.device]);
+      if (bus.deviceId) found.push(["bus device ID", bus.deviceId]);
+      if (bus.configured) found.push(["bus worker", bus.workerRecent ? "recent heartbeat (not proof of model activity)" : "no recent heartbeat; registration starts its worker"]);
+      return found;
+    });
+    await check("installation lock", () => {
+      const lock = installLockStatus();
+      return [["installation lock", lock ? `${lock.path}: pid=${lock.pid ?? "unknown"}, ${lock.status}, started=${lock.started || "unrecorded"}` : "none"],
+        ...(lock ? [["lock recovery", lock.recovery]] : [])];
+    });
+    rows.push(["Claude configuration", path.dirname(settingsPath())]);
+    rows.push(["Codex configuration", codexHome()]);
+    await check("legacy checkout pointer", () => {
+      const legacyPointer = path.join(dataRoot(), "repo-path");
+      return existsSync(legacyPointer) ? [["legacy checkout pointer", readFileSync(legacyPointer, "utf8").trim()]] : [];
+    });
+    for (const command of ["com8", "communicate"]) await check(`${command} on PATH`, () => {
+      const resolved = executable(command);
+      return [[`${command} on PATH`, resolved ? `${resolved} -> ${realpathSync(resolved)}` : "not on PATH"]];
+    });
+    if (payloadOk) await check("source commit", () => {
+      const manifest = readJson(path.join(cur, "vendor/release.json"));
+      return [["source commit", `${manifest.source?.commit || "unknown"}${manifest.source?.dirty ? " (modified checkout)" : ""}`],
+        ["installed MCP", path.join(cur, "src/cli.mjs")], ["installed daemon", path.join(cur, "vendor/lib/com8.py")]];
+    });
+    await check("Claude settings", () => {
+      const s = readSettings();
+      return [["claude marketplace", s.extraKnownMarketplaces?.[MARKET_ID]?.source?.path || "not registered"],
+        ["claude plugin enabled", s.enabledPlugins?.[PLUGIN_ID] ? "ok" : "not enabled"]];
+    });
+    await check("codex plugin", () => {
+      if (!hasCodex()) return [["codex plugin", "codex CLI not found"]];
+      const found = [["Codex CLI version", clientExec("codex", ["--version"]).stdout.trim()]];
+      try {
+        const state = codexPlugin();
+        found.push(["codex plugin", !state.installed ? "not installed" : state.enabled ? "installed and enabled" : "installed but disabled"]);
+      } catch { found.push(["codex plugin", "unknown (installed/enabled inspection unsupported or failed)"]); }
+      found.push(["codex marketplace", codexMarketplace()?.root || "not registered/unknown"]);
+      return found;
+    });
+    await check("antigravity plugin", () => {
+      const agyRecord = readJson(ledgerPath()).clients?.antigravity;
+      return executable("agy") || agyRecord ? [["antigravity plugin", antigravityStatus(agyRecord)]] : [];
+    });
+    await check("Claude cached version", () => {
+      if (!executable("claude")) return [];
+      const r = spawnSync("claude", ["plugin", "list", "--json"], { encoding: "utf8", timeout: 10000 });
+      try { return [["Claude cached version", JSON.parse(r.stdout).find((p) => p.id === PLUGIN_ID)?.version || "not installed"]]; } catch { return []; }
+    });
+    let daemon = null;
+    await check("running daemon", async () => {
+      daemon = await daemonRequest();
+      const found = [["running daemon", daemon?.ok ? `pid=${daemon.self?.pid} kernel=${daemon.self?.version} release=${daemon.self?.release || "unreported"} state=${daemon.self?.state_root}` : "not running (not started by doctor)"]];
+      if (daemon?.self?.source_file) found.push(["daemon loaded source", daemon.self.source_file]);
+      if (daemon?.self?.source_commit) found.push(["daemon loaded commit", daemon.self.source_commit]);
+      if (daemon?.self?.user?.handle) found.push(["user claimed", `@${daemon.self.user.handle}`]);
+      if (payloadOk && daemon?.ok) {
+        const kernel = path.join(cur, "vendor/lib/com8.py");
+        if (existsSync(kernel)) found.push(["daemon release parity", daemon.self.source_file === realpathSync(kernel) ? "current" : "different/unreported source; restart explicitly with com8 setup --service"]);
+        else found.push(["daemon release parity", "legacy communication payload has no durable kernel"]);
+      }
+      return found;
+    });
+    await check("orphaned legacy state", () => {
+      const orphan = path.join(process.env.XDG_STATE_HOME || path.join(home(), ".local/state"), "com8");
+      if (path.resolve(orphan) === path.join(path.resolve(stateRoot()), "com8") || !existsSync(path.join(orphan, "mail"))) return [];
+      failed = true;
+      return [["orphaned legacy state", `${orphan} contains mail; inspect before migration or removal`]];
+    });
+    if (daemon?.self?.pid) await check("daemon executable", () => {
+      const r = spawnSync("ps", ["-p", String(daemon.self.pid), "-o", "command="], { encoding: "utf8", timeout: 5000 });
+      return [["daemon executable", r.status === 0 ? r.stdout.trim() : "process unavailable"]];
+    });
+    await check("installation record", () => {
+      const ledger = readJson(ledgerPath());
+      return [...(ledger.integration ? [["client projection", `${ledger.integration.pluginVersion} at ${ledger.integration.root}`],
+        ["MCP runtime paths", JSON.stringify(ledger.integration.environment)]] : []),
+      ["managed service", ledger.service?.path || "none installed by this setup"]];
+    });
+    for (const bin of ["bash", "python3", "node", "tmux", "ssh", "gh", "tailscale"]) rows.push([bin, executable(bin) || "unavailable (capability requires it)"]);
+    rows.push(["client activation", "start fresh client sessions to load refreshed integrations; cached files do not prove a running client loaded them"]);
+  } finally {
+    for (const [k, v] of rows) console.log(`  ${k.padEnd(24)} ${v}`);
+    if (failed) process.exitCode = 1;
   }
-  if (payloadOk) {
-    const manifest = readJson(path.join(cur, "vendor/release.json"));
-    rows.push(["source commit", `${manifest.source?.commit || "unknown"}${manifest.source?.dirty ? " (modified checkout)" : ""}`]);
-    rows.push(["installed MCP", path.join(cur, "src/cli.mjs")]);
-    rows.push(["installed daemon", path.join(cur, "vendor/lib/com8.py")]);
-  }
-  const s = readSettings();
-  rows.push(["claude marketplace", s.extraKnownMarketplaces?.[MARKET_ID]?.source?.path || "not registered"]);
-  rows.push(["claude plugin enabled", s.enabledPlugins?.[PLUGIN_ID] ? "ok" : "not enabled"]);
-  if (hasCodex()) {
-    rows.push(["Codex CLI version", clientExec("codex", ["--version"]).stdout.trim()]);
-    try {
-      const state = codexPlugin();
-      rows.push(["codex plugin", !state.installed ? "not installed" : state.enabled ? "installed and enabled" : "installed but disabled"]);
-    } catch { rows.push(["codex plugin", "unknown (installed/enabled inspection unsupported or failed)"]); }
-    rows.push(["codex marketplace", codexMarketplace()?.root || "not registered/unknown"]);
-  } else rows.push(["codex plugin", "codex CLI not found"]);
-  const agyRecord = readJson(ledgerPath()).clients?.antigravity;
-  if (executable("agy") || agyRecord) rows.push(["antigravity plugin", antigravityStatus(agyRecord)]);
-  if (executable("claude")) {
-    const r = spawnSync("claude", ["plugin", "list", "--json"], { encoding: "utf8", timeout: 10000 });
-    try { rows.push(["Claude cached version", JSON.parse(r.stdout).find((p) => p.id === PLUGIN_ID)?.version || "not installed"]); } catch {}
-  }
-  const daemon = await daemonRequest();
-  rows.push(["running daemon", daemon?.ok ? `pid=${daemon.self?.pid} kernel=${daemon.self?.version} release=${daemon.self?.release || "unreported"} state=${daemon.self?.state_root}` : "not running (not started by doctor)"]);
-  if (daemon?.self?.source_file) rows.push(["daemon loaded source", daemon.self.source_file]);
-  if (daemon?.self?.source_commit) rows.push(["daemon loaded commit", daemon.self.source_commit]);
-  if (daemon?.self?.user?.handle) rows.push(["user claimed", `@${daemon.self.user.handle}`]);
-  if (payloadOk && daemon?.ok) {
-    const kernel = path.join(cur, "vendor/lib/com8.py");
-    if (existsSync(kernel)) {
-      const expected = realpathSync(kernel);
-      rows.push(["daemon release parity", daemon.self.source_file === expected ? "current" : "different/unreported source; restart explicitly with com8 setup --service"]);
-    } else rows.push(["daemon release parity", "legacy communication payload has no durable kernel"]);
-  }
-  const orphan = path.join(process.env.XDG_STATE_HOME || path.join(home(), ".local/state"), "com8");
-  if (path.resolve(orphan) !== path.join(path.resolve(stateRoot()), "com8") && existsSync(path.join(orphan, "mail"))) {
-    rows.push(["orphaned legacy state", `${orphan} contains mail; inspect before migration or removal`]);
-    process.exitCode = 1;
-  }
-  if (daemon?.self?.pid) {
-    const r = spawnSync("ps", ["-p", String(daemon.self.pid), "-o", "command="], { encoding: "utf8", timeout: 5000 });
-    rows.push(["daemon executable", r.status === 0 ? r.stdout.trim() : "process unavailable"]);
-  }
-  const ledger = readJson(ledgerPath());
-  if (ledger.integration) {
-    rows.push(["client projection", `${ledger.integration.pluginVersion} at ${ledger.integration.root}`]);
-    rows.push(["MCP runtime paths", JSON.stringify(ledger.integration.environment)]);
-  }
-  rows.push(["managed service", ledger.service?.path || "none installed by this setup"]);
-  for (const bin of ["bash", "python3", "node", "tmux", "ssh", "gh", "tailscale"]) rows.push([bin, executable(bin) || "unavailable (capability requires it)"]);
-  rows.push(["client activation", "start fresh client sessions to load refreshed integrations; cached files do not prove a running client loaded them"]);
-  for (const [k, v] of rows) console.log(`  ${k.padEnd(24)} ${v}`);
 }

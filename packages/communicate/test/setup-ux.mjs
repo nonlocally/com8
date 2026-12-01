@@ -135,3 +135,21 @@ test("daemon commands answer -h and --help without running", () => {
     if (fs.existsSync(pidFile)) try { process.kill(Number(fs.readFileSync(pidFile, "utf8").trim()), "SIGTERM"); } catch {}
   }
 });
+
+// ---- Doctor reports a failing check as one row and goes on ----
+
+for (const [name, prepare] of [
+  ["unparsable Claude settings", (box) => fs.writeFileSync(box.settings, "{ not json")],
+  ["a Claude settings link setup refuses", (box) => fs.symlinkSync(path.join(box.home, "missing-dotfiles/settings.json"), box.settings)],
+]) {
+  test(`doctor reports ${name} as one failing row and prints every other row`, () => {
+    const box = sandbox();
+    prepare(box);
+    const { status, stdout, stderr } = box.run(["doctor"], { ok: null });
+    assert.equal(status, 1, `doctor should exit 1 when a check fails\n${stdout}${stderr}`);
+    assert.match(stdout, /^ {2}Claude settings +FAILED: /m, `no failing Claude settings row\n${stdout}`);
+    for (const label of ["invoked package", "payload", "bus connection", "running daemon", "managed service", "node", "client activation"])
+      assert.match(stdout, new RegExp(`^ {2}${label} `, "m"), `doctor stopped before its ${label} row\n${stdout}`);
+    assert.equal(stderr, "", `doctor printed an error instead of a row\n${stderr}`);
+  });
+}

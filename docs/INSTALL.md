@@ -209,6 +209,8 @@ registration and the cached plugin version, the managed service, and optional
 dependencies. It also reports the selected bus, enrollment and reachability,
 including saved connections that are offline. It never starts a daemon and never
 prints credentials. A bus worker heartbeat does not prove a model is running.
+A check that cannot complete is one `FAILED` row that says why; doctor still
+prints every other row, then exits 1.
 
 ## Clients
 
