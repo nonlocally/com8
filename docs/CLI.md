@@ -6,7 +6,7 @@ a substitute agent or target another route silently.
 
 | Operation | Meaning |
 |---|---|
-| `com8 claim NAME` | Persistent identity with saved messages; no model launch implied. |
+| `com8 claim NAME` | Persistent identity with saved messages; no model launch implied. Binds no session (see below). |
 | `com8 spawn NAME --cli claude --cwd DIR` | Start and bind an execution. |
 | `com8 spawn NAME --cli codex --model-connection CONNECTION` | Start the client using an explicitly selected model connection (v0.5). |
 | `com8 model list --json` | Inspect configured model connections without exposing keys. |
@@ -56,7 +56,30 @@ qualification limits. These commands require release 0.5 or later
 - **Replied:** a response correlated to the request arrived.
 
 A session with a socket has its mail pushed, and the identity's read cursor moves
-when the socket accepts it. An agent without one pulls: `com8 wait NAME --unread`
+when the socket accepts it. A Claude Code session is pushed a name's mail when it
+carries the name natively (its `/rename` name, which `com8 adopt NAME --pane %ID`
+also sets) or when it claimed the name for itself with the `com8_claim` MCP tool:
+that claim binds the name to the session that runs the tool's server, with no
+rename. The tool runs `com8 claim NAME --mcp-session PID` with its server's parent
+as PID; the command checks that PID is one of its own parent processes, and the
+daemon binds only a live session whose record Claude Code wrote. A `com8 claim`
+typed in a shell binds nothing, also in a Claude Code session's Bash tool, and so
+do the claims that spawn, ask and arriving mail make. A live session that carries
+the name natively is pushed first. A name that another live session already
+receives is refused to a second session; it may have the name once the first
+releases it or ends. The binding ends when the name is released or moves to
+another device, when a seat is bound to it (spawn binds one), and when the
+session's process ends; while that process shows another conversation (`/clear`,
+`/resume`) the binding is set aside, and it holds again if that conversation
+returns. `com8 status --json` shows it as the identity's `bound_session`.
+Under Codex or Antigravity the tool binds nothing and says so.
+
+A reply that a waiting `com8 ask` returned is kept in the asker's inbox but is not
+pushed to the asker's session as well. A delivered ask ends with how to answer:
+`communicate com8 reply TOKEN "<answer>" --from NAME`, and the `com8_reply` MCP
+tool with its arguments `token`, `from` and `message`.
+
+An agent without a socket pulls: `com8 wait NAME --unread`
 hands over the mail the identity has not been given yet, or waits for the next
 message. A plain `com8 wait` returns only mail that arrives after it starts and
 moves nothing.
@@ -141,9 +164,9 @@ older mail.
 
 The daemon refuses a pull for a name not claimed on this device as a local
 identity (a proxy included), for a boxed identity, for one whose seat has the
-keyboard relay on, and for a name whose session record names a running process
-with a socket file: their mail goes elsewhere. The check is repeated while a pull
-waits and ends it. A name whose session is down for a moment is not refused, and
+keyboard relay on, for a name whose session record names a running process
+with a socket file, and for a name bound to a live session by its `com8_claim`:
+their mail goes elsewhere. The check is repeated while a pull waits and ends it. A name whose session is down for a moment is not refused, and
 the mail held for that session can be pulled in the gap.
 
 One caller at a time pulls for a name. A second caller is refused: at once when

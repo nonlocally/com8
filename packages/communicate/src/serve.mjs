@@ -61,6 +61,10 @@ const runPull = (args, timeoutMs, signal) => new Promise((resolve, reject) => {
 // The names claimed through this server. A pull is only for those: a model must not be able to take another
 // identity's mail by naming it.
 const claimedHere = new Set();
+// com8_claim is a claim by the session that runs this server, for itself: the CLI is told this server's parent, checks
+// that it is one of its own parents, and the daemon binds the name to it only when it is a live Claude Code session.
+// No other tool, and no claim typed in a shell, says this.
+const claimingSession = () => (process.ppid > 1 ? ["--mcp-session", String(process.ppid)] : []);
 const waitRefusal = (a) => {
   if (!a.unread && (a.timeout ?? 60) > 600) return "A plain wait lasts at most 600 seconds. Only a pull of unread mail (unread: true) may last longer, up to 86400.";
   if (a.unread && !claimedHere.has(a.name)) return `com8_wait with unread takes mail, so it is only for an identity this session has claimed. If ${a.name} is your own name, call com8_claim for it first. Pulling another identity's mail makes that agent miss it; com8_inbox reads any inbox and takes nothing.`;
@@ -118,7 +122,7 @@ const TOOLS = [
   { name: "com8_status", desc: "Inspect the durable daemon, identities and measured execution state. Does not start it.", schema: {}, argv: () => ["com8", "status", "--json"] },
   { name: "com8_start", desc: "Start the existing local durable COM8 daemon when requested. Does not enroll a remote device or spawn an agent.", schema: {}, argv: () => ["com8", "start"] },
   { name: "com8_agents", desc: "List durable identities, messages and current execution bindings; separate from native sessions and bus registrations.", schema: {}, argv: () => ["com8", "agents", "--json"] },
-  { name: "com8_claim", desc: "Create a persistent identity that can receive messages without starting an agent. Existing claims are retained.", schema: { name: identityName, cwd: z.string().optional() }, argv: (a) => ["com8", "claim", a.name, ...(a.cwd ? ["--cwd", a.cwd] : [])], result: (out, a) => { claimedHere.add(a.name); return out; } },
+  { name: "com8_claim", desc: "Claim a persistent identity as this session's own name; it receives messages without starting an agent. In a Claude Code session, messages to the name are then pushed into this session and wake it when idle, with no /rename or adopt; the binding lasts while this session runs, and ends when the name is released. Elsewhere its mail waits for com8_wait with unread. For a worker's name, use com8_spawn instead. Existing claims are retained; a name that another live session already receives is refused.", schema: { name: identityName, cwd: z.string().optional() }, argv: (a) => ["com8", "claim", a.name, ...(a.cwd ? ["--cwd", a.cwd] : []), ...claimingSession()], result: (out, a) => { claimedHere.add(a.name); return out; } },
   { name: "com8_release", desc: "Release a durable identity's active claim. This is not execution termination or deletion of its saved messages.", schema: { name: identityName }, argv: (a) => ["com8", "release", a.name], result: (out, a) => { claimedHere.delete(a.name); return out; } },
   { name: "com8_send", desc: "Store and route a message to a durable identity (optionally name@device). A successful route is not an agent answer.", schema: { target: z.string(), message: z.string(), from: identityName }, argv: (a) => ["com8", "send", a.target, "--from", a.from, "--", a.message] },
   { name: "com8_ask", desc: "Send to a durable identity and wait for a reply. Prefer the supplied explicit token; the legacy natural-reply fallback remains best-effort.", schema: { target: z.string(), message: z.string(), from: identityName, timeout: seconds.optional() }, argv: (a) => ["com8", "ask", a.target, "--from", a.from, "--timeout", String(a.timeout ?? 90), "--json", "--", a.message], timeoutMs: (a) => ((a.timeout ?? 90) + 30) * 1000 },

@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""A Claude Code session that claims a name for itself through its own COM8 MCP server is pushed that name's mail.
+
+com8_claim runs `com8 claim NAME --mcp-session PID`, PID being its server's parent: the session. The daemon binds the
+name to that session, and pushes the name's mail into it as it pushes a session that carries the name natively, with
+no /rename and no adopt. A claim from a shell binds nothing, not even one in the session's own Bash tool.
+
+Every test has a real isolated daemon and stand-in sessions: processes that write a session record as Claude Code does
+(`<sessions>/<pid>.json`), listen on its messaging socket and keep each message they are pushed, and run the claim as
+their own child, as the session's MCP server does. No model, no tmux and no network. Tests named on the command line
+(ClaimSessionTest.test_...) are the only ones run.
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+COMM = str(ROOT / "bin/communicate")
+
+# A stand-in Claude Code session. It writes its record, keeps every message pushed to its socket in its box file (one
+# JSON line each), and takes one JSON command per line on stdin, answering each with one JSON line on stdout.
+SESSION = r'''
+import json, os, socket, subprocess, sys, threading, time
+sessions, sock_path, box, comm, name, session_id, version = sys.argv[1:8]
+record_path = os.path.join(sessions, "%d.json" % os.getpid())
+record = {"pid": os.getpid(), "sessionId": session_id, "cwd": "/", "startedAt": int(time.time() * 1000),
+          "procStart": "fixture %d" % os.getpid(), "version": version, "peerProtocol": 1, "kind": "interactive",
+          "entrypoint": "cli", "messagingSocketPath": sock_path, "status": "idle"}
+if name != "-":
+    record["name"] = name
+def write_record():
+    with open(record_path + ".tmp", "w") as f:
+        json.dump(record, f)
+    os.replace(record_path + ".tmp", record_path)
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(sock_path)
+server.listen(16)
+def take(conn):
+    conn.settimeout(2)
+    data = b""
+    try:
+        while b"\n" not in data:
+            part = conn.recv(65536)
+            if not part:
+                break
+            data += part
+    except OSError:
+        pass
+    conn.close()
+    line = data.split(b"\n", 1)[0].strip()
+    if line:
+        with open(box, "a") as f:
+            f.write(line.decode() + "\n")
+def serve():
+    while True:
+        try:
+            conn, _ = server.accept()
+        except OSError:
+            return
+        threading.Thread(target=take, args=(conn,), daemon=True).start()
+threading.Thread(target=serve, daemon=True).start()
+if session_id != "-":
+    write_record()
+print(json.dumps({"pid": os.getpid()}), flush=True)
+for line in sys.stdin:
+    cmd = json.loads(line)
+    if cmd["do"] == "run":
+        # As this session's MCP server or its Bash tool would run a command: as a child of this process.
+        proc = subprocess.run(cmd["argv"], capture_output=True, text=True, timeout=60)
+        print(json.dumps({"rc": proc.returncode, "out": proc.stdout, "err": proc.stderr}), flush=True)
+    elif cmd["do"] == "record":
+        record.update(cmd["changes"])
+        write_record()
+        print(json.dumps({"ok": True}), flush=True)
+    elif cmd["do"] == "exit":
+        if not cmd.get("keep_record"):
+            os.unlink(record_path)  # Claude Code removes its record as it exits; a crash leaves it behind
+        print(json.dumps({"ok": True}), flush=True)
+        os._exit(0)
+'''
+
+
+class Session:
+    """One stand-in session process and the file of what it was pushed."""
+
+    def __init__(self, test, label, name=None, session_id="conversation-1", record=True, version="2.1.0"):
+        self.test = test
+        self.box = test.temp / ("box-%s.jsonl" % label)
+        self.sock = test.temp / "socks" / ("session-%s.sock" % label)
+        self.proc = subprocess.Popen(
+            [sys.executable, str(test.temp / "session.py"), str(test.temp / "sessions"), str(self.sock),
+             str(self.box), COMM, name or "-", session_id if record else "-", version],
+            env=test.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        test.addCleanup(self.close)
+        self.pid = json.loads(self.proc.stdout.readline())["pid"]
+
+    def ask(self, **cmd):
+        self.proc.stdin.write(json.dumps(cmd) + "\n")
+        self.proc.stdin.flush()
+        return json.loads(self.proc.stdout.readline())
+
+    def claim_through_mcp(self, name):
+        """What com8_claim runs in this session's MCP server: the server's parent is this session."""
+        return self.ask(do="run", argv=[COMM, "com8", "claim", name, "--mcp-session", str(self.pid)])
+
+    def claim_in_shell(self, name):
+        """`com8 claim` typed in this session's Bash tool: a shell that is this session's child."""
+        return self.ask(do="run", argv=["bash", "-c", '"$0" com8 claim "$1"', COMM, name])
+
+    def rewrite_record(self, **changes):
+        self.ask(do="record", changes=changes)
+
+    def exit(self, keep_record=False):
+        self.ask(do="exit", keep_record=keep_record)
+        self.proc.wait(10)
+
+    def texts(self):
+        """The texts of the messages this session was pushed."""
+        if not self.box.exists():
+            return []
+        return [json.loads(line)["message"]["content"] for line in self.box.read_text().splitlines()]
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()  # this test's own child, by its handle
+        self.proc.wait(10)
+        for stream in (self.proc.stdin, self.proc.stdout):
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+class ClaimSessionTest(unittest.TestCase):
+    def setUp(self):
+        # Unix socket paths are short, so the fixture sits directly under /tmp as the other durable suites do.
+        self.temp = Path(tempfile.mkdtemp(prefix="com8-bind-", dir="/tmp"))
+        # Nothing here reaches the real home: its own HOME, client settings, state, sessions and sockets.
+        home = self.temp / "home"
+        self.env = dict(os.environ, HOME=str(home), CLAUDE_CONFIG_DIR=str(home / ".claude"),
+                        COMMUNICATE_DATA=str(home / "data"), COMM_STATE=str(self.temp / "state"),
+                        COM8_SOCK_DIR=str(self.temp / "socks"), COM8_SESSIONS_DIR=str(self.temp / "sessions"),
+                        COM8_SELF="bindhost", COM8_TICK="1", COM8_TMUX_SOCKET="com8-bind-" + self.temp.name,
+                        PYTHONDONTWRITEBYTECODE="1")
+        for key in ("CLAUDE_CODE_MESSAGING_SOCKET", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_HOME",
+                    "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+            self.env.pop(key, None)
+        (home / ".claude").mkdir(parents=True)
+        (self.temp / "sessions").mkdir()
+        (self.temp / "session.py").write_text(SESSION)
+        # Run last to first: the daemon stops before its tmux server ends and before its folder goes.
+        self.addCleanup(shutil.rmtree, self.temp, ignore_errors=True)
+        self.addCleanup(self.end_tmux)
+        self.addCleanup(self.stop_daemon)
+        self.com8("start")
+        self.com8("claim", "writer")
+
+    def stop_daemon(self):
+        """Stop this fixture's own daemon, found by the pid it wrote, and do not return while it runs."""
+        try:
+            daemon = int((self.temp / "state/com8/daemon.pid").read_text().strip())
+        except (OSError, ValueError):
+            daemon = None
+        try:
+            subprocess.run([COMM, "com8", "stop"], env=self.env, capture_output=True, timeout=20)
+        except subprocess.TimeoutExpired:
+            pass
+        deadline = time.monotonic() + 15
+        while daemon:
+            try:
+                os.kill(daemon, 0)  # signal 0: is it still there?
+            except OSError:
+                break
+            if time.monotonic() > deadline:
+                try:
+                    os.kill(daemon, signal.SIGKILL)  # it did not stop when asked
+                except OSError:
+                    pass
+                break
+            time.sleep(0.05)
+
+    def end_tmux(self):
+        """End this test's own tmux server, if a spawn started one, and remove the socket file it leaves."""
+        name = self.env["COM8_TMUX_SOCKET"]
+        if shutil.which("tmux"):
+            subprocess.run(["tmux", "-L", name, "kill-server"], env=self.env, capture_output=True, timeout=10)
+        try:
+            os.unlink(os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", "tmux-%d" % os.getuid(), name))
+        except OSError:
+            pass  # no server was started
+
+    def run_com8(self, *args, timeout=60):
+        return subprocess.run([COMM, "com8", *args], env=self.env, capture_output=True, text=True, timeout=timeout)
+
+    def com8(self, *args, timeout=60):
+        proc = self.run_com8(*args, timeout=timeout)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        return proc.stdout
+
+    def send(self, to, text):
+        return self.com8("send", to, text, "--from", "writer")
+
+    def identity(self, name):
+        return json.loads(self.com8("status", "--json"))["identities"][name]
+
+    def saved(self, name):
+        return json.loads((self.temp / "state/com8/identities.json").read_text())[name]
+
+    def wait_for(self, condition, failure, seconds=15):
+        deadline = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, failure)
+            time.sleep(0.2)
+
+    def pushed(self, session, text, failure=None):
+        self.wait_for(lambda: any(text in t for t in session.texts()),
+                      failure or "%r was not pushed to the session" % text)
+
+    def never_pushed(self, session, text, seconds=3.5):
+        """Over several ticks of the daemon, `text` reaches `session` not even once."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            self.assertFalse(any(text in t for t in session.texts()), "%r was pushed to the session" % text)
+            time.sleep(0.2)
+
+    def undelivered(self, name):
+        return self.identity(name)["inbox"]["undelivered"]
+
+    def pull(self, name):
+        return json.loads(self.run_com8("wait", name, "--unread", "--timeout", "1", "--json").stdout)
+
+    # -- binding and pushing -------------------------------------------------------------------------------------
+
+    def test_a_claim_through_the_sessions_mcp_server_pushes_the_names_mail_into_it(self):
+        session = Session(self, "a", name="some-derived-title")
+        self.send("writer", "warm up")  # the daemon is serving
+        result = session.claim_through_mcp("alice")
+        self.assertEqual(result["rc"], 0, result)
+        self.assertIn("pushed into this Claude Code session (pid %d)" % session.pid, result["out"])
+        self.send("alice", "hello alice")
+        self.pushed(session, "hello alice")
+        self.assertEqual(self.undelivered("alice"), 0)
+        route = self.identity("alice")["route"]
+        self.assertEqual(route["state"], "live")
+        self.assertEqual(route["session"]["pid"], session.pid)
+        self.assertTrue(route["session"]["bound"])
+        self.assertEqual(self.identity("alice")["bound_session"]["state"], "live")
+        self.assertEqual(self.saved("alice")["session"]["pid"], session.pid)
+
+    def test_mail_that_waited_for_the_name_is_pushed_as_the_session_claims_it(self):
+        self.com8("claim", "alice")
+        self.send("alice", "sent before the session claimed it")
+        session = Session(self, "a")
+        self.never_pushed(session, "sent before", seconds=2.5)
+        self.assertEqual(session.claim_through_mcp("alice")["rc"], 0)
+        self.pushed(session, "sent before the session claimed it")
+
+    def test_a_session_without_a_native_name_is_pushed_the_names_mail(self):
+        session = Session(self, "a", name=None)
+        self.assertNotIn("name", json.loads((self.temp / "sessions" / ("%d.json" % session.pid)).read_text()))
+        self.assertEqual(session.claim_through_mcp("alice")["rc"], 0)
+        self.send("alice", "to an unnamed session")
+        self.pushed(session, "to an unnamed session")
+
+    def test_one_session_holds_two_names(self):
+        session = Session(self, "a")
+        self.assertEqual(session.claim_through_mcp("alice")["rc"], 0)
+        self.assertEqual(session.claim_through_mcp("bob")["rc"], 0)
+        self.send("alice", "for alice")
+        self.send("bob", "for bob")
+        self.pushed(session, "for alice")
+        self.pushed(session, "for bob")
+        self.assertEqual((self.undelivered("alice"), self.undelivered("bob")), (0, 0))
+
+    def test_claiming_again_in_the_same_session_changes_nothing(self):
+        session = Session(self, "a")
+        self.assertEqual(session.claim_through_mcp("alice")["rc"], 0)
+        bound_at = self.saved("alice")["session"]["bound_at"]
+        again = session.claim_through_mcp("alice")
+        self.assertEqual(again["rc"], 0, again)
+        self.assertIn("was already claimed", again["out"])
+        self.assertEqual(self.saved("alice")["session"]["bound_at"], bound_at)
+
+    def test_the_binding_lasts_through_a_daemon_restart(self):
+        session = Session(self, "a")
+        self.assertEqual(session.claim_through_mcp("alice")["rc"], 0)
+        self.stop_daemon()
+        self.com8("start")
+        self.send("alice", "after the restart")
+        self.pushed(session, "after the restart")
+
+    # -- what does not bind --------------------------------------------------------------------------------------
+
+    def test_a_claim_typed_in_the_sessions_shell_binds_nothing(self):
+        session = Session(self, "a")
+        result = session.claim_in_shell("alice")
+        self.assertEqual(result["rc"], 0, result)
+        self.assertIsNone(self.saved("alice").get("session"))
+        # The same session's claim through its MCP server does bind: this session can be pushed to.
+        self.assertEqual(session.claim_through_mcp("bob")["rc"], 0)
+        self.send("bob", "for bob, through the binding")
+        self.pushed(session, "for bob, through the binding")
+        self.send("alice", "for a pull")
+        self.never_pushed(session, "for a pull")
+        self.assertEqual(self.undelivered("alice"), 1)
+        answer = self.pull("alice")
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual([m["text"] for m in answer["messages"]], ["for a pull"])
+
+    def test_a_session_pid_that_is_not_a_parent_of_the_command_is_refused(self):
+        session = Session(self, "a")
+        proc = self.run_com8("claim", "alice", "--mcp-session", str(session.pid))  # run by this test, not the session
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("not a parent process", proc.stderr)
+        self.assertNotIn("alice", json.loads(self.com8("status", "--json"))["identities"])
+
+    def test_a_server_whose_parent_is_no_claude_code_session_makes_a_plain_claim(self):
+        host = Session(self, "codex", record=False)  # as a Codex or Antigravity host: no session record
+        result = host.claim_through_mcp("alice")
+        self.assertEqual(result["rc"], 0, result)
+        self.assertIn("not pushed to this session", result["out"])
+        self.assertIn("com8_wait", result["out"])
+        self.assertIsNone(self.saved("alice").get("session"))
+        self.send("alice", "pulled")
+        self.assertEqual([m["text"] for m in self.pull("alice")["messages"]], ["pulled"])
+
+    def test_a_sidecar_another_daemon_planted_is_never_bound(self):
+        # A daemon's plant at the server's parent pid (an older COM8 daemon writes `communicate-homi`) is no session.
+        planted = Session(self, "plant", version="communicate-homi")
+        result = planted.claim_through_mcp("alice")
+        self.assertEqual(result["rc"], 0, result)
+        self.assertIn("not a Claude Code session", result["out"])
+        self.assertIsNone(self.saved("alice").get("session"))
+        self.send("alice", "not for a plant")
+        self.never_pushed(planted, "not for a plant")
+        # The same stand-in with Claude Code's own version is bound: the version alone decided.
+        genuine = Session(self, "genuine")
+        self.assertEqual(genuine.claim_through_mcp("bob")["rc"], 0)
+        self.send("bob", "for a session")
+        self.pushed(genuine, "for a session")
+
+    def test_spawning_or_seating_a_worker_under_the_name_ends_the_binding(self):
+        session = Session(self, "a")
+        self.assertEqual(session.claim_through_mcp("worker")["rc"], 0)
+        self.send("worker", "while the session holds the name")
+        self.pushed(session, "while the session holds the name")
+        self.com8("seat", "bind", "%7", "worker")  # what com8 spawn does with the seat it starts
+        self.assertIsNone(self.saved("worker").get("session"))
+        self.send("worker", "the worker's mail")
+        self.never_pushed(session, "the worker's mail")
+
+    def test_a_worker_spawned_under_a_name_the_session_claimed_is_not_the_session(self):
+        if not shutil.which("tmux"):
+            self.skipTest("tmux is not installed")
+        session = Session(self, "a")  # the spawn starts this test's own tmux server; end_tmux ends it
+        self.assertEqual(session.claim_through_mcp("worker")["rc"], 0)
+        self.send("worker", "before the spawn")
+        self.pushed(session, "before the spawn")
+        self.com8("spawn", "worker", "--cwd", str(self.temp), "--", "bash", "--norc", "--noprofile")
+        self.assertIsNone(self.saved("worker").get("session"))
+        self.send("worker", "for the worker, not its coordinator")
+        self.never_pushed(session, "for the worker, not its coordinator")
+
+    # -- two sessions, one name ----------------------------------------------------------------------------------
+
+    def test_a_second_session_cannot_take_a_name_a_live_session_holds(self):
+        first, second = Session(self, "a", session_id="one"), Session(self, "b", session_id="two")
+        self.assertEqual(first.claim_through_mcp("alice")["rc"], 0)
+        refused = second.claim_through_mcp("alice")
+        self.assertEqual(refused["rc"], 1, refused)
+        self.assertIn("bound to another live Claude Code session (pid %d)" % first.pid, refused["err"])
+        self.assertEqual(self.saved("alice")["session"]["pid"], first.pid)
+        self.send("alice", "still the first one's")
+        self.pushed(first, "still the first one's")
+        self.never_pushed(second, "still the first one's", seconds=1)
+        # Once the first one releases the name, the second may have it.
+        self.com8("release", "alice")
+        taken = second.claim_through_mcp("alice")
+        self.assertEqual(taken["rc"], 0, taken)
+        self.send("alice", "now the second one's")
+        self.pushed(second, "now the second one's")
+        self.never_pushed(first, "now the second one's", seconds=1)
+
+    def test_a_session_cannot_claim_a_name_another_live_session_carries_natively(self):
+        native = Session(self, "a", name="alice")
+        self.com8("claim", "alice")
+        claimer = Session(self, "b", session_id="two")
+        refused = claimer.claim_through_mcp("alice")
+        self.assertEqual(refused["rc"], 1, refused)
+        self.assertIn("carried natively by another live session (pid %d)" % native.pid, refused["err"])
+        self.send("alice", "for the native one")
+        self.pushed(native, "for the native one")
+        self.never_pushed(claimer, "for the native one", seconds=1)
+
+    def test_a_session_that_comes_to_carry_the_name_natively_comes_first(self):
+        bound = Session(self, "a")
+        self.assertEqual(bound.claim_through_mcp("alice")["rc"], 0)
+        self.send("alice", "while only the claim carries it")
+        self.pushed(bound, "while only the claim carries it")
+        native = Session(self, "b", name="alice", session_id="two")  # renamed with /rename or com8 adopt
+        self.send("alice", "native first")
+        self.pushed(native, "native first")
+        self.never_pushed(bound, "native first", seconds=1)
+
+    # -- the end of a binding -------------------------------------------------------------------------------------
+
+    def test_release_ends_the_binding(self):
+        session = Session(self, "a")
+        self.assertEqual(session.claim_through_mcp("alice")["rc"], 0)
+        self.send("alice", "before the release")
+        self.pushed(session, "before the release")
+        self.com8("release", "alice")
+        self.com8("claim", "alice")  # claimed again, from a shell: nothing binds it
+        self.assertIsNone(self.saved("alice").get("session"))
+        self.send("alice", "after the release")
+        self.never_pushed(session, "after the release")
+        self.assertEqual(self.undelivered("alice"), 1)
+
+    def test_the_binding_ends_when_the_session_exits(self):
+        session = Session(self, "a")
+        self.assertEqual(session.claim_through_mcp("alice")["rc"], 0)
+        self.send("alice", "while it runs")
+        self.pushed(session, "while it runs")
+        session.exit()
+        self.wait_for(lambda: self.saved("alice").get("session") is None, "the binding outlived its session")
+        self.send("alice", "after the exit")
+        self.assertEqual(self.identity("alice")["route"]["state"], "stored")
+        self.assertEqual(self.undelivered("alice"), 1)
+        self.assertEqual([m["text"] for m in self.pull("alice")["messages"]], ["after the exit"])
+
+    def test_the_binding_ends_when_the_session_dies_leaving_its_record(self):
+        session = Session(self, "a")
+        self.assertEqual(session.claim_through_mcp("alice")["rc"], 0)
+        self.wait_for(lambda: (self.identity("alice")["bound_session"] or {}).get("state") == "live",
+                      "the session's claim did not bind it")
+        session.exit(keep_record=True)  # a crash: the record and the socket file stay
+        self.assertTrue((self.temp / "sessions" / ("%d.json" % session.pid)).exists())
+        self.wait_for(lambda: self.saved("alice").get("session") is None, "the binding outlived its session")
+        self.assertIsNone(self.identity("alice")["bound_session"])
+
+    def test_a_reused_pid_does_not_inherit_the_binding(self):
+        session = Session(self, "a")
+        self.assertEqual(session.claim_through_mcp("alice")["rc"], 0)
+        self.send("alice", "for the process that claimed it")
+        self.pushed(session, "for the process that claimed it")
+        # Another Claude Code process now has this pid: its record has its own start and conversation.
+        session.rewrite_record(startedAt=int(time.time() * 1000) + 5000, procStart="another process",
+                               sessionId="someone-else")
+        self.wait_for(lambda: self.saved("alice").get("session") is None, "a reused pid kept the binding")
+        self.send("alice", "not for the new process")
+        self.never_pushed(session, "not for the new process")
+        # The same process name in a record is not enough either: its start time decides.
+        session.rewrite_record(sessionId="conversation-1")
+        self.never_pushed(session, "not for the new process", seconds=2)
+
+    def test_another_conversation_in_the_same_process_sets_the_binding_aside(self):
+        session = Session(self, "a")
+        self.assertEqual(session.claim_through_mcp("alice")["rc"], 0)
+        session.rewrite_record(sessionId="after-clear")  # /clear or /resume in the same process
+        self.send("alice", "while set aside")
+        self.never_pushed(session, "while set aside")
+        self.assertEqual(self.identity("alice")["bound_session"]["state"], "elsewhere")
+        session.rewrite_record(sessionId="conversation-1")  # /resume back to the conversation that claimed it
+        self.pushed(session, "while set aside")
+
+    # -- pulls -----------------------------------------------------------------------------------------------
+
+    def test_a_pull_is_refused_while_the_bound_session_is_live(self):
+        session = Session(self, "a")
+        self.assertEqual(session.claim_through_mcp("alice")["rc"], 0)
+        answer = self.pull("alice")
+        self.assertFalse(answer["ok"], answer)
+        self.assertIn("live session that claimed it (pid %d)" % session.pid, answer["err"])
+
+    # -- asks and replies -------------------------------------------------------------------------------------
+
+    def test_the_delivered_ask_names_the_reply_tool_and_its_arguments(self):
+        target = Session(self, "t")
+        self.assertEqual(target.claim_through_mcp("target")["rc"], 0)
+        asker = subprocess.Popen([COMM, "com8", "ask", "target", "what is 2+2?", "--from", "asker", "--timeout", "20",
+                                  "--json"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(asker.wait, 30)
+        self.pushed(target, "what is 2+2?")
+        text = next(t for t in target.texts() if "what is 2+2?" in t)
+        token = text.split("communicate com8 reply ", 1)[1].split()[0]
+        self.assertRegex(token, r"^asker@bindhost~[0-9a-f]{32}$")
+        self.assertIn('communicate com8 reply %s "<answer>" --from target' % token, text)
+        self.assertIn("com8_reply tool", text)
+        self.assertIn('from = "target"', text)
+        for argument in ("token = ", "message = "):
+            self.assertIn(argument, text)
+        self.assertEqual(text.count(token), 1, "a fleet link rewrites the token where it follows 'com8 reply'")
+        self.com8("reply", token, "--from", "target", "--", "four")
+        out, _err = asker.communicate(timeout=30)
+        self.assertEqual(json.loads(out)["reply"], "four")
+
+    def test_a_reply_its_ask_returned_is_not_pushed_to_the_asker_again(self):
+        asking = Session(self, "q")
+        self.assertEqual(asking.claim_through_mcp("asker")["rc"], 0)
+        self.com8("claim", "target")
+        asker = subprocess.Popen([COMM, "com8", "ask", "target", "ping?", "--from", "asker", "--timeout", "20",
+                                  "--json"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(asker.wait, 30)
+        self.wait_for(lambda: "com8 reply" in self.run_com8("inbox", "target").stdout, "the ask did not arrive")
+        token = self.com8("inbox", "target").split("communicate com8 reply ", 1)[1].split()[0]
+        self.com8("reply", token, "--from", "target", "--", "pong")
+        out, _err = asker.communicate(timeout=30)
+        self.assertEqual(json.loads(out)["reply"], "pong")
+        self.never_pushed(asking, "pong")
+        self.assertIn("pong", self.com8("inbox", "asker"))  # kept, and counted as delivered
+        self.assertEqual(self.undelivered("asker"), 0)
+        # Mail to the asker that is not an answer its ask returned is still pushed.
+        self.send("asker", "an ordinary message")
+        self.pushed(asking, "an ordinary message")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

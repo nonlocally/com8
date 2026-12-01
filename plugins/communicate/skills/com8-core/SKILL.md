@@ -36,6 +36,22 @@ with `com8_start` / `com8 start`; no separate user command is needed. Inspection
 alone does not start it, and neither action joins a remote bus.
 `com8 agents --json` lists durable identities and their observed bindings.
 
+## Your own name in a Claude Code session
+
+`com8_claim` claims a name for the session that calls it. In a Claude Code
+session it binds the name to this session: mail to the name is pushed into the
+session and wakes it when idle, with no `/rename` and no `com8 adopt`.
+`com8 status --json` shows the binding as the identity's `bound_session`. A live
+session that carries the name natively is pushed first, and a name that another
+live session already receives is refused. The binding ends when the name is
+released or moves, when a seat is bound to it (`com8_spawn` binds one), and when
+this session's process ends. `/clear` or `/resume` to another conversation sets
+it aside until that conversation returns: in a new conversation or a restarted
+session, claim the name again. A `com8 claim` in a shell, this session's Bash
+tool included, binds nothing. Under Codex or Antigravity nothing is bound; pull
+with `com8_wait` and `unread: true`. A worker's name comes from `com8_spawn`,
+never from your own `com8_claim`.
+
 ## Complete an agent task
 
 1. Inspect daemon status and the durable roster. Reuse an intended existing
@@ -65,10 +81,11 @@ alone does not start it, and neither action joins a remote bus.
    Do not guess from the newest transcript or shared cwd; report the blocker if
    that exact thread cannot be established.
 4. For a verified durable recipient, claim an unused per-task sender name with
-   `com8_claim` when a reply destination is needed. Use `com8_ask` with that
-   sender, the actual task and a bounded timeout. Tell the worker to answer using
-   the supplied exact reply token (`com8_reply` / `com8 reply`), which is included
-   in the delivered request. For a native or bus target, use that route's own
+   `com8_claim` when a reply destination is needed; in a Claude Code session the
+   name is then yours, and other mail to it is pushed into this session. Use
+   `com8_ask` with that sender, the actual task and a bounded timeout. Tell the
+   worker to answer using the supplied exact reply token (`com8_reply` /
+   `com8 reply`), which is included in the delivered request. For a native or bus target, use that route's own
    reply mechanism; do not use a spawned Codex agent's durable name as though
    it were automatically bound to the Codex queue.
 5. Bring the returned answer to the user. A stored request, queued turn or idle
@@ -119,7 +136,9 @@ safe to list; keys are not. CLI support does not establish desktop-app support.
 For a live Claude composer in the caller's tmux server, `com8 adopt NAME --pane
 %ID` submits `/rename` using the existing seat driver and confirms that pane's
 session sidecar. Use `--socket PATH` for another exact server. This renames the
-native session; claiming a durable address is a separate `com8 claim NAME`.
+native session; claiming a durable address is a separate `com8 claim NAME`. A
+session that only needs its durable name's mail pushed to it does not need a
+rename: its own `com8_claim` binds the name to it (above).
 `com8 retitle TRANSCRIPT_OR_UUID NAME` changes a dormant Claude transcript's
 title for resume. A restart is process supervision, not proof of restored
 conversation state. Surface that distinction when reporting recovery.
@@ -160,11 +179,11 @@ inbox, such as a name that was sent mail under an earlier release, is not handed
 that older mail at its first pull: `earlier` says how many such messages there
 are, and `com8 inbox NAME` shows them. Keep one such wait running per name: a
 second is refused. A pull is also refused for a name not claimed here and for an
-identity whose mail is pushed to a session, a container or a seat. A pull that
-says the daemon predates it took nothing: restart the daemon (`com8 stop`, then
-`com8 start`) and pull again. For a name with no record of what it has read, mail
-from before the restart is then counted in `earlier`, and `com8 inbox NAME` shows
-it.
+identity whose mail is pushed to a session (the one that claimed it included), a
+container or a seat. A pull that says the daemon predates it took nothing:
+restart the daemon (`com8 stop`, then `com8 start`) and pull again. For a name
+with no record of what it has read, mail from before the restart is then counted
+in `earlier`, and `com8 inbox NAME` shows it.
 
 Stored, submitted, and replied are different evidence. Messages can persist while
 its execution is absent. A socket write or Codex queue receipt does not prove

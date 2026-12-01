@@ -45,6 +45,10 @@ Claude Code writes `~/.claude/sessions/<pid>.json` with `name` and
 registry for this legacy socket route. **The session's `/rename` name is its
 socket address label**; explicit bus aliases and memberships are separate.
 
+A durable COM8 name is separate again. To be pushed a COM8 name's mail, a Claude
+Code session does not have to rename itself: claiming the name with the
+`com8_claim` MCP tool binds it to that session (see `com8-core`).
+
 ## Rename yourself
 
 Inside a Claude Code session: run `/rename <name>`. The sidecar updates and
