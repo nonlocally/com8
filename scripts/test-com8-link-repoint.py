@@ -14,6 +14,7 @@ first on PATH, so no link ever dials. COM8_KERNEL_DIR (test-only) points the sui
 import base64
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -173,6 +174,48 @@ class LinkRepointTest(unittest.TestCase):
         self.assertEqual(after["addr"], "alice@a.invalid")
         self.assertTrue(after["allow_seats"])
         self.assertEqual(after["key_fp"], genuine["key_fp"])
+
+    def pasted(self, message):
+        """Paste the command a refusal prints into a shell where `com8` only records its arguments. Returns
+        those arguments, and fails if pasting ran anything else."""
+        found = re.search(r"`(com8 link [^`]*--repoint)`", message)
+        self.assertIsNotNone(found, message)
+        record = self.temp / "pasted-args"
+        run = subprocess.run(["bash", "-c", 'com8() { printf "%s\\0" "$@" > "$RECORD"; }\n' + found.group(1)],
+                             env={"PATH": "/usr/bin:/bin", "RECORD": str(record)}, cwd=str(self.temp),
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertFalse((self.temp / "pasted").exists(), "pasting the printed command ran shell syntax")
+        return record.read_text().split("\0")[:-1]
+
+    def test_a_refused_move_prints_a_command_safe_to_paste(self):
+        hostile = str(self.temp / "in; touch pasted; $(touch pasted)" / "linkhost.sock")
+        self.assertEqual(self.call("link", "studio", "--addr", "you@a.invalid").returncode, 0)
+        # The shape `connect --direct` sends: a socket path built from a card's inbound folder.
+        r = self.call("link", "studio", "--sock", hostile)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.pasted(r.stdout + r.stderr), ["link", "studio", "--sock", hostile, "--repoint"])
+        # A card through federate accept: its address reaches the message unchecked by accept itself.
+        keys = self.temp / "keys"
+        keys.mkdir()
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-f", str(keys / "alice"), "-C", "alice"],
+                       check=True, capture_output=True, timeout=30)
+        pub = (keys / "alice.pub").read_text().strip()
+
+        def card(addr):
+            raw = {"v": 1, "kind": "com8-card", "fleet": "alice", "device": "alice-dev", "addr": addr,
+                   "pubkey": pub, "inbound_dir": "/remote/in"}
+            return base64.b64encode(json.dumps(raw).encode()).decode()
+
+        accept = ["federate", "accept", "alice", "--yes", "--no-authkey", "--card"]
+        self.assertEqual(self.call(*accept, card("alice@a.invalid")).returncode, 0)
+        evil = "x@evil.invalid;touch pasted;$(touch pasted)"
+        r = self.call(*accept, card(evil))
+        self.assertNotEqual(r.returncode, 0)
+        message = r.stdout + r.stderr
+        self.assertEqual(self.pasted(message), ["link", "alice", "--addr", evil, "--repoint"])
+        # And it says how a card's new inbound folder is taken up: accept the card again afterwards.
+        self.assertIn("accept the card again", message)
 
     def pin(self, fleet):
         try:

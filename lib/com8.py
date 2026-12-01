@@ -3138,23 +3138,32 @@ class Com8:
             addr, sock = old
         moved = bool((addr or sock) and any(old) and (addr or None, sock or None) != old)
         rekeyed = bool(key_fp and prior.get("key_fp") and key_fp != prior.get("key_fp"))
+        # Card and peer values (an address, a card's inbound folder, a key
+        # fingerprint) reach these messages, and the commands in them are meant
+        # to be pasted: every value is shell-quoted, so a hostile card cannot
+        # hide shell syntax in a command a person runs.
+        q = shlex.quote
         if rekeyed:
             return {"ok": False, "refused": "rekey",
                     "err": ("link %s is pinned to key %s; refusing key %s, even with --repoint. "
                             "If %s really changed its key, run `com8 federate revoke %s` (it "
                             "removes the link and the old key's pin; grants stay) and connect "
                             "again with its new card, confirming it out of band."
-                            % (device, prior.get("key_fp"), key_fp, device, device))}
+                            % (q(device), q(prior.get("key_fp")), q(key_fp), q(device), q(device)))}
         repointed = moved
         if repointed and not repoint:
-            new_t = ("--addr %s" % addr) if addr else ("--sock %s" % sock)
+            new_t = ("--addr %s" % q(addr)) if addr else ("--sock %s" % q(sock))
+            again = (" A card asked for this move: after that command, accept the card again "
+                     "(`com8 connect` or `com8 federate accept`), so the link also takes the "
+                     "card's inbound folder." if kind == "fleet" else "")
             return {"ok": False, "refused": "repoint",
                     "err": ("link %s already points at %s; refusing to re-point it to %s. If it "
                             "is the same device at a new address, confirm with `com8 link %s %s "
                             "--repoint` (its seat-control grant is reset unless you add "
-                            "--allow-seats). If it is another device, give one of them another "
+                            "--allow-seats).%s If it is another device, give one of them another "
                             "name (COM8_SELF on that device) first."
-                            % (device, old[0] or old[1], addr or sock, device, new_t))}
+                            % (q(device), q(old[0] or old[1]), q(addr or sock), q(device), new_t,
+                               again))}
         if repointed and allow_seats is None:
             prior_grant = False
         if device not in self.link_in:
@@ -4929,8 +4938,14 @@ def _cli_pair(args):
     # [5/7] link there -> here. The far side must link us REGARDLESS of
     # reverse reachability: linking is what binds its in/<mydev>.sock — the
     # arrival line MY forward mail lands on. Skipping the far link when
-    # reverse ssh failed previously left the forward path acking nothing. The reverse check only decides whether their link gets a
-    # usable outbound addr; without one, there->here queues honestly.
+    # reverse ssh failed previously left the forward path acking nothing. The
+    # reverse check only decides whether this run gives their link an address.
+    # Without one, a first pairing leaves their link with no address, and its
+    # mail to us queues. A re-pairing leaves the address their link already
+    # had (a 0.7.1 far kernel changes a link in place when no transport is
+    # given; an older one clears it). That is intended: one failed check from
+    # there proves nothing about an address that may still work, and replacing
+    # an address needs --repoint. A stale one only queues, as no address does.
     my_addr = addr_me or ("%s@%s" % (getpass_user(),
                                      "localhost" if far_home else self_dial_host(mydev)))
     if far_home:
