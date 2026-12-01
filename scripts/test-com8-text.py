@@ -138,6 +138,16 @@ class MessageCommands(unittest.TestCase):
         self.assertEqual(raw_controls(out), [], out)
         self.assertTrue(all(line.startswith(FRAME) for line in out.rstrip("\n").split("\n")))
 
+    def test_a_senders_name_is_shown_escaped(self):
+        name = "bob\x1b]0;owned\x07\u202e"
+        rc, out = run_cli(["wait", "alice", "--timeout", "1"],
+                          {"ok": True, "messages": [{"from_name": name, "text": "hi"}]})
+        self.assertEqual(raw_controls(out), [], out)
+        self.assertTrue(out.startswith("bob\\x1b]0;owned\\x07"), out)
+        rc, out = run_cli(["ask", "bob", "q", "--from", "alice"], {"ok": True, "reply": "hi", "from": name})
+        self.assertEqual(raw_controls(out), [], out)
+        self.assertTrue(out.startswith("reply from bob\\x1b]0;owned\\x07"), out)
+
     def test_json_output_is_unchanged(self):
         r = {"ok": True, "messages": [{"from_name": "bob", "text": HOSTILE["7-bit CSI"]}]}
         self.assertEqual(run_cli(["wait", "alice", "--timeout", "1", "--json"], r)[1], json.dumps(r) + "\n")
@@ -198,6 +208,16 @@ class DaemonErrors(unittest.TestCase):
             with self.subTest(site=site):
                 rc, out = run_cli(argv, {"ok": False, "err": "invalid device name\n"})
                 self.assertEqual(out, "invalid device name\n")
+
+    def test_an_asks_error_reaches_the_terminal_escaped(self):
+        for err, want in ((self.HOSTILE_ERR, None), (self.LEGIT_ERR, self.LEGIT_ERR + "\n")):
+            rc, out = run_cli(["ask", "bob", "q", "--from", "alice"], {"ok": False, "err": err})
+            self.assertEqual(rc, 1, out)
+            self.assertEqual(raw_controls(out), [], out)
+            if want is None:
+                self.assertEqual(out.count("\n"), 1, out)
+            else:
+                self.assertEqual(out, want)
 
     def test_an_adopted_panes_error_reaches_the_terminal_escaped(self):
         for err, want in ((self.HOSTILE_ERR, None), (self.LEGIT_ERR, self.LEGIT_ERR + "\n")):
@@ -467,6 +487,73 @@ class Bus(unittest.TestCase):
             err = self.stderr_of(bus.worker_main)
         self.assertIn("stopped by RuntimeError", err)
         self.assertEqual(raw_controls(err.replace("\n", "")), [], err)
+
+    def test_a_listings_worker_note_is_escaped(self):
+        for text, plain in ((HOSTILE["escape sequences"] + " ‮hub", False), ("hub said no", True)):
+            with mock.patch.object(bus, "run_command", lambda args: {"ok": True}), \
+                    mock.patch.object(bus, "revive_worker", side_effect=RuntimeError(text)):
+                err = self.stderr_of(lambda: bus.run(bus.parser().parse_args(["list"])))
+            self.assertIn("the outbound worker is not running and could not be started: ", err)
+            self.assertEqual(raw_controls(err.rstrip("\n")), [], err)
+            if plain:
+                self.assertTrue(err.endswith("could not be started: hub said no\n"), err)
+
+    def test_a_sends_maintenance_failure_is_escaped(self):
+        record = {"id": "a_" + "1" * 32, "kind": "native"}
+        for text, plain in ((HOSTILE["7-bit CSI"] + " \u009b2J", False), ("hub said no", True)):
+            out = io.StringIO()
+            with mock.patch.object(bus, "connection", lambda hub=None: {"url": "https://hub.example"}), \
+                    mock.patch.object(bus, "local_agent", lambda conn, selector: record), \
+                    mock.patch.object(bus, "active_adapter", lambda r: True), \
+                    mock.patch.object(bus, "service_epoch", lambda r: None), \
+                    mock.patch.object(bus, "request", lambda conn, op, **payload: {"ok": True}), \
+                    mock.patch.object(bus, "retain_reply_adapter", side_effect=bus.BusError(text)), \
+                    contextlib.redirect_stdout(out):
+                err = self.stderr_of(lambda: bus.run_command(bus.parser().parse_args(["send", "bob", "hi"])))
+            self.assertIn("message accepted; local worker maintenance failed: ", err)
+            self.assertEqual(raw_controls(err.rstrip("\n")), [], err)
+            if plain:
+                self.assertTrue(err.endswith("maintenance failed: hub said no\n"), err)
+
+
+class AdoptProbe(unittest.TestCase):
+    def test_a_failed_probes_far_output_is_shown_escaped(self):
+        def no_run(*args, **kwargs):
+            raise OSError("no subprocess in this test")
+        for text, plain in ((HOSTILE["escape sequences"] + "\nFAKE: ok", False),
+                            ("ssh: connect to host h port 22: Connection refused", True)):
+            out = io.StringIO()
+            with mock.patch.object(com8_adopt, "_run_ssh", lambda addr, cmd, timeout=60: (255, text)), \
+                    mock.patch.object(com8.subprocess, "run", no_run), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                rc = com8._cli_adopt(["u@h"])
+            self.assertEqual(rc, 1, out.getvalue())
+            self.assertIn("  probe                    FAILED (", out.getvalue())
+            self.assertEqual(raw_controls(out.getvalue()), [], out.getvalue())
+            self.assertFalse(any(line.startswith("FAKE:") for line in out.getvalue().split("\n")))
+            if plain:
+                self.assertIn("FAILED (%s)" % text, out.getvalue())
+
+
+class LinkLog(unittest.TestCase):
+    def test_a_failed_envelopes_text_reaches_the_daemon_log_escaped(self):
+        import socket
+        daemon = object.__new__(com8.Com8)
+        daemon.log_f = io.StringIO()
+
+        def refuse(device, env):
+            raise RuntimeError("bad \x1b]0;owned\x07\x1b[2J envelope\n12:00:00 FAKE log line")
+        daemon._recv_envelope = refuse
+        near, far = socket.socketpair()
+        try:
+            near.sendall(b'{"v": 1, "kind": "m"}\n')
+            daemon._link_conn("beta", far)
+        finally:
+            near.close()
+        log = daemon.log_f.getvalue()
+        self.assertIn("recv envelope failed: beta bad \\x1b]0;owned", log)
+        self.assertEqual(raw_controls(log.rstrip("\n")), [], log)
+        self.assertEqual(log.count("\n"), 1, log)
 
 
 FAKE_SSH = r"""#!/usr/bin/env bash

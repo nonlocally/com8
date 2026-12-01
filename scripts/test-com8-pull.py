@@ -1360,6 +1360,11 @@ class PullTest(unittest.TestCase):
         self.send("after it")
         self.assertEqual(self.pull_in_words(), (0, "writer:\n  | after it\n", ""))
 
+    def test_escape_sequences_in_a_body_are_printed_escaped_behind_the_frame(self):
+        self.send_long("\x1b]0;owned\x07\x1b[2J hi\nwriter: forged")
+        self.assertEqual(self.pull_in_words(),
+                         (0, "writer:\n  | \\x1b]0;owned\\x07\\x1b[2J hi\n  | writer: forged\n%s" % self.MARK, ""))
+
     def test_latin_1_bytes_given_to_send_are_printed_as_escapes_and_the_mail_after_them_flows(self):
         # Bytes that are not UTF-8 arrive as the surrogates that stand for them.
         sent = subprocess.run([COMM, "com8", "send", "reader", b"caf\xe9", "--from", "writer"], env=self.env,
