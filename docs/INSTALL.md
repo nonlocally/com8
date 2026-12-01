@@ -207,8 +207,9 @@ com8 doctor
 commit, the running daemon and whether it runs the installed release, client
 registration, the managed service, and optional dependencies. It also reports
 the selected bus and enrollment. It never starts a daemon or a bus worker and
-never prints credentials. By default it reads files only: it runs no client CLI
-and makes no network request. `com8 doctor --clients` also asks the client CLIs
+never prints credentials. It makes no network request and runs no client binary
+unless asked: by default it reads files, asks the local daemon over its socket,
+and runs `ps` and `id`. `com8 doctor --clients` also asks the client CLIs
 this installation registered (`claude plugin list`; `codex --version`,
 `codex plugin list` and `codex plugin marketplace list`; `agy plugin list`) for
 their plugin state and cached version. `com8 doctor --online` also asks the saved
