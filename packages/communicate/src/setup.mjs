@@ -226,6 +226,15 @@ function checkClaudeOwnership(record, snapshot) {
 const shippedPlugins = () => JSON.parse(readFileSync(path.join(pkgDir, "vendor/plugins/.claude-plugin/marketplace.json"), "utf8"))
   .plugins.map((plugin) => `${plugin.name}@${MARKET_ID}`);
 
+// The plugin IDs a local marketplace lists, or null when its list cannot be read (another kind of source, or none).
+function marketplacePlugins(source) {
+  if (source?.source !== "directory" || !source.path) return null;
+  try {
+    const plugins = JSON.parse(readFileSync(path.join(source.path, ".claude-plugin/marketplace.json"), "utf8")).plugins;
+    return Array.isArray(plugins) ? new Set(plugins.map((plugin) => `${plugin.name}@${MARKET_ID}`)) : null;
+  } catch { return null; }
+}
+
 function claudeInstall(dry, integration) {
   const marketRoot = integration ? path.join(integration.root, "plugins") : path.join(currentLink(), "vendor", "plugins");
   log(`Claude configuration: ${path.dirname(settingsPath())}${process.env.CLAUDE_CONFIG_DIR ? " (CLAUDE_CONFIG_DIR)" : ""}`);
@@ -235,11 +244,16 @@ function claudeInstall(dry, integration) {
   const previousSource = previous?.path || previous?.repo || previous?.url;
   if (previousSource && previousSource !== marketRoot) {
     const shipped = new Set(shippedPlugins());
-    const stranded = Object.entries(s.enabledPlugins || {})
+    const missing = Object.entries(s.enabledPlugins || {})
       .filter(([id, enabled]) => enabled === true && id.endsWith(`@${MARKET_ID}`) && !shipped.has(id)).map(([id]) => id);
+    // Only a plugin the previous marketplace lists stops resolving because of this run; one it does not list was
+    // already unresolved. When its list cannot be read, the warning does not blame this run.
+    const listed = marketplacePlugins(previous);
+    const stranded = listed ? missing.filter((id) => listed.has(id)) : missing;
     if (stranded.length)
       log(`warning: ${dry ? "setup would replace" : "replacing"} the existing Claude marketplace "${MARKET_ID}" (${previousSource}). ` +
-        `These enabled plugins come from it and stop resolving while COM8 is installed: ${stranded.join(", ")}. ` +
+        (listed ? `These enabled plugins come from it and stop resolving while COM8 is installed: ${stranded.join(", ")}. `
+          : `Its plugin list could not be read. These enabled plugins are not in COM8's marketplace, so they do not resolve while COM8 is installed (they may not have resolved before either): ${stranded.join(", ")}. `) +
         `They stay enabled in ${settingsPath()}; com8 uninstall restores the previous marketplace.`);
   }
   // add, replace (naming what was there) or rewrite unchanged: the plan says which.

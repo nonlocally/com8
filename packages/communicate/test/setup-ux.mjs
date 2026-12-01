@@ -531,3 +531,24 @@ test("a dry run says a staged release is verified, not copied, and a replaced ma
   fs.writeFileSync(box.settings, "{}");
   assert.match(box.run(["setup", "--claude", "--dry-run"]).stdout, /\[dry-run\] would add extraKnownMarketplaces\.communicate \+ enabledPlugins/);
 });
+
+// ---- The replaced-marketplace warning names only what this run strands ----
+
+test("the marketplace warning names only plugins the replaced marketplace lists", () => {
+  const box = sandbox();
+  const oldMarket = path.join(box.home, "old release/plugins");
+  fs.mkdirSync(path.join(oldMarket, ".claude-plugin"), { recursive: true });
+  const listing = (names) => fs.writeFileSync(path.join(oldMarket, ".claude-plugin/marketplace.json"),
+    JSON.stringify({ name: "communicate", plugins: names.map((name) => ({ name, source: `./${name}` })) }));
+  fs.writeFileSync(box.settings, JSON.stringify({ extraKnownMarketplaces: { communicate: { source: { source: "directory", path: oldMarket } } },
+    enabledPlugins: { "phone@communicate": true } }));
+  // The old marketplace lists only communicate, as COM8's does: phone was already unresolved.
+  listing(["communicate"]);
+  const unlisted = box.run(["setup", "--claude", "--dry-run"]).stdout;
+  assert(!unlisted.includes("phone@communicate"), `the warning blamed this run for a plugin the old marketplace does not list\n${unlisted}`);
+  listing(["communicate", "phone"]);
+  assert.match(box.run(["setup", "--claude", "--dry-run"]).stdout, /come from it and stop resolving while COM8 is installed: phone@communicate/);
+  // A list that cannot be read: the plugin is still named, without blaming this run.
+  fs.rmSync(path.join(oldMarket, ".claude-plugin/marketplace.json"));
+  assert.match(box.run(["setup", "--claude", "--dry-run"]).stdout, /plugin list could not be read.*may not have resolved before either\): phone@communicate/);
+});
