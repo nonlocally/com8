@@ -74,16 +74,20 @@ try {
   assert.deepEqual(fs.readdirSync(outside), [], 'symlinked data root was followed');
   const original = '{"sentinel":"unchanged"}\n';
   fs.writeFileSync(path.join(outside, 'settings.json'), original);
+  // A client file linked into a folder any account can write could have been planted or swapped by anyone: setup
+  // refuses to write through it. (A link to a file only this user controls is written through; see setup-ux.)
+  const planted = path.join(temp, 'planted'); fs.mkdirSync(planted); fs.chmodSync(planted, 0o777);
+  fs.writeFileSync(path.join(planted, 'settings.json'), original);
   const fileLink = fixture('settings-symlink'); fs.mkdirSync(path.dirname(fileLink.settings));
-  fs.symlinkSync(path.join(outside, 'settings.json'), fileLink.settings);
-  run(fileLink, ['setup', '--claude'], false);
-  assert.equal(fs.readFileSync(path.join(outside, 'settings.json'),'utf8'), original);
+  fs.symlinkSync(path.join(planted, 'settings.json'), fileLink.settings);
+  assert.match(run(fileLink, ['setup', '--claude'], false).stderr, /another account can write .*planted/);
+  assert.equal(fs.readFileSync(path.join(planted, 'settings.json'),'utf8'), original);
 
   const codexLink = fixture('codex-config-symlink'); fs.mkdirSync(codexLink.env.CODEX_HOME);
-  fs.writeFileSync(path.join(outside, 'config.toml'), 'sentinel = true\n');
-  fs.symlinkSync(path.join(outside,'config.toml'),path.join(codexLink.env.CODEX_HOME,'config.toml'));
-  run(codexLink, ['setup','--codex'], false);
-  assert.equal(fs.readFileSync(path.join(outside,'config.toml'),'utf8'),'sentinel = true\n');
+  fs.writeFileSync(path.join(planted, 'config.toml'), 'sentinel = true\n');
+  fs.symlinkSync(path.join(planted,'config.toml'),path.join(codexLink.env.CODEX_HOME,'config.toml'));
+  assert.match(run(codexLink, ['setup','--codex'], false).stderr, /another account can write .*planted/);
+  assert.equal(fs.readFileSync(path.join(planted,'config.toml'),'utf8'),'sentinel = true\n');
 
   const core = fixture('core-without-clients');
   fs.symlinkSync(outside,path.dirname(core.settings));

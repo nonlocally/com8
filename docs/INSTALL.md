@@ -238,6 +238,21 @@ restoration are verified with Codex 0.156.1; queued input is also verified with
 0.153.4. These are separate from full model and platform qualification, recorded
 in [PROVIDER-QUALIFICATION.md](PROVIDER-QUALIFICATION.md).
 
+`~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) and Codex's
+`config.toml` may be symlinks into a dotfiles folder. Setup writes through such a
+link, to the file it leads to, only when nobody else could have made the link or
+changed where it leads: the link is yours, it leads in one step (not through
+another link or a linked folder) to a regular file you own, and no other account
+can write that file, the link's folders or the file's folders. The link stays a
+link; the private backup of the file's earlier content is written beside the
+link, not in the dotfiles folder; rollback and uninstall restore the keys setup
+owns in that file. Setup refuses every other link (a dangling one, one to another
+account's file or to a folder, a chain of links, one in a folder others can write)
+and says why, after printing its plan. Choose `--codex` or `--claude` to register
+only the other client, or `--no-clients`. Claude Code and Codex also write these
+files through their own CLIs during setup; if one replaces the link with a file,
+setup says so and how to put the link back.
+
 Avoid concurrent edits to client configuration while setup, rollback, or removal
 is running. Changes already present are checked before replacement; client CLI
 commands do not provide a transaction spanning all registration changes.

@@ -1,7 +1,7 @@
 // setup/doctor for @aadarwal/communicate — stabilize the payload, register
 // both ecosystems, reversibly. Never touches CLI-owned plugin state files;
 // never hand-edits ~/.codex/config.toml.
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, symlinkSync, renameSync, readlinkSync, realpathSync, chmodSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, symlinkSync, renameSync, readlinkSync, realpathSync, chmodSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -16,11 +16,13 @@ import { antigravityStore, antigravityRun, antigravityPlan, antigravityUninstall
   antigravityStatus, antigravityLeftovers } from "./antigravity.mjs";
 import { inspectBus, busSummary, busStateDir, stopBus } from "./bus-setup.mjs";
 import { toolReport } from "./ownership.mjs";
+import { clientConfig, ClientConfigRefusal, describeConfig, watchLink } from "./client-config.mjs";
 
 const pkgDir = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const pkg = JSON.parse(readFileSync(path.join(pkgDir, "package.json"), "utf8"));
 const settingsPath = () => path.join(process.env.CLAUDE_CONFIG_DIR || path.join(home(), ".claude"), "settings.json");
 const codexHome = () => process.env.CODEX_HOME || path.join(home(), ".codex");
+const codexConfigPath = () => path.join(codexHome(), "config.toml");
 const MARKET_ID = "communicate";
 const PLUGIN_ID = "communicate@communicate";
 
@@ -146,24 +148,27 @@ function stabilize(dry) {
 }
 
 function readSettings() {
-  const p = settingsPath();
-  assertManagedPath(p);
+  const p = clientConfig("claude", settingsPath()).file;
   if (!existsSync(p)) return {};
   try { return JSON.parse(readFileSync(p, "utf8")); }
   catch { throw new Error(`refusing to touch unparsable ${p} — fix it first`); }
 }
 
 function writeSettings(obj, dry, why) {
-  const p = settingsPath();
-  assertManagedPath(p);
-  if (dry) { log(`[dry-run] would ${why} in ${p}`); return; }
+  const config = clientConfig("claude", settingsPath());
+  const p = config.file, where = describeConfig(config);
+  if (dry) { log(`[dry-run] would ${why} in ${where}`); return; }
   mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
-  const hadSettings = existsSync(p);
-  if (hadSettings) writeFileSync(`${p}.communicate-backup-${process.hrtime.bigint()}-${process.pid}`, readFileSync(p), { mode: 0o600, flag: "wx" });
-  const temp = `${p}.tmp-${process.pid}`;
+  const hadSettings = existsSync(config.write);
+  // The backup holds what the file (a link's target) held. It sits beside settingsPath(), never in the folder a link
+  // leads to, such as a dotfiles repository.
+  if (hadSettings) writeFileSync(`${p}.communicate-backup-${process.hrtime.bigint()}-${process.pid}`, readFileSync(config.write), { mode: 0o600, flag: "wx" });
+  // Replaced in one step beside the file itself, so a link keeps leading to it; a linked file keeps its mode.
+  const temp = `${config.write}.tmp-${process.pid}`;
   writeFileSync(temp, JSON.stringify(obj, null, 2) + "\n", { mode: 0o600, flag: "wx" });
-  renameSync(temp, p);
-  log(`${why} in ${p} (${hadSettings ? "private backup written" : "private file created"})`);
+  if (config.link) chmodSync(temp, statSync(config.write).mode & 0o777);
+  renameSync(temp, config.write);
+  log(`${why} in ${where} (${hadSettings ? "private backup written" : "private file created"})`);
 }
 
 function claudePlugin() {
@@ -317,7 +322,7 @@ const sameLocalRoot = (a, b) => typeof a === "string" && typeof b === "string" &
   (existsSync(a) ? realpathSync(a) : path.resolve(a)) === (existsSync(b) ? realpathSync(b) : path.resolve(b));
 async function snapshotCodex({ preflight = true } = {}) {
   if (!executable("codex")) return null;
-  assertManagedPath(path.join(codexHome(), "config.toml"));
+  clientConfig("codex", codexConfigPath());
   // Codex rejects an explicit CODEX_HOME that does not exist, even for list.
   // Do this only during selected client setup/restoration, after path checks;
   // dry-run and doctor must not create a client home. Existing modes stay intact.
@@ -339,8 +344,8 @@ function checkCodexOwnership(record, snapshot) {
 }
 
 async function codexInstall(dry, integration, before) {
-  assertManagedPath(path.join(codexHome(), "config.toml"));
-  log(`Codex configuration: ${codexHome()}${process.env.CODEX_HOME ? " (CODEX_HOME)" : ""}`);
+  const config = clientConfig("codex", codexConfigPath());
+  log(`Codex configuration: ${codexHome()}${process.env.CODEX_HOME ? " (CODEX_HOME)" : ""}${config.link ? `; config.toml is a symlink, so Codex is given ${config.link.target} to write` : ""}`);
   const marketRoot = integration?.root || path.join(currentLink(), "vendor");
   const cmds = [["plugin", "marketplace", "add", marketRoot], ["plugin", "add", PLUGIN_ID]];
   // A dry run executes no client binary: it looks the CLI up on PATH.
@@ -380,7 +385,7 @@ async function codexInstall(dry, integration, before) {
 }
 
 async function codexUninstall(dry, record = {}) {
-  assertManagedPath(path.join(codexHome(), "config.toml"));
+  clientConfig("codex", codexConfigPath());
   if (!executable("codex")) { log("kept Codex registration: its CLI is unavailable to verify ownership"); return false; }
   const market = codexMarketplace(true);
   const ownedRoot = record.marketRoot || path.join(currentLink(), "vendor");
@@ -505,14 +510,38 @@ function showTools({ all }) {
   for (const tool of tools) if (tool.warning) log(`warning: ${tool.warning}`);
 }
 
+// Each selected client's file, checked before anything changes. A refusal is kept to show in the plan, then stops
+// setup: { claude: config | { file, refusal }, codex: ... }.
+function clientConfigs(f) {
+  const found = {};
+  for (const [client, selected, file] of [["claude", f.claude, settingsPath()], ["codex", f.codex, codexConfigPath()]]) {
+    if (!selected) continue;
+    try { found[client] = clientConfig(client, file); }
+    catch (error) { if (!(error instanceof ClientConfigRefusal)) throw error; found[client] = { file, refusal: error }; }
+  }
+  return found;
+}
+function refusalMessage(refused) {
+  const names = refused.map((config) => config.refusal.client);
+  const options = [["claude", "--claude", "Claude Code"], ["codex", "--codex", "Codex"]].filter(([id]) => !names.includes(id))
+    .map(([, flag, label]) => `com8 setup ${flag} registers only ${label}`);
+  options.push("com8 setup --no-clients installs COM8 without registering a client");
+  return [...refused.map((config) => config.refusal.message), `Nothing was changed. Fix that and run setup again, or: ${options.join("; ")}.`].join("\n");
+}
+
 // Plain `com8 setup` without a terminal applies its default selection, which
 // automation relies on. Say what that selection does before changing anything.
-function showDefaultPlan(f) {
+// Any other run shows the same plan before it refuses a client's file.
+function showDefaultPlan(f, configs = {}, { narrated = true } = {}) {
   const saved = readJson(ledgerPath());
-  log("No interactive terminal, so setup applies its default plan:");
+  log(narrated ? "No interactive terminal, so setup applies its default plan:" : "Setup plan:");
   log(`  - stage COM8 ${pkg.version} in ${dataRoot()} and make it current`);
-  if (f.claude) log(executable("claude") ? `  - register COM8 with Claude Code (${settingsPath()})` : "  - skip Claude Code: its CLI is not on PATH");
-  if (f.codex) log(executable("codex") ? `  - register COM8 with Codex (${codexHome()})` : "  - skip Codex: its CLI is not on PATH");
+  const client = (id, label, cli, where) => {
+    if (configs[id]?.refusal) log(`  - ${label}: setup refuses to write ${configs[id].file} (why below)`);
+    else log(executable(cli) ? `  - register COM8 with ${label} (${configs[id] ? describeConfig(configs[id]) : where})` : `  - skip ${label}: its CLI is not on PATH`);
+  };
+  if (f.claude) client("claude", "Claude Code", "claude", settingsPath());
+  if (f.codex) client("codex", "Codex", "codex", codexHome());
   if (f.antigravity || saved.clients?.antigravity) log(executable("agy") ? `  - install the COM8 plugin in Antigravity CLI (${antigravityStore()})` : "  - skip Antigravity CLI: agy is not on PATH");
   log(!f.noService && (f.service || saved.service) ? "  - refresh the installed daemon service" : "  - leave the daemon service unchanged");
   showTools({ all: true });
@@ -522,10 +551,11 @@ function showDefaultPlan(f) {
 export async function runSetup(argv, { narratePlan = false } = {}) {
   if (wantsHelp(argv)) return printHelp(argv.includes("--uninstall") ? "uninstall" : "setup");
   const f = parseFlags(argv);
-  if (!f.uninstall && f.claude) assertManagedPath(settingsPath());
-  if (!f.uninstall && f.codex) assertManagedPath(path.join(codexHome(), "config.toml"));
+  const configs = f.uninstall ? {} : clientConfigs(f);
+  const refused = Object.values(configs).filter((config) => config.refusal);
+  if (!f.dryRun && !f.uninstall && (narratePlan || refused.length)) showDefaultPlan(f, configs, { narrated: narratePlan });
+  if (refused.length && !f.dryRun) throw new Error(refusalMessage(refused));
   if (!f.uninstall && f.antigravity) assertManagedPath(antigravityStore());
-  if (narratePlan && !f.dryRun && !f.uninstall) showDefaultPlan(f);
   if (f.dryRun) {
     if (f.uninstall) {
       log(`[dry-run] would remove only owned registrations and executable links; preserve ${stateRoot()}`);
@@ -538,16 +568,25 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       const saved = readJson(ledgerPath());
       const antigravity = f.antigravity || (!f.noClients && !!saved.clients?.antigravity);
       const integration = (f.claude || f.codex || antigravity) ? buildIntegration(pkgDir, { dry: true }) : null;
-      if (f.claude) claudeInstall(true, integration);
-      if (f.codex) await codexInstall(true, integration);
+      if (f.claude) {
+        if (configs.claude.refusal) log(`[dry-run] would refuse Claude Code: setup will not write ${configs.claude.file} (why below)`);
+        else claudeInstall(true, integration);
+      }
+      if (f.codex) {
+        if (configs.codex.refusal) log(`[dry-run] would refuse Codex: setup will not write ${configs.codex.file} (why below)`);
+        else await codexInstall(true, integration);
+      }
       if (antigravity) antigravityPlan(integration, saved.clients?.antigravity, { named: f.antigravity, log });
       if (!f.noService && (f.service || saved.service)) await installService(true, undefined, saved.service, { inherit: f.serviceInherit });
       showTools({ all: true });
+      if (refused.length) throw new Error(refusalMessage(refused));
     }
     return;
   }
   if (!f.uninstall && !narratePlan) showTools({ all: false });
-  await withInstallLock(async () => {
+  // Client CLIs write these files too; say afterwards if one replaced a link.
+  const watched = [f.claude && settingsPath(), f.codex && codexConfigPath()].filter(Boolean).map(watchLink);
+  try { await withInstallLock(async () => {
     const saved = readJson(ledgerPath(), { schema: 1, releases: [], clients: {}, links: {} });
     saved.clients ||= {}; saved.links ||= {}; saved.releases ||= []; saved.integrations ||= [];
     if (f.uninstall) {
@@ -739,7 +778,7 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       if (!recoveryFailures.length && integration?.created && !saved.integrations.some((item) => item.root === integration.root)) removeIntegration(integration);
       throw new Error(`Activation failed; previous payload restored. ${error.message}${recoveryFailures.length ? " Client registry recovery needs attention: " + recoveryFailures.join("; ") : ""}`);
     }
-  });
+  }); } finally { for (const report of watched) { const line = report(); if (line) log(line); } }
 }
 
 export async function runRollback(argv = []) {
@@ -756,7 +795,8 @@ export async function runRollback(argv = []) {
   // Do not replace its service's code pointer with a directory lacking com8.py.
   if (legacy && saved.service) throw new Error("Legacy rollback requires restoring or removing the managed daemon service first; the old package has no durable kernel. No pointer or client changes made. Keep the retained new archive for lifecycle commands.");
   if (argv.includes("--dry-run")) { log(`[dry-run] would restore ${saved.previous}; identities and mail stay at ${stateRoot()}`); return; }
-  await withInstallLock(async () => {
+  const watched = [saved.clients?.claude && settingsPath(), saved.clients?.codex && codexConfigPath()].filter(Boolean).map(watchLink);
+  try { await withInstallLock(async () => {
     const from = linkTarget();
     const claudeBefore = saved.clients?.claude ? snapshotClaude() : null;
     if (claudeBefore) checkClaudeOwnership(saved.clients.claude, claudeBefore);
@@ -835,7 +875,7 @@ export async function runRollback(argv = []) {
       if (!failures.length && integration?.created) removeIntegration(integration);
       throw new Error(`Rollback activation failed; original payload restored: ${error.message}${failures.length ? "; client registry recovery needs attention: " + failures.join("; ") : ""}`);
     }
-  });
+  }); } finally { for (const report of watched) { const line = report(); if (line) log(line); } }
 }
 
 export async function runDoctor(argv = []) {
@@ -896,9 +936,15 @@ export async function runDoctor(argv = []) {
       return [["source commit", `${manifest.source?.commit || "unknown"}${manifest.source?.dirty ? " (modified checkout)" : ""}`],
         ["installed MCP", path.join(cur, "src/cli.mjs")], ["installed daemon", path.join(cur, "vendor/lib/com8.py")]];
     });
+    await check("Codex config", () => {
+      const config = clientConfig("codex", codexConfigPath());
+      return config.link ? [["Codex config", `symlink to ${config.link.target}; setup writes through it`]] : [];
+    });
     await check("Claude settings", () => {
+      const config = clientConfig("claude", settingsPath());
       const s = readSettings();
-      return [["claude marketplace", s.extraKnownMarketplaces?.[MARKET_ID]?.source?.path || "not registered"],
+      return [["Claude settings", config.link ? `symlink to ${config.link.target}; setup writes through it` : existsSync(config.file) ? config.file : "none yet"],
+        ["claude marketplace", s.extraKnownMarketplaces?.[MARKET_ID]?.source?.path || "not registered"],
         ["claude plugin enabled", s.enabledPlugins?.[PLUGIN_ID] ? "ok" : "not enabled"]];
     });
     // Client CLIs run only with --clients, and only for the clients this installation registered.

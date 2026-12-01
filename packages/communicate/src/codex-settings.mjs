@@ -5,7 +5,8 @@ import { existsSync, realpathSync, mkdirSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
-import { home, assertManagedPath } from "./lifecycle.mjs";
+import { home } from "./lifecycle.mjs";
+import { clientConfig } from "./client-config.mjs";
 
 const ID = "communicate@communicate";
 const settingsPath = () => path.resolve(process.env.CODEX_HOME || path.join(home(), ".codex"), "config.toml");
@@ -13,7 +14,8 @@ const canonical = (file) => existsSync(file) ? realpathSync(file) : path.join(re
 const samePath = (a, b) => canonical(a) === canonical(b);
 
 async function withConfig(operation) {
-  assertManagedPath(settingsPath());
+  // A link that passes setup's rule is written through: Codex is given the file it leads to (canonical below).
+  clientConfig("codex", settingsPath());
   mkdirSync(path.dirname(settingsPath()), { recursive: true, mode: 0o700 });
   // The environment is passed on by name: some Node versions give a child started without `env` the process's real
   // environment, not a process.env its caller replaced.

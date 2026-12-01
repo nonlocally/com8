@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import net from "node:net";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const pkg = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -274,4 +275,166 @@ test("the MCP launchers name a missing node and say how to get it", () => {
     assert(result.stderr.includes("https://nodejs.org/"), result.stderr);
     assert(!result.stderr.includes("exec: node"), result.stderr);
   }
+});
+
+// ---- A symlinked client settings file: write through a safe link, refuse every other ----
+
+const ORIGINAL = { permissions: { allow: ["Read(/fixture)"] }, enabledPlugins: { "other@fixture": true } };
+const canonicalJson = (value) => JSON.stringify(value, null, 2) + "\n";
+// A dotfiles folder in the case's home, and ~/.claude/settings.json linked to its file by a relative link.
+function dotfiles(box, { mode = 0o644 } = {}) {
+  const folder = path.join(box.home, "dotfiles/claude"), target = path.join(folder, "settings.json");
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(target, canonicalJson(ORIGINAL), { mode });
+  fs.chmodSync(target, mode);
+  const text = "../dotfiles/claude/settings.json";
+  fs.symlinkSync(text, box.settings);
+  return { folder, target, text };
+}
+const isLinkTo = (file, text) => fs.lstatSync(file).isSymbolicLink() && fs.readlinkSync(file) === text;
+const json = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+
+// The same release under another version, so that an update and a rollback change the registration.
+let nextEntry;
+function nextArtifact() {
+  if (nextEntry) return nextEntry;
+  const next = path.join(temp, "next-artifact");
+  fs.mkdirSync(next);
+  for (const name of ["src", "vendor", "package.json", "LICENSE"]) fs.cpSync(path.join(pkg, name), path.join(next, name), { recursive: true });
+  fs.symlinkSync(path.join(pkg, "node_modules"), path.join(next, "node_modules"));
+  const metadata = json(path.join(next, "package.json"));
+  metadata.version = "0.7.1-fixture";
+  fs.writeFileSync(path.join(next, "package.json"), JSON.stringify(metadata));
+  const file = path.join(next, "vendor/release.json"), manifest = json(file);
+  manifest.version = metadata.version;
+  for (const [prefix, rows] of [["vendor", manifest.files], ["", manifest.packageFiles]])
+    for (const name of Object.keys(rows)) rows[name] = createHash("sha256").update(fs.readFileSync(path.join(next, prefix, name))).digest("hex");
+  fs.writeFileSync(file, JSON.stringify(manifest));
+  return (nextEntry = path.join(next, "src/com8.mjs"));
+}
+
+test("setup, update, rollback and uninstall write through a dotfiles link to its file and keep the link", () => {
+  const box = sandbox();
+  const { folder, target, text } = dotfiles(box);
+  const preview = box.run(["setup", "--claude", "--dry-run"]).stdout;
+  assert(preview.includes(`${box.settings}, a symlink: setup writes ${fs.realpathSync(target)} and keeps the link`), preview);
+  assert(isLinkTo(box.settings, text) && fs.readFileSync(target, "utf8") === canonicalJson(ORIGINAL), "a dry run changed the link or its file");
+
+  box.run(["setup", "--claude"]);
+  assert(isLinkTo(box.settings, text), "setup replaced the link");
+  const first = json(target).extraKnownMarketplaces?.communicate?.source?.path;
+  assert(first?.includes(`${path.sep}integrations${path.sep}`), "setup did not register the marketplace in the linked file");
+  assert.equal(json(target).enabledPlugins["communicate@communicate"], true);
+  assert.equal(json(target).enabledPlugins["other@fixture"], true, "setup lost an unrelated setting");
+  assert.equal(fs.statSync(target).mode & 0o777, 0o644, "setup changed the linked file's mode");
+  const listBackups = () => fs.readdirSync(path.dirname(box.settings)).filter((name) => name.startsWith("settings.json.communicate-backup-")).sort();
+  const backups = listBackups();
+  assert.equal(backups.length, 1, "no private backup beside the link");
+  assert.equal(fs.readFileSync(path.join(path.dirname(box.settings), backups[0]), "utf8"), canonicalJson(ORIGINAL), "the backup does not hold the file's earlier content");
+  assert.deepEqual(fs.readdirSync(folder), ["settings.json"], "setup left files in the dotfiles folder");
+
+  // An update to another release rewrites the registration, and a rollback rewrites it again. Each writes the
+  // linked file (a new backup of it each time) and keeps the link.
+  const next = nextArtifact();
+  box.run(["update", "--claude"], { entry: next });
+  assert(isLinkTo(box.settings, text), "update replaced the link");
+  assert.equal(listBackups().length, 2, "update did not write the linked file");
+  assert.equal(json(path.join(box.data, "install.json")).current.includes("0.7.1-fixture"), true, "update did not activate the other release");
+  box.run(["rollback"], { entry: next });
+  assert(isLinkTo(box.settings, text), "rollback replaced the link");
+  assert.equal(listBackups().length, 3, "rollback did not write the linked file");
+  assert.equal(json(target).extraKnownMarketplaces.communicate.source.path, first, "rollback did not restore the first registration in the linked file");
+
+  box.run(["uninstall", "--claude"], { entry: next });
+  assert(isLinkTo(box.settings, text), "uninstall replaced the link");
+  // Uninstall puts back the keys setup owns, as it does for a plain file: an emptied parent object can remain.
+  const restored = Object.fromEntries(Object.entries(json(target)).filter(([, value]) => JSON.stringify(value) !== "{}"));
+  assert.deepEqual(restored, ORIGINAL, "uninstall did not restore the linked file's content");
+  assert.deepEqual(fs.readdirSync(folder), ["settings.json"], "a step left files in the dotfiles folder");
+});
+
+test("a failed activation restores the linked file and keeps the link", () => {
+  const box = sandbox();
+  const { target, text } = dotfiles(box);
+  fs.writeFileSync(path.join(box.home, "fail-activation"), "fixture");
+  const { stderr } = box.run(["setup", "--claude"], { ok: false });
+  assert.match(stderr, /Activation failed; previous payload restored/);
+  assert(isLinkTo(box.settings, text), "the failed setup replaced the link");
+  // Recovery puts back the keys setup owns, as it does for a plain file (it may leave an empty parent object).
+  const after = json(target);
+  assert.equal(after.extraKnownMarketplaces?.communicate, undefined, "the failed setup left its marketplace in the linked file");
+  assert.equal(after.enabledPlugins["communicate@communicate"], undefined, "the failed setup left its plugin enabled in the linked file");
+  assert.deepEqual({ permissions: after.permissions, enabledPlugins: after.enabledPlugins }, ORIGINAL, "the failed setup changed other settings");
+});
+
+test("setup says so when a client CLI replaces the link with a file", () => {
+  const box = sandbox();
+  const { target } = dotfiles(box);
+  fs.writeFileSync(path.join(box.home, "claude-replaces-link"), "fixture");
+  const { stdout } = box.run(["setup", "--claude"]);
+  assert(stdout.includes(`warning: ${box.settings} was a symlink to ${target}, and a client CLI replaced it with a regular file`), stdout);
+  assert(!fs.lstatSync(box.settings).isSymbolicLink(), "the fixture client did not replace the link");
+  assert(stdout.includes(`ln -sf ${target} ${box.settings}`), stdout);
+});
+
+for (const [name, prepare, reason] of [
+  ["a dangling link", (box) => fs.symlinkSync(path.join(box.home, "missing/settings.json"), box.settings), /nothing is there \(a dangling link\)/],
+  ["a link to another account's file", (box) => fs.symlinkSync("/etc/hosts", box.settings), /the file belongs to another account \(root\)/],
+  ["a link to a folder", (box) => { fs.mkdirSync(path.join(box.home, "dotfiles/claude"), { recursive: true }); fs.symlinkSync(path.join(box.home, "dotfiles/claude"), box.settings); }, /does not lead to a regular file/],
+  ["a link in a folder anyone can write", (box) => { dotfiles(box); fs.chmodSync(path.dirname(box.settings), 0o777); }, /another account can write .*\.claude, so it could replace the link/],
+  ["a link to a file in a group-writable folder", (box) => { const { folder } = dotfiles(box); fs.chmodSync(folder, 0o775); }, /another account can write .*dotfiles.claude, so it could replace the file/],
+  ["a link to a file anyone can write", (box) => dotfiles(box, { mode: 0o666 }), /another account can write the file/],
+  ["a chain of links", (box) => { const { target } = dotfiles(box); fs.renameSync(box.settings, path.join(box.home, "middle-link")); fs.symlinkSync(path.join(box.home, "middle-link"), box.settings); assert(fs.existsSync(target)); }, /leads to another link \(a chain of links\)/],
+  ["a link through a linked folder", (box) => { const { folder } = dotfiles(box); fs.rmSync(box.settings); fs.symlinkSync(folder, path.join(box.home, "linked-folder")); fs.symlinkSync(path.join(box.home, "linked-folder/settings.json"), box.settings); }, /passes through another link/],
+]) {
+  test(`setup shows its plan, then refuses ${name} with the link, its target and the choices`, () => {
+    const box = sandbox();
+    prepare(box);
+    const before = fs.readlinkSync(box.settings);
+    const { stdout, stderr } = box.run(["setup", "--claude"], { ok: false });
+    assert(stdout.includes("Setup plan:") && stdout.includes("Claude Code: setup refuses to write"), `no plan before the refusal\n${stdout}`);
+    assert.match(stderr, reason, stderr);
+    assert(stderr.includes(`through the symlink ${box.settings} -> `), `the refusal did not name the link and its target\n${stderr}`);
+    assert(stderr.includes("com8 setup --codex registers only Codex") && stderr.includes("com8 setup --no-clients"), `the refusal gave no choices\n${stderr}`);
+    assert.equal(fs.readlinkSync(box.settings), before, "the refusal changed the link");
+    assert(!fs.existsSync(box.data), "the refusal changed the installation");
+  });
+}
+
+test("plain non-interactive setup and a dry run show the plan before refusing a link", () => {
+  const box = sandbox({ codex: "none" });
+  fs.symlinkSync(path.join(box.home, "missing/settings.json"), box.settings);
+  const plain = box.run(["setup"], { ok: false });
+  assert(plain.stdout.includes("No interactive terminal, so setup applies its default plan:"), plain.stdout);
+  assert(plain.stdout.includes("Claude Code: setup refuses to write"), plain.stdout);
+  assert.match(plain.stderr, /dangling link[\s\S]*com8 setup --codex registers only Codex; com8 setup --no-clients/, plain.stderr);
+  const dry = box.run(["setup", "--dry-run", "--claude"], { ok: false });
+  assert.match(dry.stdout, /payload[\s\S]*would refuse Claude Code: setup will not write/, dry.stdout);
+  assert.match(dry.stderr, /dangling link/, dry.stderr);
+  assert(!fs.existsSync(box.data), "a refusal changed the installation");
+});
+
+test("Codex's config.toml follows the same rule", () => {
+  const box = sandbox();
+  fs.mkdirSync(box.env.CODEX_HOME);
+  const config = path.join(box.env.CODEX_HOME, "config.toml");
+  fs.symlinkSync(path.join(box.home, "missing/config.toml"), config);
+  const refused = box.run(["setup", "--codex", "--dry-run"], { ok: false });
+  assert.match(refused.stderr, new RegExp(`Codex configuration through the symlink ${config.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} -> .*dangling link`), refused.stderr);
+  assert(refused.stderr.includes("com8 setup --claude registers only Claude Code"), refused.stderr);
+  fs.rmSync(config);
+  fs.mkdirSync(path.join(box.home, "dotfiles/codex"), { recursive: true });
+  const target = path.join(box.home, "dotfiles/codex/config.toml");
+  fs.writeFileSync(target, "", { mode: 0o600 });
+  fs.symlinkSync(target, config);
+  const planned = box.run(["setup", "--codex", "--dry-run"]).stdout;
+  assert(planned.includes(`config.toml is a symlink, so Codex is given ${fs.realpathSync(target)} to write`), planned);
+  assert.deepEqual(box.calls("codex"), [], "a dry run ran codex");
+});
+
+test("doctor says where setup writes a linked settings file", () => {
+  const box = sandbox();
+  const { target } = dotfiles(box);
+  const shown = box.run(["doctor"]).stdout;
+  assert(shown.includes(`Claude settings          symlink to ${fs.realpathSync(target)}; setup writes through it`), shown);
 });
