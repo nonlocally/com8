@@ -755,6 +755,10 @@ test("group write is accepted only for this user's private group", async () => {
   // initgroups gives a user's supplementary groups when it is set.
   assert.equal(isUserPrivateGroup(1000, { ...alice, nsswitch: alice.nsswitch + "initgroups: files sss\n" }), false, "initgroups from a directory");
   assert.equal(isUserPrivateGroup(1000, { ...alice, nsswitch: alice.nsswitch + "initgroups: files\n" }), true, "initgroups from the files alone");
+  // glibc also reads a line with a space before its colon.
+  assert.equal(isUserPrivateGroup(1000, { ...alice, nsswitch: alice.nsswitch + "group : files sss\n" }), false, "`group : files sss`");
+  assert.equal(isUserPrivateGroup(1000, { ...alice, nsswitch: alice.nsswitch + "initgroups\t: files sss\n" }), false, "`initgroups : files sss`");
+  assert.equal(isUserPrivateGroup(1000, { ...alice, nsswitch: "passwd : files\ngroup : files\n" }), true, "`group : files` alone");
   assert.equal(isUserPrivateGroup(1000, { ...alice, platform: "darwin" }), false, "macOS keeps its groups in Directory Services");
   // Here (a macOS staff group, or a Linux primary group with other members), group write is refused, with the fix.
   if (!isUserPrivateGroup(process.getgid())) {
@@ -885,4 +889,18 @@ test("the Linux ACL probe reads the ACL attributes, and cannot-tell means no exc
   const plain = path.join(temp, "acl-probe-file");
   fs.writeFileSync(plain, "x");
   assert.equal(posixAcl(plain), process.platform === "linux" ? false : null);
+});
+
+test("a group-writable settings file is excused only when its folder has no ACL its new copy would inherit", async () => {
+  const { targetGroupWriteSafe } = await import(path.join(pkg, "src/client-config.mjs"));
+  const linux = { platform: "linux", nsswitch: "passwd: files\ngroup: files\n", group: "alice:x:1000:\n",
+    passwd: "alice:x:1000:1000::/home/alice:/bin/bash\n", user: "alice", uid: 1000, primary: 1000 };
+  const file = "/home/alice/dotfiles/settings.json", folder = "/home/alice/dotfiles";
+  const groupWritable = { gid: 1000, mode: 0o100664 };
+  // A 0755 folder with only a default ACL (user:bob:rwx) shows nothing in its mode, but the temporary file setup makes
+  // there inherits it, and setup then gives it the file's group-writable mode: bob could write the new settings.
+  assert.equal(targetGroupWriteSafe(file, groupWritable, { ...linux, acl: (where) => where === folder }), false, "a folder with an ACL");
+  assert.equal(targetGroupWriteSafe(file, groupWritable, { ...linux, acl: (where) => (where === folder ? null : false) }), false, "a folder whose ACL cannot be read");
+  assert.equal(targetGroupWriteSafe(file, groupWritable, { ...linux, acl: () => false }), true, "no ACL on the file or its folder");
+  assert.equal(targetGroupWriteSafe(file, { gid: 1000, mode: 0o100644 }, { ...linux, acl: () => true }), true, "a file without group write needs no excuse");
 });

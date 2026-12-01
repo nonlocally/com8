@@ -43,8 +43,9 @@ let accountFiles;
 const entries = (text) => text.split("\n").filter((line) => line.trim() && !line.trimStart().startsWith("#"));
 // The sources /etc/nsswitch.conf names for a database, one list per line that names it. glibc versions differ on which
 // of two lines they read, so a check needs every one.
-const sources = (nsswitch, database) => entries(nsswitch).map((entry) => entry.replace(/#.*/, "").trim())
-  .filter((entry) => entry.startsWith(`${database}:`)).map((entry) => entry.slice(entry.indexOf(":") + 1).trim().split(/\s+/).join(" "));
+// glibc also reads `group : files`, with space before the colon.
+const sources = (nsswitch, database) => entries(nsswitch).map((entry) => entry.replace(/#.*/, "").trim().match(/^(\w+)\s*:(.*)$/))
+  .filter((match) => match?.[1] === database).map((match) => match[2].trim().split(/\s+/).join(" "));
 const filesAlone = (nsswitch, database) => { const lines = sources(nsswitch, database); return lines.length > 0 && lines.every((line) => line === "files"); };
 export function isUserPrivateGroup(gid, options = {}) {
   accountFiles ??= { group: localFile("/etc/group"), passwd: localFile("/etc/passwd"), nsswitch: localFile("/etc/nsswitch.conf") };
@@ -91,6 +92,14 @@ export function posixAcl(file, { run = runQuiet, python = process.env.COM8_PYTHO
 export function groupWriteExcused(file, stat, options = {}) {
   if (!(stat.mode & 0o020)) return true;
   return isUserPrivateGroup(stat.gid, options) && (options.acl || posixAcl)(file) === false;
+}
+// The settings file setup writes is a new temporary file in the target's folder, given the target's mode. A default
+// ACL on that folder (which its mode bits do not show) passes to the new file, and the file's group-write bit then
+// opens it to the accounts that ACL names. So a group-writable target is excused only when its folder has no ACL
+// either; one that cannot be read counts as one.
+export function targetGroupWriteSafe(file, stat, options = {}) {
+  if (!(stat.mode & 0o020)) return true;
+  return groupWriteExcused(file, stat, options) && (options.acl || posixAcl)(path.dirname(file)) === false;
 }
 // Whether an account other than the owner can write it: world write, or group write that is not excused.
 const othersMayWrite = (stat, file) => (stat.mode & 0o002) !== 0 || !groupWriteExcused(file, stat);
@@ -196,6 +205,8 @@ function judgeLink(client, file, info, text, target) {
   let write;
   try { write = assertManagedPath(target); }
   catch (error) { refuse(/symlinked/i.test(error.message) ? `the path to the file passes through another link (${error.message})` : error.message); }
+  if (!targetGroupWriteSafe(write, leadsTo))
+    refuse(`the file is group-writable and its folder ${path.dirname(write)} may carry an access control list the new copy would inherit${fix(write)}`);
   const openTargetFolder = writableByOthers(path.dirname(write));
   if (openTargetFolder) refuse(`another account can write ${openTargetFolder}, so it could replace the file${fix(openTargetFolder)}`);
   const granted = aclWritable([...new Set([...folders(path.dirname(file)), ...folders(path.dirname(write))]), write]);
