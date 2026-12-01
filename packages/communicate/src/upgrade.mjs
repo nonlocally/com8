@@ -137,10 +137,17 @@ function pathCopies() {
     if (seen.has(real) || real === own || real.startsWith(own + path.sep)) continue;
     seen.add(real);
     const brew = homebrewVersion(real);
-    let version = brew;
+    let version = brew, kind = brew ? "homebrew" : "other";
     if (!version && real.endsWith(`${path.sep}src${path.sep}com8.mjs`))
       version = readJson(path.join(path.dirname(path.dirname(real)), "package.json"), {}).version || null;
-    if (version) copies.push({ file, version, homebrew: brew !== null });
+    // A release archive's own launcher: <release>/bin/com8 beside src/com8.mjs and package.json.
+    const root = path.dirname(path.dirname(real));
+    if (!version && path.basename(real) === "com8" && path.basename(path.dirname(real)) === "bin" &&
+        fs.existsSync(path.join(root, "src", "com8.mjs"))) {
+      version = readJson(path.join(root, "package.json"), {}).version || null;
+      kind = "archive";
+    }
+    if (version) copies.push({ file, version, kind });
   }
   return copies;
 }
@@ -258,7 +265,8 @@ function consume(response, url, limit, onChunk) {
     response.on("data", (chunk) => {
       total += chunk.length;
       if (total > limit) return response.destroy(new Error(`the response from ${url.host} exceeds the ${limit}-byte limit`));
-      try { onChunk(chunk); } catch (error) { response.destroy(error); }
+      // Storing the chunk failed here, not on the network: report it as it is.
+      try { onChunk(chunk); } catch (error) { reject(error); response.destroy(); }
     });
     response.once("error", (error) => reject(error.code ? describe(error, url.host) : error));
     response.once("end", () => {
@@ -390,10 +398,18 @@ function prepareParents(root, parts) {
   }
 }
 
-export function extractRelease(archive, into, top) {
+export function extractRelease(archive, into, top, { limit = MAX_UNPACKED } = {}) {
+  const tooLarge = () => new Error(`the archive unpacks to more than ${limit} bytes`);
   let data;
-  try { data = zlib.gunzipSync(fs.readFileSync(archive), { maxOutputLength: MAX_UNPACKED }); }
-  catch (error) { throw new Error(`the archive is not a readable gzip file within ${MAX_UNPACKED} bytes: ${error.message}`); }
+  try { data = zlib.gunzipSync(fs.readFileSync(archive), { maxOutputLength: limit }); }
+  catch (error) {
+    if (error.code === "ERR_BUFFER_TOO_LARGE" || error instanceof RangeError) throw tooLarge();
+    throw new Error(`the archive is not a readable gzip file: ${error.message}`);
+  }
+  // Hard links are copies, so they count toward the limit as well.
+  let unpacked = data.length, release = null;
+  const root = () => release ??= fs.realpathSync.native(path.join(into, top));
+  const inside = (real) => real === root() || real.startsWith(root() + path.sep);
   const links = [];
   let offset = 0, pax = {}, longName = null, longLink = null, ended = false;
   while (offset + 512 <= data.length) {
@@ -430,41 +446,55 @@ export function extractRelease(archive, into, top) {
     const target = path.join(into, ...parts);
     const mode = tarNumber(header.subarray(100, 108)) & 0o755;
     prepareParents(into, parts);
+    const create = (action) => {
+      try { action(); }
+      catch (error) {
+        if (error.code === "EEXIST") throw new Error(`archive entry ${quote(name)} appears twice`);
+        throw new Error(`could not extract archive entry ${quote(name)}: ${error.message}`);
+      }
+    };
     if (type === "5") {
       let stat = null;
       try { stat = fs.lstatSync(target); } catch (error) { if (error.code !== "ENOENT") throw error; }
-      if (!stat) fs.mkdirSync(target, { mode: mode | 0o700 });
+      if (!stat) create(() => fs.mkdirSync(target, { mode: mode | 0o700 }));
       else if (!stat.isDirectory()) throw new Error(`archive entry replaces a link or file with a folder: ${quote(name)}`);
     } else if (type === "0" || type === "7") {
-      fs.writeFileSync(target, body, { flag: "wx", mode: mode | 0o600 });
+      create(() => fs.writeFileSync(target, body, { flag: "wx", mode: mode | 0o600 }));
     } else if (type === "2") {
       if (!linkname || linkname.includes("\0") || linkname.startsWith("/"))
         throw new Error(`archive link ${quote(name)} has an absolute or empty target`);
       const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(parts.join("/")), linkname));
       if (resolved !== top && !resolved.startsWith(top + "/"))
         throw new Error(`archive link ${quote(name)} points outside the release folder`);
-      fs.symlinkSync(linkname, target);
+      create(() => fs.symlinkSync(linkname, target));
       links.push({ target, name });
     } else if (type === "1") {
+      // Resolve the source as the OS will before reading a byte: links on its way may lead outside.
       const source = path.join(into, ...entryPath(linkname, top));
-      let stat = null;
-      try { stat = fs.lstatSync(source); } catch {}
-      if (!stat?.isFile()) throw new Error(`archive hard link ${quote(name)} does not name an extracted file`);
-      fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
+      let real = null, stat = null;
+      try {
+        real = fs.realpathSync.native(source);
+        stat = inside(real) ? fs.statSync(real) : null;
+      } catch {}
+      if (!stat?.isFile())
+        throw new Error(`archive hard link ${quote(name)} does not name a file inside the release folder`);
+      unpacked += stat.size;
+      if (unpacked > limit) throw tooLarge();
+      create(() => fs.copyFileSync(real, target, fs.constants.COPYFILE_EXCL));
       fs.chmodSync(target, (stat.mode & 0o755) | 0o600);
     } else {
       throw new Error(`archive entry ${quote(name)} has an unsupported type (${quote(type)})`);
     }
   }
   if (!ended) throw new Error("archive has no end-of-archive marker");
+  try { root(); } catch { throw new Error(`the archive has no ${top}/ folder`); }
   // Links were each checked alone; a chain of them must also resolve inside.
   // The OS resolver follows ".." after a link physically, as every later reader
   // will; fs.realpathSync's JavaScript resolver would normalize it lexically.
-  const release = fs.realpathSync.native(path.join(into, top));
   for (const { target, name } of links) {
     let real = null;
     try { real = fs.realpathSync.native(target); } catch {}
-    if (!real || (real !== release && !real.startsWith(release + path.sep)))
+    if (!real || !inside(real))
       throw new Error(`archive link ${quote(name)} does not resolve inside the release folder`);
   }
   return release;
@@ -510,10 +540,12 @@ function packageManagerNotes(copies, target, activeDir) {
   const link = path.join(dataRoot(), "bin", "com8");
   const runner = fs.existsSync(link) ? link : path.join(activeDir, "src", "com8.mjs");
   for (const copy of copies.filter((item) => compareVersions(item.version, target) < 0)) {
-    lines.push(copy.homebrew
+    lines.push(copy.kind === "homebrew"
       ? `Homebrew's com8 ${copy.version} (${copy.file}) stays at ${copy.version} until Homebrew upgrades it:\n` +
         `  HOMEBREW_NO_INSTALL_CLEANUP=1 brew upgrade nonlocally/tap/com8`
-      : `Another com8 copy, ${copy.version} at ${copy.file}, stays at ${copy.version} until whatever installed it upgrades it.`);
+      : copy.kind === "archive"
+        ? `COM8 ${copy.version} from a release archive (${copy.file}) stays at ${copy.version}: replace that folder with the new release, or take it off PATH.`
+        : `Another com8 copy, ${copy.version} at ${copy.file}, stays at ${copy.version} until whatever installed it upgrades it.`);
   }
   if (lines.length)
     lines.push(`Runtime commands through an older copy use the active release. While it is older, run setup and update\n` +
@@ -547,14 +579,15 @@ export async function runUpgrade(argv) {
   const active = activeRelease();
   const copies = pathCopies();
   // A Homebrew launcher that is not on PATH (started by its full path) counts too.
-  if (launcher.homebrew && !copies.some((copy) => copy.homebrew))
-    copies.push({ file: path.join(path.dirname(launcher.dir), "bin", "com8"), version: launcher.version, homebrew: true });
+  if (launcher.homebrew && !copies.some((copy) => copy.kind === "homebrew"))
+    copies.push({ file: path.join(path.dirname(launcher.dir), "bin", "com8"), version: launcher.version, kind: "homebrew" });
   if (options.check) {
     const latest = await latestVersion(source);
     const kind = launcher.homebrew ? "Homebrew" : launcher.sourceCheckout ? "source checkout" : "release";
     log(`active:   ${active ? `${active.version} (${active.dir})` : "none; run com8 setup to install one"}`);
     log(`launcher: ${launcher.version} (${kind}, ${launcher.dir})`);
-    for (const copy of copies) log(`copy:     ${copy.version} (${copy.homebrew ? "Homebrew, " : ""}${copy.file})`);
+    const kinds = { homebrew: "Homebrew, ", archive: "release archive, ", other: "" };
+    for (const copy of copies) log(`copy:     ${copy.version} (${kinds[copy.kind]}${copy.file})`);
     log(`latest:   ${latest}`);
     if (active) {
       const order = compareVersions(latest, active.version);
@@ -600,7 +633,12 @@ export async function runUpgrade(argv) {
     const archive = path.join(temp, name);
     const digest = createHash("sha256");
     const fd = fs.openSync(archive, "wx", 0o600);
-    try { await fetchAsset(assetUrl, source, MAX_ARCHIVE, (chunk) => { digest.update(chunk); fs.writeSync(fd, chunk); }); }
+    const store = (chunk) => {
+      digest.update(chunk);
+      try { for (let at = 0; at < chunk.length;) at += fs.writeSync(fd, chunk, at); }
+      catch (error) { throw new Error(`could not write the download to ${archive}: ${error.message}`); }
+    };
+    try { await fetchAsset(assetUrl, source, MAX_ARCHIVE, store); }
     finally { fs.closeSync(fd); }
     const actual = digest.digest("hex");
     if (actual !== expected)

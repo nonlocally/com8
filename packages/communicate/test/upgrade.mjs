@@ -674,3 +674,100 @@ test("M8: SIGINT, SIGTERM and SIGHUP during the download remove the temporary fo
     assertUnchanged(w, before, result);
   }
 });
+
+test("M1/M3: hard links stay inside, and malformed archives are named as the archive's fault", { timeout: 120000 }, async (t) => {
+  const w = world(t);
+  fs.writeFileSync(path.join(w.root, "canary-secret"), "CANARY\n");
+  const before = snapshot(w.data);
+  const top = "com8-9.2.0";
+  const cases = [
+    // Each link stays inside on paper; together they climb to the test's folder.
+    ["hardlink-chain", [{ name: `${top}/deep`, type: "dir" }, { name: `${top}/deep/up`, type: "symlink", linkname: ".." },
+      { name: `${top}/c1`, type: "symlink", linkname: "deep/up/.." }, { name: `${top}/c2`, type: "symlink", linkname: "c1/.." },
+      { name: `${top}/c3`, type: "symlink", linkname: "c2/.." }, { name: `${top}/c4`, type: "symlink", linkname: "c3/.." },
+      { name: `${top}/stolen`, type: "hardlink", linkname: `${top}/c4/canary-secret` }],
+      /archive hard link "com8-9\.2\.0\/stolen" does not name a file inside the release folder/],
+    ["duplicate", [{ name: `${top}/README.md`, type: "file", data: "again" }], /archive entry "com8-9\.2\.0\/README\.md" appears twice/],
+    ["hardlink-onto-link", [{ name: `${top}/node_modules/.bin/fixture`, type: "hardlink", linkname: `${top}/README.md` }],
+      /archive entry "com8-9\.2\.0\/node_modules\/\.bin\/fixture" appears twice/],
+  ];
+  for (const [key, extra, message] of cases) {
+    const fixture = await origin(t, { releases: { "9.2.0": release("9.2.0", { extra, key: `-${key}` }) } });
+    const result = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+    assert.equal(result.status, 1, `${key}: ${result.out}`);
+    assert.match(result.stderr, message, key);
+    assert.doesNotMatch(result.stderr, /EEXIST|ENOENT/, key);
+    assertUnchanged(w, before, result);
+  }
+  const empty = await origin(t, { releases: { "9.2.0": release("9.2.0", { onlyExtra: true, key: "-empty" }) } });
+  const result = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: empty.url } });
+  assert.equal(result.status, 1, result.out);
+  assert.match(result.stderr, /the archive has no com8-9\.2\.0\/ folder/);
+  assertUnchanged(w, before, result);
+});
+
+test("M2: hard-link copies count toward the unpacked limit", { timeout: 60000 }, async (t) => {
+  const w = world(t);
+  const top = "com8-9.2.0";
+  const big = "x".repeat(1024 * 1024);
+  const { archive } = release("9.2.0", { key: "-amplify", extra: [{ name: `${top}/big`, type: "file", data: big },
+    { name: `${top}/h1`, type: "hardlink", linkname: `${top}/big` }, { name: `${top}/h2`, type: "hardlink", linkname: `${top}/big` }] });
+  const file = path.join(w.root, "amplify.tar.gz");
+  fs.writeFileSync(file, archive);
+  // Extract in a child under the test's private home, with a small limit.
+  const extract = (limit) => {
+    const into = fs.mkdtempSync(path.join(w.root, "into-"));
+    const script = `import { extractRelease } from ${JSON.stringify(pathToFileURL(path.join(pkg, "src/upgrade.mjs")).href)};
+try { extractRelease(process.argv[1], process.argv[2], "${top}", { limit: Number(process.argv[3]) }); console.log("ACCEPTED"); }
+catch (error) { console.log("REFUSED " + error.message); }`;
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", script, file, into, String(limit)], { env: w.env, encoding: "utf8" });
+    return { out: result.stdout.trim() + result.stderr, into };
+  };
+  const tight = extract(2.5 * 1024 * 1024);
+  assert.match(tight.out, /^REFUSED the archive unpacks to more than 2621440 bytes/);
+  assert.equal(fs.existsSync(path.join(tight.into, top, "h2")), false, "the copy past the limit was written");
+  assert.equal(extract(8 * 1024 * 1024).out, "ACCEPTED");
+});
+
+test("M4: a full disk during the download is a local error, not a network one", { timeout: 60000 }, async (t) => {
+  const w = world(t);
+  const fixture = await origin(t, { releases: good() });
+  const before = snapshot(w.data);
+  const result = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url, COM8_TEST_DISK_FULL: "1" } });
+  assert.equal(result.status, 1, result.out);
+  assert.match(result.stderr, /could not write the download to .*com8-9\.2\.0\.tar\.gz: ENOSPC: no space left on device/);
+  assert.doesNotMatch(result.stderr, /network error/);
+  assert.match(result.stderr, /Nothing was changed/);
+  assertUnchanged(w, before, result);
+});
+
+test("M5: a com8 from an extracted archive on PATH is named with the full-path rule", { timeout: 60000 }, async (t) => {
+  const w = world(t);
+  const archived = path.join(w.root, "opt/com8-9.1.5");
+  fs.mkdirSync(path.join(archived, "bin"), { recursive: true });
+  fs.mkdirSync(path.join(archived, "src"));
+  fs.writeFileSync(path.join(archived, "package.json"), JSON.stringify({ version: "9.1.5" }));
+  fs.writeFileSync(path.join(archived, "src/com8.mjs"), "console.log('ARCHIVE-COPY-RAN');\n");
+  fs.writeFileSync(path.join(archived, "bin/com8"), '#!/usr/bin/env bash\nexec node "$(dirname "$0")/../src/com8.mjs" "$@"\n', { mode: 0o755 });
+  fs.mkdirSync(path.join(w.root, "sysbin"));
+  fs.symlinkSync("../opt/com8-9.1.5/bin/com8", path.join(w.root, "sysbin/com8"));
+  const fixture = await origin(t, { releases: good() });
+  const env = { PATH: [path.join(w.root, "sysbin"), w.env.PATH].join(path.delimiter), COM8_UPGRADE_TEST_ORIGIN: fixture.url };
+  const check = await run(w, ["--check"], { env });
+  assert.equal(check.status, 0, check.out);
+  assert.match(check.stdout, /^copy: +9\.1\.5 \(release archive, .*\/sysbin\/com8\)$/m);
+  const result = await run(w, [], { env });
+  assert.equal(result.status, 0, result.out);
+  assert.match(result.stdout, /COM8 9\.1\.5 from a release archive \(.*\/sysbin\/com8\) stays at 9\.1\.5/);
+  assert.ok(result.stdout.includes(`by the active release's full path, or that copy's own release replaces this one:\n  ${path.join(w.data, "bin/com8")} update`), result.stdout);
+});
+
+test("M7: client and service flags pass through unchanged and none are added", { timeout: 60000 }, async (t) => {
+  const w = world(t);
+  const fixture = await origin(t, { releases: good() });
+  for (const flags of [[], ["--claude"], ["--no-clients", "--no-service"]]) {
+    const result = await run(w, ["--dry-run", ...flags], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+    assert.equal(result.status, 0, result.out);
+    assert.deepEqual(w.calls().at(-1).args, [...flags, "--dry-run"]);
+  }
+});
