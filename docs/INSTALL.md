@@ -410,14 +410,21 @@ releases in the background. In order, it:
    `https://api.github.com/repos/nonlocally/com8/releases/latest` (60
    unauthenticated requests an hour per address). `--version X` skips this step.
 2. downloads `com8-X.tar.gz` and `com8-X.tar.gz.sha256` into a new private
-   temporary folder (mode 0700);
+   temporary folder (mode 0700) under `TMPDIR`, or the system's temporary folder
+   when it is unset;
 3. checks the archive against that SHA-256 before reading anything in it;
 4. extracts it, refusing absolute paths, `..`, links that leave the release
    folder, writes through a link, and anything other than files, folders and links;
 5. checks that the archive's `package.json` and `vendor/release.json` both name X;
-6. runs that release's own `com8 update`, exactly as `./com8-X/bin/com8 update`
-   from the archive would;
-7. removes the temporary folder, also when a step fails.
+6. runs that release's own `com8 update` through `bash`, exactly as
+   `bash ./com8-X/bin/com8 update` from the archive would;
+7. removes the temporary folder, also when a step fails or the command is
+   interrupted. An interrupt before the update starts changes nothing.
+
+The temporary folder needs room for the archive and its extracted copy, about
+40 MB for 0.7.0. Running the launcher through `bash` means a temporary folder on
+a `noexec` mount works. If the default folder is too small or shared, point
+`TMPDIR` at a private folder of your own for the command.
 
 ```sh
 com8 upgrade --dry-run                  # download and verify, then run the new release's update --dry-run

@@ -488,10 +488,13 @@ function verifyRelease(release, version) {
   named("package.json");
   named("vendor/release.json");
   if (fs.existsSync(path.join(release, "release.json"))) named("release.json");
-  const launcher = regular("bin/com8");
-  try { fs.accessSync(launcher, fs.constants.X_OK); } catch { throw new Error(`the archive for ${version} has no executable bin/com8`); }
-  return launcher;
+  // Run through bash, which only reads it: the temporary folder may be on a noexec mount.
+  return regular("bin/com8");
 }
+
+// Signal listeners run when the event loop polls. One immediate can fire before
+// the next poll; the second waits for a full turn, so a queued signal runs first.
+const signalsDelivered = () => new Promise((resolve) => setImmediate(() => setImmediate(resolve)));
 
 function privateTemp() {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "com8-upgrade-"));
@@ -609,12 +612,15 @@ export async function runUpgrade(argv) {
     fs.rmSync(archive);
     const launcherPath = verifyRelease(release, target);
     const args = ["update", ...options.passthrough, ...(options.dryRun ? ["--dry-run"] : [])];
+    // A signal that arrived during the synchronous extraction waits for the event loop. Give it its turn now, so an
+    // interrupt before the update starts still changes nothing (the handler cleans up and exits).
+    await signalsDelivered();
     log(`running COM8 ${target}'s own update: com8 ${args.join(" ")}`);
     const env = { ...process.env };
     delete env.COM8_UPGRADE_LAUNCHER;
-    updateStarted = true;
-    const result = spawnSync(launcherPath, args, { stdio: "inherit", env });
+    const result = spawnSync("bash", [launcherPath, ...args], { stdio: "inherit", env });
     if (result.error) throw new Error(`could not run COM8 ${target}'s update: ${result.error.message}`);
+    updateStarted = true;
     if (result.status !== 0)
       throw new Error(`COM8 ${target}'s update failed (${result.status === null ? `signal ${result.signal}` : `exit ${result.status}`}); its output above says what it restored`);
     if (options.dryRun) {
@@ -632,6 +638,8 @@ export async function runUpgrade(argv) {
     throw error;
   } finally {
     cleanup();
+    // A signal received while the update ran is still delivered, not dropped with its handler.
+    await signalsDelivered();
     for (const signal of signals) process.off(signal, onSignal);
   }
 }

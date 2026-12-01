@@ -32,6 +32,20 @@ const refuse = (hostname, ...rest) => {
 };
 dns.lookup = refuse;
 dns.promises.lookup = async (hostname) => refuse(hostname);
+// Fault injection for one test: writes to the downloaded archive fail as on a full disk.
+if (process.env.COM8_TEST_DISK_FULL) {
+  const archives = new Set(), open = fs.openSync, write = fs.writeSync;
+  fs.openSync = (file, ...rest) => {
+    const fd = open(file, ...rest);
+    const name = String(file);
+    if (name.includes("/com8-upgrade-") && name.split("/").pop().startsWith("com8-") && name.endsWith(".tar.gz")) archives.add(fd);
+    return fd;
+  };
+  fs.writeSync = (fd, ...rest) => {
+    if (archives.has(fd)) throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC", errno: -28, syscall: "write" });
+    return write(fd, ...rest);
+  };
+}
 `;
 const guard = path.join(shared, "seal.mjs");
 fs.writeFileSync(guard, GUARD);
@@ -49,10 +63,10 @@ stage, epoch = Path(spec["stage"]), 1700000000
 for name, entry in (("com8", "com8.mjs"), ("communicate", "cli.mjs")):
     path = stage / "bin" / name
     path.write_text(builder.launcher(entry))
-    path.chmod(0o755)
+    path.chmod(spec.get("launcher_mode", 0o755) if name == "com8" else 0o755)
 with open(spec["output"], "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=epoch) as zipped:
     with tarfile.open(fileobj=zipped, mode="w", format=tarfile.PAX_FORMAT) as archive:
-        for file in [stage, *sorted(stage.rglob("*"))]:
+        for file in [] if spec.get("only_extra") else [stage, *sorted(stage.rglob("*"))]:
             info = archive.gettarinfo(str(file), arcname=file.relative_to(stage.parent).as_posix())
             info.uid = info.gid = 0
             info.uname = info.gname = ""
@@ -108,7 +122,7 @@ console.log("fixture " + version + ": current -> " + dest);
 `;
 
 const built = new Map();
-function release(version, { packageVersion = version, vendorVersion = version, extra = [], key = "" } = {}) {
+function release(version, { packageVersion = version, vendorVersion = version, extra = [], key = "", launcherMode, onlyExtra = false, bulk = 0 } = {}) {
   const id = `${version}${key}`;
   if (built.has(id)) return built.get(id);
   const base = path.join(shared, "build", id);
@@ -131,9 +145,14 @@ function release(version, { packageVersion = version, vendorVersion = version, e
   fs.mkdirSync(path.join(stage, "node_modules/.bin"), { recursive: true });
   fs.symlinkSync("../fixture-dependency/lib/a-folder-name-long-enough/to-push-this-entry-past-the-ustar-limit/index.js",
     path.join(stage, "node_modules/.bin/fixture"));
+  // Many small files make extraction take long enough to signal the process during it.
+  if (bulk) {
+    fs.mkdirSync(path.join(stage, "node_modules/bulk"), { recursive: true });
+    for (let i = 0; i < bulk; i++) fs.writeFileSync(path.join(stage, "node_modules/bulk", `f${i}.js`), `export default ${i};\n`);
+  }
   const output = path.join(base, `com8-${version}.tar.gz`);
   const spec = path.join(base, "spec.json");
-  fs.writeFileSync(spec, JSON.stringify({ stage, output, extra }));
+  fs.writeFileSync(spec, JSON.stringify({ stage, output, extra, launcher_mode: launcherMode, only_extra: onlyExtra }));
   const packed = spawnSync("python3", ["-I", "-B", packer, repo, spec], { encoding: "utf8" });
   assert.equal(packed.status, 0, packed.stderr);
   const archive = fs.readFileSync(output);
@@ -222,13 +241,27 @@ function snapshot(dir) {
   return lines.join("\n");
 }
 
-function run(w, args, { env = {}, entry = cli } = {}) {
+function run(w, args, { env = {}, entry = cli, started = () => {} } = {}) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [entry, "upgrade", ...args], { env: { ...w.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "", stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });
     child.stderr.on("data", (chunk) => { stderr += chunk; });
-    child.on("close", (status) => resolve({ status, stdout, stderr, out: stdout + stderr }));
+    child.on("close", (status, signal) => resolve({ status, signal, stdout, stderr, out: stdout + stderr }));
+    started(child);
+  });
+}
+
+// Resolves once check() is true, polling quickly; rejects after the deadline.
+function waitFor(check, deadline = 20000) {
+  return new Promise((resolve, reject) => {
+    const until = Date.now() + deadline;
+    const timer = setInterval(() => {
+      let value = false;
+      try { value = check(); } catch {}
+      if (value) { clearInterval(timer); resolve(value); }
+      else if (Date.now() > until) { clearInterval(timer); reject(new Error("timed out waiting for the fixture")); }
+    }, 2);
   });
 }
 
@@ -582,5 +615,62 @@ test("HTTPS_PROXY carries the real GitHub URLs; redirects leave GitHub's release
     assert.equal(snapshot(w.data), settled);
     assert.equal(w.calls().length, 1, "an update ran after a refused redirect");
     assert.deepEqual(fs.readdirSync(w.tmp), []);
+  }
+});
+
+// ---- review 1 ----
+
+test("I1: the launcher runs through bash, so a noexec temporary folder still works", { timeout: 60000 }, async (t) => {
+  // A launcher without its exec bit stands in for a noexec mount: neither can be executed directly.
+  const w = world(t);
+  const fixture = await origin(t, { releases: { "9.2.0": release("9.2.0", { launcherMode: 0o644, key: "-noexec" }) } });
+  const result = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+  assert.equal(result.status, 0, result.out);
+  assert.equal(w.active(), path.join(w.data, "9.2.0-fixture"));
+  assert.deepEqual(w.calls().map((call) => [call.command, call.version]), [["update", "9.2.0"]]);
+  assert.deepEqual(fs.readdirSync(w.tmp), []);
+});
+
+test("I1: an update that never starts says nothing was changed", { timeout: 60000 }, async (t) => {
+  const w = world(t);
+  const fixture = await origin(t, { releases: good() });
+  const before = snapshot(w.data);
+  // No bash on PATH: the new release's launcher cannot start.
+  const result = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url, PATH: w.bin } });
+  assert.equal(result.status, 1, result.out);
+  assert.match(result.stderr, /could not run COM8 9\.2\.0's update: .*ENOENT.*\. Nothing was changed/);
+  assertUnchanged(w, before, result);
+});
+
+test("I2: a signal during extraction stops the upgrade before the update runs", { timeout: 120000 }, async (t) => {
+  const w = world(t);
+  const fixture = await origin(t, { releases: { "9.2.0": release("9.2.0", { bulk: 12000, key: "-slow" }) } });
+  const before = snapshot(w.data);
+  const extracting = () => fs.readdirSync(w.tmp).some((name) => fs.existsSync(path.join(w.tmp, name, "release", "com8-9.2.0")));
+  const result = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url },
+    started: (child) => waitFor(extracting).then(() => child.kill("SIGINT"), () => {}) });
+  assert.equal(result.status, 130, result.out);
+  assert.match(result.stdout, /verified com8-9\.2\.0\.tar\.gz/);
+  assert.doesNotMatch(result.stdout, /running COM8 9\.2\.0's own update/);
+  assertUnchanged(w, before, result);
+});
+
+test("M8: SIGINT, SIGTERM and SIGHUP during the download remove the temporary folder", { timeout: 120000 }, async (t) => {
+  const w = world(t);
+  const releases = good();
+  const archivePath = "/nonlocally/com8/releases/download/v9.2.0/com8-9.2.0.tar.gz";
+  // The archive response starts and then stalls.
+  const fixture = await origin(t, { releases, routes: { [archivePath]: (req, res) => {
+    res.writeHead(200, { "content-length": releases["9.2.0"].archive.length });
+    res.write(releases["9.2.0"].archive.subarray(0, 64));
+  } } });
+  const before = snapshot(w.data);
+  for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]]) {
+    const seen = fixture.requests.length;
+    const result = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url },
+      started: (child) => waitFor(() => fixture.requests.slice(seen).includes(archivePath) && fs.readdirSync(w.tmp).length)
+        .then(() => new Promise((resolve) => setTimeout(resolve, 100))).then(() => child.kill(signal), () => {}) });
+    assert.deepEqual([result.status, result.signal], [code, null], `${signal}: ${result.out}`);
+    assertUnchanged(w, before, result);
   }
 });
