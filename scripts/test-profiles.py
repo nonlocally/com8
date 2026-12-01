@@ -493,6 +493,52 @@ class Profiles(unittest.TestCase):
         result = self.run_tool(mesh, "host", "add", "bad", "u@$(touch bad)", check=False)
         self.assertNotEqual(result.returncode, 0)
 
+    def mesh_with_recording_ssh(self):
+        """A manual host and stubs that record argv only: no real SSH,
+        Tailscale or VNC client runs. Returns (mesh, env, recorded, opened, port)."""
+        import socket
+        self.install(["mesh"])
+        mesh = str(self.home / ".local/bin/com8-mesh")
+        self.run_tool(mesh, "host", "add", "lab", "scientist@lab.example", "2222")
+        bindir = self.home / ".local/bin"
+        argv_log = self.home / "ssh-argv"
+        (bindir / "ssh").write_text('#!/usr/bin/env bash\nprintf "%s\\0" "$@" > "$SSH_ARGV_LOG"\n')
+        (bindir / "tailscale").write_text("#!/usr/bin/env bash\nexit 1\n")
+        opened = self.home / "vnc-opened"
+        for viewer in ("open", "vncviewer"):
+            (bindir / viewer).write_text('#!/usr/bin/env bash\nprintf "%%s\\n" "$*" > %s\n'
+                                         % shlex.quote(str(opened)))
+        for name in ("ssh", "tailscale", "open", "vncviewer"):
+            (bindir / name).chmod(0o755)
+        with socket.socket() as s:  # a local port nothing listens on
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        env = dict(self.env, SSH_ARGV_LOG=str(argv_log), MESH_VNC_CMD=":",
+                   MESH_VNC_LOCAL_PORT=str(port))
+
+        def recorded():
+            return argv_log.read_bytes().decode().split("\0")[:-1]
+        return mesh, env, recorded, opened, port
+
+    # `--` sits right before the destination, so a host can never be read as
+    # an ssh option; the remote command and -f/-L/-p are unchanged.
+    def test_mesh_probe_ends_ssh_options_before_the_host(self):
+        mesh, env, recorded, _opened, _port = self.mesh_with_recording_ssh()
+        self.run_tool(mesh, "probe", "lab", env=env, check=False)
+        argv = recorded()
+        self.assertEqual(argv[:6], ["-p", "2222", "--", "scientist@lab.example", "bash", "-c"], argv)
+        self.assertEqual(len(argv), 7, argv)
+        self.assertIn('echo "{"', argv[6])
+
+    def test_mesh_vnc_tunnel_ends_ssh_options_before_the_host(self):
+        mesh, env, recorded, opened, port = self.mesh_with_recording_ssh()
+        self.run_tool(mesh, "vnc", "lab", env=env)
+        self.assertEqual(recorded(), ["-f", "-o", "ExitOnForwardFailure=yes",
+                                      "-L", "%d:localhost:5900" % port,
+                                      "-p", "2222", "--", "scientist@lab.example", "sleep 10"])
+        if os.uname().sysname == "Darwin":  # the viewer reached is the stub, never a real one
+            self.assertEqual(opened.read_text(), "vnc://localhost:%d\n" % port)
+
     def test_fixture_processes_are_joined_before_the_home_is_removed(self):
         # Whatever a fixture starts must finish before its home is deleted; a
         # process that lingers is named, instead of surfacing later as a
