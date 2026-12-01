@@ -485,6 +485,63 @@ class PairEntry(Checks):
         self.assertTrue(operands[-1].startswith("user@host:"), row)
 
 
+class CopyingVerbsTakeOnlyPlainAddresses(Checks):
+    """pair and adopt copy the kernel with scp, which reads host:path: an
+    address with a colon, bracket, slash or percent sign would be split at the
+    wrong place (ssh://alice@host:2222 copies to a host named `ssh`). They are
+    refused before any ssh or scp; a plain user@host still proceeds."""
+
+    MISTARGETED = ("ssh://alice@host.example:2222", "alice@host.example:2222",
+                   "alice@fe80::1%en0", "alice@[fe80::1]", "alice@host/x")
+
+    @staticmethod
+    def far_absent(addr, cmd, timeout=25):
+        # A reachable far host with no daemon: pair goes on to stage (scp) a kernel.
+        if cmd == "true":
+            return 0, ""
+        if "own=0; foreign=0" in cmd:
+            return 0, "absent"
+        return 1, ""
+
+    def pair(self, addr):
+        calls = []
+
+        def far(a, cmd, timeout=25):
+            calls.append(cmd)
+            return self.far_absent(a, cmd, timeout)
+        with mock.patch.object(com8, "_pair_ssh", far), \
+                mock.patch.object(com8, "_call", PairEntry.near_daemon), \
+                mock.patch.dict(os.environ, {"COMM_STATE": str(T / "pair-state")}):
+            rc, out = quiet(com8._cli_pair, [addr])
+        return rc, out, calls
+
+    def test_pair_refuses_forms_scp_would_split_wrongly(self):
+        for addr in self.MISTARGETED:
+            clear()
+            rc, out, calls = self.pair(addr)
+            self.assertEqual(records("scp"), [], (addr, out))
+            self.assertEqual(calls, [], (addr, out))
+            self.assertEqual(rc, 1, (addr, out))
+            self.assertIn("not user@host", out, (addr, out))
+
+    def test_adopt_refuses_forms_scp_would_split_wrongly(self):
+        for addr in self.MISTARGETED:
+            clear()
+            with mock.patch.dict(os.environ, {"COMM_STATE": str(T / "adopt-state")}):
+                rc, out = quiet(com8._cli_adopt, [addr])
+            self.assertEqual(records(), [], (addr, out))
+            self.assertEqual(rc, 1, (addr, out))
+            self.assertIn("not user@host", out, (addr, out))
+
+    def test_plain_addresses_still_proceed(self):
+        for addr in ("alice@host.example", "alice@100.64.0.1", "host"):
+            clear()
+            _rc, out, calls = self.pair(addr)
+            self.assertEqual(calls[0], "true", (addr, out))
+            dest = records("scp")[0][-1]
+            self.assertTrue(dest.startswith(addr + ":"), (addr, dest))
+
+
 class AdoptEntry(Checks):
     def test_whitespace_addr_refused_before_any_ssh(self):
         with mock.patch.dict(os.environ, {"COMM_STATE": str(T / "adopt-state")}):

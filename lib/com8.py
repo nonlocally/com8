@@ -3907,10 +3907,13 @@ def _ssh_addr_error(addr):
     a link request or a stored link record (the daemon), pair, adopt, move,
     and a peer's card.
 
-    Supported forms are OpenSSH's own: [user@]host (a name, a Host alias, an
-    IPv4 or IPv6 literal, with an optional %zone) and ssh://[user@]host[:port].
-    ssh does not read a plain `user@host:port` as a port; that form fails at
-    ssh exactly as it always did.
+    A link (and so a card) takes OpenSSH's own forms, since only ssh dials
+    it: [user@]host (a name, a Host alias, an IPv4 or IPv6 literal, with an
+    optional %zone) and ssh://[user@]host[:port]. ssh does not read a plain
+    `user@host:port` as a port; that form fails at ssh exactly as it always
+    did. pair, adopt and move also copy files, with scp or rsync, which read
+    `host:path`: they take only a plain user@host (_plain_addr_error), and an
+    IP literal, a port or an ssh:// address needs a Host alias there.
 
     ssh reads an argument that begins with '-' as an OPTION: -oProxyCommand=…
     would run a command from this unsandboxed process. Every call site also
@@ -4188,7 +4191,7 @@ def _cli_adopt(args):
     if err:
         print("adopt: %s" % err)
         return 1
-    err = _ssh_addr_error(addr)
+    err = _plain_addr_error(addr, "adopt copies the kernel with scp")
     if err:
         print("adopt: %s" % err)
         return 1
@@ -4355,7 +4358,7 @@ def _cli_pair(args):
                          "[--force-handle] [--dry-run]\n")
         return 1
     addr = pos[0]
-    bad = _ssh_addr_error(addr)
+    bad = _plain_addr_error(addr, "pair copies the kernel with scp")
     if bad:
         sys.stderr.write("pair: %s\n" % bad)
         return 1
@@ -5287,14 +5290,23 @@ def _find_transcript(name):
     return hits[0][1]
 
 
-def _move_addr_error(addr):
-    """_ssh_addr_error, narrowed for move: rsync reads `host:path`, so the
-    address must be a plain user@host (no IPv6 literal, port or URI)."""
+def _plain_addr_error(addr, copier):
+    """_ssh_addr_error, narrowed for a verb that copies files to the address
+    (`copier` says how): scp and rsync read `host:path`, so a colon, a
+    bracket, a slash or a percent sign in the address would split it at the
+    wrong place (`ssh://alice@host:dir/` copies to a host named `ssh`). The
+    address must be a plain user@host."""
     bad = _ssh_addr_error(addr)
     if bad is None and not re.match(r"[A-Za-z0-9._@-]+\Z", addr):
-        bad = ("address %r is not user@host: move copies with rsync, which "
-               "reads host:path, so use letters, digits and . _ - @ only" % addr)
+        bad = ("address %s is not user@host: %s, which reads host:path, so use "
+               "letters, digits and . _ - @ only (for an IPv6 literal, a port or "
+               "an ssh:// address, add a Host alias in ~/.ssh/config)"
+               % (_quoted(addr), copier))
     return bad
+
+
+def _move_addr_error(addr):
+    return _plain_addr_error(addr, "move copies with rsync")
 
 
 def _ssh_run(target, script, timeout=30):
