@@ -7,7 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import net from "node:net";
 import { once } from "node:events";
-import { serviceDefinition, installService, uninstallService, assertManagedPath, withInstallLock, writeJson, daemonRequest, hash } from "../src/lifecycle.mjs";
+import { spawn, spawnSync } from "node:child_process";
+import { serviceDefinition, installService, uninstallService, assertManagedPath, withInstallLock, writeJson, daemonRequest, hash, processIdentity, stillRunning } from "../src/lifecycle.mjs";
 
 // Exercise the actual Linux command branch on macOS without a Linux manager.
 if (process.argv.includes("--linux-fixture")) Object.defineProperty(process, "platform", { value: "linux" });
@@ -15,7 +16,7 @@ const priorEnv = { ...process.env };
 const temp = fs.mkdtempSync("/tmp/com8-svc-");
 const home = path.join(temp, "home"), data = path.join(home, "data"), state = path.join(home, "state");
 const bin = path.join(home, "bin"), registry = path.join(temp, "global-manager.json"), calls = path.join(temp, "calls.jsonl");
-let server;
+let server, daemonPid, oldDaemon, otherDaemonPid, helper;
 try {
   for (const key of ["COMMUNICATE_DATA", "COMM_STATE", "XDG_STATE_HOME", "XDG_CONFIG_HOME"] ) delete process.env[key];
   // Codex is no client in this test. A stand-in first on PATH from the first call on keeps the machine's codex
@@ -109,9 +110,14 @@ fs.writeFileSync(file,JSON.stringify(jobs));
     socket.on("data", (data) => { input += data; });
     socket.on("end", () => {
       const request = JSON.parse(input), jobs = readRegistry(), job = jobs[definition.label];
-      if (!job?.active) { socket.end(); return; }
+      if (!job?.active) {
+        // Another daemon (another service's, say) holds the socket once the managed one is gone: it answers status.
+        if (otherDaemonPid && request.op === "status") socket.end(JSON.stringify({ ok: true, self: { device: "fixture", pid: otherDaemonPid } }) + "\n");
+        else socket.end();
+        return;
+      }
       if (request.op === "stop") { job.active = false; writeRegistry(jobs); socket.end('{"ok":true}\n'); return; }
-      socket.end(JSON.stringify({ ok: true, self: { device: "fixture", source_file: job.source } }) + "\n");
+      socket.end(JSON.stringify({ ok: true, self: { device: "fixture", source_file: job.source, pid: daemonPid } }) + "\n");
     });
   });
   server.listen(path.join(state, "com8/com8.sock")); await once(server, "listening");
@@ -161,6 +167,93 @@ fs.writeFileSync(file,JSON.stringify(jobs));
   record = await installService(false, () => {}, record);
   assert.deepEqual(record.original, firstOriginal, "update lost original ownership chain");
   assert.equal(readRegistry()[definition.label].source, fs.realpathSync(path.join(second, "vendor/lib/com8.py")));
+
+  // An update restarts the daemon. The running one is stopped before it exits,
+  // and a successor started before then refuses to double-bind, so the new
+  // unit is loaded only after the old daemon's pid (from its status) has exited.
+  const switchRelease = (to) => { fs.unlinkSync(path.join(data, "current")); fs.symlinkSync(to, path.join(data, "current")); };
+  const outliving = (ms) => spawn(process.execPath, ["-e",
+    `setTimeout(() => require("node:fs").appendFileSync(process.env.SERVICE_CALLS, '["old daemon exited"]\\n'), ${ms})`,
+    "com8-fixture-daemon"], { stdio: "ignore" });
+  oldDaemon = outliving(800); daemonPid = oldDaemon.pid;
+  const updateStart = fs.readFileSync(calls, "utf8").length;
+  switchRelease(first);
+  record = await installService(false, () => {}, record);
+  const updateCalls = fs.readFileSync(calls, "utf8").slice(updateStart).trim().split("\n").map(JSON.parse);
+  const exitedAt = updateCalls.findIndex((a) => a[0] === "old daemon exited");
+  const loadedAt = updateCalls.findIndex((a) => a.includes("bootstrap") || a.includes("start"));
+  assert(exitedAt >= 0 && loadedAt > exitedAt, "the new unit was loaded before the old daemon exited: " + JSON.stringify(updateCalls));
+  assert.equal(readRegistry()[definition.label].source, fs.realpathSync(path.join(first, "vendor/lib/com8.py")));
+  // One that does not exit within the bound stops the update with that said;
+  // it is not signalled, and the previous release is put back and reloaded.
+  oldDaemon = outliving(60000); daemonPid = oldDaemon.pid;
+  switchRelease(second);
+  const stuckStart = Date.now();
+  await assert.rejects(installService(false, () => switchRelease(first), record, { stopWaitMs: 500 }),
+    new RegExp(`\\(pid ${oldDaemon.pid}\\) was asked to stop and has not exited after 0\\.5s; nothing was signalled`));
+  assert(Date.now() - stuckStart < 5000, "the bounded wait for the old daemon overran");
+  assert.equal(oldDaemon.exitCode, null, "the old daemon was signalled");
+  assert.equal(oldDaemon.signalCode, null, "the old daemon was signalled");
+  assert.equal(fs.readlinkSync(path.join(data, "current")), first);
+  assert.equal(readRegistry()[definition.label].source, fs.realpathSync(path.join(first, "vendor/lib/com8.py")));
+  oldDaemon.kill(); await once(oldDaemon, "exit"); daemonPid = undefined;
+  // Another daemon answers once the stopped one has exited: the update stops at once, before the bound, names it, and
+  // puts the previous release back.
+  oldDaemon = outliving(300); daemonPid = oldDaemon.pid; otherDaemonPid = process.pid;
+  switchRelease(second);
+  const otherStart = Date.now();
+  await assert.rejects(installService(false, () => switchRelease(first), record, { stopWaitMs: 8000 }),
+    new RegExp(`Another COM8 daemon \\(pid ${process.pid}\\) answers at .*com8\\.sock now that the one that was stopped \\(pid ${oldDaemon.pid}\\) has exited`));
+  assert(Date.now() - otherStart < 6000, "the update waited out its bound for a daemon that had exited");
+  assert.equal(fs.readlinkSync(path.join(data, "current")), first);
+  otherDaemonPid = undefined;
+  if (oldDaemon.exitCode === null) await once(oldDaemon, "exit");
+  // A pid that runs something else is not the daemon: the update does not wait on it, and does not signal it.
+  helper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" }); daemonPid = helper.pid;
+  switchRelease(second);
+  record = await installService(false, () => {}, record, { stopWaitMs: 8000 });
+  assert.equal(readRegistry()[definition.label].source, fs.realpathSync(path.join(second, "vendor/lib/com8.py")));
+  assert.equal(helper.exitCode, null, "a process that is not the daemon was signalled");
+  assert.equal(helper.signalCode, null, "a process that is not the daemon was signalled");
+  helper.kill(); await once(helper, "exit");
+  // A daemon that exits while the update waits, and that its parent does not reap (a zombie), counts as exited.
+  helper = spawn("python3", ["-c", "import os, time\npid = os.fork()\nif pid == 0:\n    time.sleep(1)\n    os._exit(0)\nprint(pid, flush=True)\ntime.sleep(60)",
+    "com8-fixture-daemon"], { stdio: ["ignore", "pipe", "ignore"] });
+  const zombie = Number(String((await once(helper.stdout, "data"))[0]).trim());
+  daemonPid = zombie; switchRelease(first);
+  const zombieStart = Date.now();
+  record = await installService(false, () => {}, record, { stopWaitMs: 8000 });
+  assert(Date.now() - zombieStart < 6000, "the update waited on a zombie");
+  assert(spawnSync("ps", ["-o", "stat=", "-p", String(zombie)], { encoding: "utf8" }).stdout.trim().startsWith("Z"), "the fixture's daemon was not a zombie");
+  assert.equal(readRegistry()[definition.label].source, fs.realpathSync(path.join(first, "vendor/lib/com8.py")));
+  helper.kill(); await once(helper, "exit"); daemonPid = undefined;
+  // A pid file that a crashed daemon left, naming a live process of this user with "com8" in its command (an editor on
+  // a com8 path, say), while no daemon answers: the update does not wait on that process, and does not signal it.
+  helper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", "/Users/you/src/com8/notes.txt"], { stdio: "ignore" });
+  const pidFile = path.join(state, "com8/daemon.pid"); fs.writeFileSync(pidFile, `${helper.pid}\n`);
+  jobs = readRegistry(); jobs[definition.label].active = false; writeRegistry(jobs);
+  switchRelease(second);
+  const staleStart = Date.now();
+  record = await installService(false, () => {}, record, { stopWaitMs: 4000 });
+  assert(Date.now() - staleStart < 3500, "the update waited on the process a stale pid file named");
+  assert.equal(readRegistry()[definition.label].source, fs.realpathSync(path.join(second, "vendor/lib/com8.py")));
+  assert.equal(helper.exitCode, null, "the process a stale pid file named was signalled");
+  assert.equal(helper.signalCode, null, "the process a stale pid file named was signalled");
+  helper.kill(); await once(helper, "exit"); fs.rmSync(pidFile);
+  // A process is told by its start as well as its pid: a recorded start that is not the running process's is that of an
+  // earlier process given the same pid, which has exited, however much the later one looks like a daemon.
+  // The process says it runs before its identity is read, once, as a daemon has answered before an update reads it.
+  helper = spawn(process.execPath, ["-e", "console.log('running'); setTimeout(() => {}, 60000)", "com8-fixture-daemon"],
+    { stdio: ["ignore", "pipe", "ignore"] });
+  assert.equal(String((await once(helper.stdout, "data"))[0]).trim(), "running");
+  const running = processIdentity(helper.pid);
+  assert(running?.command.includes("com8-fixture-daemon"), "the fixture's process was not read: " + JSON.stringify(running));
+  assert.equal(stillRunning({ pid: helper.pid, start: running.start }), true, "a running process was taken for an exited one");
+  assert.equal(stillRunning({ pid: helper.pid, start: `${running.start}-earlier` }), false,
+    "a later process given a recorded pid was taken for the one recorded");
+  helper.kill(); await once(helper, "exit");
+  assert.equal(stillRunning({ pid: helper.pid, start: running.start }), false, "an exited process was taken for a running one");
+
   fs.appendFileSync(definition.path, "# user edit\n");
   await assert.rejects(installService(false, () => {}, record), /changed outside/);
   assert.equal(await uninstallService(record), false, "uninstall removed user-edited unit");
@@ -325,6 +418,7 @@ fs.writeFileSync(file,JSON.stringify(jobs));
   if (fs.existsSync(codexCalls)) assert.fail("a step ran codex, which this test never registered: " + fs.readFileSync(codexCalls, "utf8").trim());
   console.log(`PASS (${process.platform} fixture): scoped service ownership, explicit environment, unchanged refresh, original lineage/activity/enablement, missing-unit/rejected/delayed-unload ownership, restoration failure, and symlink boundaries`);
 } finally {
+  for (const child of [oldDaemon, helper]) if (child && child.exitCode === null && child.signalCode === null) child.kill();
   if (server) await new Promise((resolve) => server.close(resolve));
   for (const key of Object.keys(process.env)) if (!(key in priorEnv)) delete process.env[key];
   Object.assign(process.env, priorEnv);

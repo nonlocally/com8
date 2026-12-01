@@ -263,6 +263,70 @@ export function daemonRequest(op = "status", timeout = 3000, serviceControl = fa
     socket.on("end", () => finish(null));
   });
 }
+// How long an update waits for the daemon it stopped to exit.
+export const STOP_WAIT_MS = 20000;
+// What tells a pid's process from any later one given the same pid, while it runs: { start, uid, command }. null once
+// it has exited, a zombie included (an exited process not yet reaped holds no socket or lock); false when it cannot be
+// read here.
+export function processIdentity(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return null;
+  if (fs.existsSync("/proc/self/stat")) {
+    // Linux: the kernel's own record. starttime is field 22, counted in clock ticks after boot; the command name before
+    // it may hold spaces.
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "latin1");
+      const fields = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
+      if (fields[0] === "Z") return null;
+      const uid = fs.statSync(`/proc/${pid}`).uid;
+      const command = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replaceAll("\0", " ").trim();
+      return fields[19] ? { start: fields[19], uid, command } : false;
+    } catch (error) { return ["ENOENT", "ESRCH"].includes(error.code) ? null : false; }
+  }
+  // Elsewhere ps: -ww so that no command is cut short, the C locale for one start format ("Tue Dec  1 05:45:36 2026").
+  const ps = spawnSync("ps", ["-ww", "-o", "stat=,uid=,lstart=,command=", "-p", String(pid)],
+    { encoding: "utf8", timeout: 5000, env: { ...process.env, LC_ALL: "C" } });
+  if (ps.error) return false;
+  const fields = (ps.stdout || "").trim().split(/\s+/);
+  if (ps.status !== 0 || !fields[0]) return null;
+  if (fields.length < 7 || !/^\d+$/.test(fields[1])) return false;
+  if (fields[0].startsWith("Z")) return null;
+  return { start: fields.slice(2, 7).join(" "), uid: Number(fields[1]), command: fields.slice(7).join(" ") };
+}
+// A pid with the start of its process, if that process is a COM8 one of this user: what an update waits on.
+function daemonIdentity(pid) {
+  const identity = processIdentity(pid);
+  return identity && identity.uid === process.getuid() && identity.command.includes("com8") ? { pid, start: identity.start } : null;
+}
+// Still the same process: not yet exited, and not replaced by a later one given its pid. Unreadable counts as running.
+export function stillRunning({ pid, start }) {
+  const now = processIdentity(pid);
+  return now === false || (now !== null && now.start === start);
+}
+function filedPid() {
+  try { return Number.parseInt(fs.readFileSync(path.join(stateRoot(), "com8/daemon.pid"), "utf8").trim(), 10); }
+  catch { return null; }
+}
+// A daemon answers `stop` before it shuts down and holds its lock until it exits; a successor started before then
+// refuses to double-bind. Wait for each stopped daemon's process to exit and for the socket to stop answering. Once
+// they have exited, a daemon that still answers is another one: that is said at once. Nothing is signalled from here.
+async function waitForStoppedDaemon(daemons, limitMs) {
+  const deadline = Date.now() + limitMs, sock = path.join(stateRoot(), "com8/com8.sock");
+  const log = path.join(stateRoot(), "com8/daemon.log"), seconds = limitMs / 1000;
+  for (;;) {
+    const running = daemons.filter(stillRunning);
+    const status = running.length ? null : await daemonRequest("status", 3000, true);
+    if (!running.length && !status) return;
+    const other = Number.isInteger(status?.self?.pid) ? ` (pid ${status.self.pid})` : "";
+    if (!running.length && daemons.length)
+      throw new Error(`Another COM8 daemon${other} answers at ${sock} now that the one that was stopped (pid ${daemons.map((d) => d.pid).join(", ")}) has exited; it may belong to another service. Nothing was signalled: stop it, then run this again.`);
+    if (Date.now() >= deadline) {
+      throw new Error(running.length
+        ? `The COM8 daemon (pid ${running.map((d) => d.pid).join(", ")}) was asked to stop and has not exited after ${seconds}s; nothing was signalled. Its log: ${log}`
+        : `The COM8 daemon's control socket ${sock} still answers${other} after ${seconds}s; nothing was signalled. Its log: ${log}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
 function writeService(file, data, mode = 0o600) {
   assertManagedPath(file);
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -294,6 +358,9 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
   const py = python();
   assertManagedPath(stateRoot());
   const incumbent = dry ? null : await daemonRequest("status", 3000, true);
+  // Who answered, and who the pid file names, while they run: later, either pid could name another process.
+  const incumbentDaemon = dry ? null : daemonIdentity(incumbent?.self?.pid);
+  const filedDaemon = dry ? null : daemonIdentity(filedPid());
   const device = process.env.COM8_SELF || incumbent?.self?.device || os.hostname().split(".")[0].toLowerCase();
   const definition = serviceDefinition(process.platform, py, device, { ...options, environment: priorRecord?.environment });
   assertManagedPath(definition.path);
@@ -329,10 +396,16 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
     original = { backup, hash: hash(before), mode: beforeMode, active: active.active, enabled: active.enabled, unitFileState: active.unitFileState };
   }
   unloadService(definition);
-  await daemonRequest("stop", 3000, true);
-  // Stop replies precede the daemon's delayed shutdown; wait on the socket.
-  for (let i = 0; i < 30 && await daemonRequest("status", 3000, true); i++) await new Promise((r) => setTimeout(r, 100));
+  const stopped = await daemonRequest("stop", 3000, true);
+  // The daemon that answered status before, the one its pid file named, and the one that answered stop (an older one
+  // does not say its pid there). The pid file counts only when a daemon answered: one that crashed leaves its pid file,
+  // whose pid can since name any process.
+  const stoppedDaemons = [];
+  for (const daemon of [incumbentDaemon, incumbent || stopped ? filedDaemon : null, daemonIdentity(stopped?.pid)])
+    if (daemon && !stoppedDaemons.some((d) => d.pid === daemon.pid && d.start === daemon.start)) stoppedDaemons.push(daemon);
   try {
+    // Inside the try: a daemon that does not exit leaves the previous unit restored.
+    await waitForStoppedDaemon(stoppedDaemons, options.stopWaitMs ?? STOP_WAIT_MS);
     writeService(definition.path, definition.content);
     loadService(definition);
     for (let i = 0; i < 50; i++) {
