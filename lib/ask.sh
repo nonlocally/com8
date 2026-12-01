@@ -65,9 +65,11 @@ ask_cmd() {
   # the timeout is saved to a file instead of hitting a removed socket.
   local grace="${COMM_ASK_GRACE:-600}"
   case "$grace" in ''|*[!0-9]*) die "COMM_ASK_GRACE must be whole seconds, got '$grace'";; esac
-  # Outside a Claude session this is the per-user directory, which may not
-  # exist yet; it is created private, never the shared /tmp/cc-socks.
-  local rdir; rdir="$(comm_socket_dir)"; comm_ensure_socket_dir "$rdir"
+  # Outside a Claude session this is the daemon's folder, which may not exist
+  # yet; it is created private, never the shared /tmp/cc-socks. A session's own
+  # directory is Claude Code's, used as it is.
+  local rdir; rdir="$(comm_socket_dir)"
+  [ -n "${CLAUDE_CODE_MESSAGING_SOCKET:-}" ] || comm_ensure_socket_dir "$rdir"
   local rsock; rsock="$rdir/ask-$$-$RANDOM.sock"
   local out started
   if [ "$grace" -gt 0 ]; then

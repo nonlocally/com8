@@ -37,7 +37,7 @@ KERNEL = str(LIB / "com8.py")
 # What Claude Code accepts as a peer address (docs/MECHANISM.md, the local-only guard).
 CLAUDE_ADDRESS = re.compile(r"^(?:uds|bridge|did):[A-Za-z0-9%:_/.\-]{1,200}$")
 UNSET = ("COM8_SOCK_DIR", "XDG_RUNTIME_DIR", "CLAUDE_CODE_MESSAGING_SOCKET", "COM8_SELF", "XDG_STATE_HOME",
-         "CODEX_THREAD_ID", "COM8_SOCK")
+         "CODEX_THREAD_ID", "COM8_SOCK", "COMM_HOME")
 
 
 def load_kernel():
@@ -127,6 +127,56 @@ class ResolverTest(Fixture):
         legacy.mkdir(mode=0o700)
         self.upgrade_state(legacy)
         self.assertEqual(self.resolve(COM8_SOCK_DIR=str(self.temp / "mine")), str(self.temp / "mine"))
+
+
+class ShellRuleTest(Fixture):
+    """The native commands' own socket folder outside a Claude session is the daemon's, rule for rule."""
+
+    def shell(self, **extra):
+        r = subprocess.run(["bash", "-c", 'source "$COMM_HOME/lib/common.sh"; comm_socket_dir'],
+                           env=self.env(COMM_HOME=str(LIB.parent), **extra), capture_output=True, text=True,
+                           timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def kernel(self, **extra):
+        r = subprocess.run([sys.executable, "-B", KERNEL, "sockdir"], env=self.env(**extra),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_the_shell_follows_the_kernels_rule(self):
+        run = self.temp / "run"
+        run.mkdir(mode=0o700)
+        shared = self.temp / "shared"
+        shared.mkdir()
+        shared.chmod(0o1777)
+        legacy = self.temp / "cc-socks"
+        legacy.mkdir(mode=0o700)
+        cases = [("nothing set", {}, self.per_user),
+                 ("COM8_SOCK_DIR", {"COM8_SOCK_DIR": str(self.temp / "mine")}, str(self.temp / "mine")),
+                 ("private runtime dir", {"XDG_RUNTIME_DIR": str(run)}, str(run / "cc-socks")),
+                 ("world-writable runtime dir", {"XDG_RUNTIME_DIR": str(shared)}, self.per_user),
+                 ("relative runtime dir", {"XDG_RUNTIME_DIR": "run"}, self.per_user)]
+        for label, extra, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(self.shell(**extra), expected)
+                self.assertEqual(self.kernel(**extra), expected)
+        # An upgrade whose names live in a private folder keeps it, for the native commands too.
+        self.upgrade_state(legacy)
+        self.assertEqual(self.shell(), str(legacy))
+        self.assertEqual(self.kernel(), str(legacy))
+        # Inside a Claude session: the session's own directory.
+        self.assertEqual(self.shell(CLAUDE_CODE_MESSAGING_SOCKET=str(run / "4242.sock")), str(run))
+        self.assertFalse(os.path.exists(self.per_user), "resolving created a directory")
+
+    def test_a_missing_parent_is_made_private(self):
+        r = subprocess.run(["bash", "-c", 'umask 022; source "$COMM_HOME/lib/common.sh"; '
+                            'comm_ensure_socket_dir "$(comm_socket_dir)"'],
+                           env=self.env(COMM_HOME=str(LIB.parent)), capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for d in (self.per_user, os.path.dirname(self.per_user)):
+            self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700, d)
 
 
 class Listener:
@@ -332,6 +382,25 @@ class NativeAskTest(Fixture):
     on demand, and the answer comes back through it."""
 
     def test_ask_listens_in_the_per_user_folder(self):
+        seen, r = self.ask()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("the answer", r.stdout)
+        self.assertTrue(seen and os.path.dirname(seen[0]) == self.per_user, seen)
+        self.assertEqual(stat.S_IMODE(os.stat(self.per_user).st_mode), 0o700)
+
+    def test_ask_inside_a_session_uses_the_sessions_directory_as_it_is(self):
+        # A session started with its socket in a folder others can write: ask answers there, as in 0.7.0, and
+        # neither vets nor changes Claude Code's directory.
+        session_dir = self.temp / "session-socks"
+        session_dir.mkdir()
+        session_dir.chmod(0o777)
+        seen, r = self.ask(CLAUDE_CODE_MESSAGING_SOCKET=str(session_dir / "4242.sock"), guard=str(session_dir))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("the answer", r.stdout)
+        self.assertTrue(seen and os.path.dirname(seen[0]) == str(session_dir), seen)
+        self.assertEqual(stat.S_IMODE(session_dir.stat().st_mode), 0o777)
+
+    def ask(self, guard=None, **extra):
         target_dir = self.temp / "claude-socks"  # the target session's own directory
         target_dir.mkdir(mode=0o700)
         target = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -367,14 +436,12 @@ class NativeAskTest(Fixture):
         # would bind its listener in the shared /tmp/cc-socks.
         cli = LIB.parent / "bin" / "communicate"
         resolver = subprocess.run(["bash", "-c", 'source "$1/lib/common.sh"; comm_socket_dir', "-", str(LIB.parent)],
-                                  env=self.env(), capture_output=True, text=True, timeout=30)
-        self.assertEqual(resolver.stdout.strip(), self.per_user, "refusing to run a CLI that would use another dir")
+                                  env=self.env(**extra), capture_output=True, text=True, timeout=30)
+        self.assertEqual(resolver.stdout.strip(), guard or self.per_user,
+                         "refusing to run a CLI that would use another dir")
         r = subprocess.run([str(cli), "ask", "target", "--as", "asker", "--timeout", "10", "--", "a question"],
-                           env=self.env(COMM_ASK_GRACE="0"), capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("the answer", r.stdout)
-        self.assertTrue(seen and os.path.dirname(seen[0]) == self.per_user, seen)
-        self.assertEqual(stat.S_IMODE(os.stat(self.per_user).st_mode), 0o700)
+                           env=self.env(COMM_ASK_GRACE="0", **extra), capture_output=True, text=True, timeout=60)
+        return seen, r
 
 
 if __name__ == "__main__":

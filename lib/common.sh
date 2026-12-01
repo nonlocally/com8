@@ -24,30 +24,22 @@ comm_sessions_dir() { printf '%s\n' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/session
 # The directory our own sockets go in (Codex peers, ask's reply listener, a
 # bridge's forwards). Inside a Claude session, the session's own directory: it
 # exists and is ours, and one directory keeps Claude's delivery receipts.
-# Outside one, never the shared /tmp/cc-socks: the first account to create it
-# blocks every other account on the machine. So $XDG_RUNTIME_DIR/cc-socks when
-# that runtime dir is ours, else ~/.local/run/cc-socks, as the daemon does.
+# Outside one, exactly the daemon's rule, asked from the kernel itself so the
+# two never drift (lib/com8.py resolve_sock_dir): COM8_SOCK_DIR, the folder an
+# earlier daemon's names live in, a private XDG_RUNTIME_DIR, else
+# ~/.local/run/cc-socks. Never a /tmp/cc-socks it would create or another
+# account owns: the first account to create it blocks every other account.
 comm_socket_dir() {
   if [ -n "${CLAUDE_CODE_MESSAGING_SOCKET:-}" ]; then
     printf '%s\n' "${CLAUDE_CODE_MESSAGING_SOCKET%/*}"
-  elif [ -n "${XDG_RUNTIME_DIR:-}" ] && comm_private_dir "$XDG_RUNTIME_DIR"; then
-    printf '%s\n' "$XDG_RUNTIME_DIR/cc-socks"
+    return 0
+  fi
+  local dir
+  if dir="$(python3 -B "$COMM_HOME/lib/com8.py" sockdir 2>/dev/null)" && [ -n "$dir" ]; then
+    printf '%s\n' "$dir"
   else
     printf '%s\n' "$HOME/.local/run/cc-socks"
   fi
-}
-
-# Is DIR an existing directory of ours that nobody else can write (not a link,
-# owned by us, not group- or world-writable)? Reads only.
-comm_private_dir() {
-  local dir="$1" owner mode
-  [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
-  # Each attempt separate, as in comm_ensure_socket_dir below.
-  owner="$(stat -c '%u' "$dir" 2>/dev/null)" || owner="$(stat -f '%u' "$dir" 2>/dev/null)" || return 1
-  mode="$(stat -c '%a' "$dir" 2>/dev/null)" || mode="$(stat -f '%Lp' "$dir" 2>/dev/null)" || return 1
-  [ "$owner" = "$(id -u)" ] || return 1
-  case "$mode" in ''|*[!0-7]*) return 1;; esac
-  (( (8#$mode & 8#022) == 0 ))
 }
 
 # ---- logging ---------------------------------------------------------------
@@ -78,6 +70,8 @@ COMM_SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o
 # a hostile local user could pre-create /tmp/cc-socks and read our sockets.
 comm_ensure_socket_dir() {
   local dir="$1"
+  # A missing parent (~/.local/run) is made private too, as the daemon makes it.
+  [ -d "${dir%/*}" ] || mkdir -p -m 700 "${dir%/*}" 2>/dev/null || true
   mkdir -p "$dir" 2>/dev/null || true
   [ -d "$dir" ] || die "socket dir $dir does not exist and could not be created"
   chmod 700 "$dir" 2>/dev/null || true

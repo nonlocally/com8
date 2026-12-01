@@ -86,29 +86,6 @@ class StatPortability(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("refusing socket dir", result.stderr)
 
-    def test_own_socket_directory_never_takes_a_foreign_or_shared_one(self):
-        # Outside a Claude session the native commands' own sockets go in this account's runtime dir only when it
-        # is private, else ~/.local/run/cc-socks: never a /tmp/cc-socks they would create or another account owns.
-        runtime = self.root / "run"
-        runtime.mkdir(mode=0o700)
-        per_user = str(self.home / ".local/run/cc-socks") + "\n"
-        script = 'source "$COMM_HOME/lib/common.sh"; comm_socket_dir'
-        for style in ("gnu", "bsd", "native"):
-            cases = [({}, per_user), ({"XDG_RUNTIME_DIR": str(runtime)}, str(runtime / "cc-socks") + "\n"),
-                     ({"CLAUDE_CODE_MESSAGING_SOCKET": str(self.socket_dir / "4242.sock")},
-                      str(self.socket_dir) + "\n")]
-            if style != "native":
-                cases += [({"XDG_RUNTIME_DIR": str(runtime), "STAT_OWNER": str(os.getuid() + 1)}, per_user),
-                          ({"XDG_RUNTIME_DIR": str(runtime), "STAT_MODE": "1777"}, per_user),
-                          ({"XDG_RUNTIME_DIR": str(runtime), "STAT_FAIL": "1"}, per_user)]
-            cases.append(({"XDG_RUNTIME_DIR": str(self.root / "missing")}, per_user))
-            for env, expected in cases:
-                with self.subTest(style=style, env=env):
-                    result = self.run_shell(script, style, **env)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout, expected)
-        self.assertFalse((self.home / ".local").exists(), "resolving the directory created it")
-
     def test_adoption_probe_distinguishes_owned_and_foreign_socket_directory(self):
         script = com8_adopt.probe_script("fixture@unused.invalid")
         script = script.replace("/tmp/cc-socks", shlex.quote(str(self.socket_dir)))

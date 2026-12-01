@@ -443,8 +443,9 @@ Each claimed name is a socket (`com8-NAME.sock`) that Claude Code sessions list,
 message and answer through its session file, wherever it lives. COM8 keeps
 these sockets in a folder of your own: `$XDG_RUNTIME_DIR/cc-socks` when that
 runtime folder is yours (as on most Linux logins), otherwise
-`~/.local/run/cc-socks`, created private (mode 700). Set `COM8_SOCK_DIR` to
-choose another; a long home path can make a long name's socket path exceed the
+`~/.local/run/cc-socks`, created private (mode 700). The native commands'
+own sockets outside a Claude session (`com8 native ask`, Codex peers) use the
+same folder by the same rule. Set `COM8_SOCK_DIR` to choose another; a long home path can make a long name's socket path exceed the
 platform limit (about 100 bytes on macOS), and the claim then says so.
 
 COM8 never creates the shared `/tmp/cc-socks`. On a machine with several
