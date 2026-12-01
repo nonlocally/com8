@@ -512,3 +512,11 @@ test("the service flags: listed in help, passed on by guided setup, and --servic
     }
   });
 });
+
+test("INSTALL.md gives the device result with its limits, com8 start after a restart, and the cost of trusting admin-writable folders", () => {
+  const docs = fs.readFileSync(new URL("../../../docs/INSTALL.md", import.meta.url), "utf8").replace(/\s+/g, " ");
+  assert.match(docs, /On a test Mac without a GUI login, the service kept running after the ssh session that loaded it ended \(80 s observed, other user processes present\), and launchd restarted it after a kill; a GUI domain refused a Background-only plist/);
+  assert.match(docs, /If it says `not loaded`, run `com8 setup --service` from an ssh login, or `com8 start`/);
+  assert.match(docs, /another admin account can write to your own Homebrew `bin` folder/);
+  assert.doesNotMatch(docs, /no longer starts it/);
+});
