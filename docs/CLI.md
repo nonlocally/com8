@@ -43,6 +43,21 @@ kernel over an installed release, never overwrites a service definition it did n
 write (the fix is `com8 setup --service` on that device, or `--no-persist`), and
 backs its own previous definition up beside it before refreshing it.
 
+To link with another person's COM8, exchange cards. `com8 connect --invite`
+prints this device's card as a code; the other person runs
+`com8 connect @HANDLE --code CODE`. `com8 federate invite` and
+`com8 federate accept PEER --card CARD --yes` exchange the same card by hand.
+Both accept paths check a card the same way: a signed (v2) card must verify,
+and an unsigned (v1) card is refused unless you pass `--allow-unsigned`, which
+prints a warning.
+
+A v2 card is signed by the key it carries. A valid signature therefore proves
+only that the card's fields (handle, device, address, inbound path) were not
+changed after it was signed. It does not prove who made the card: anyone can
+create a key and sign a card with it. What confirms who you are linking with is
+the fingerprint printed on acceptance: check it with that person out of band,
+in person or over a channel you already trust, before relying on the link.
+
 Model connections configure execution, not identity or bus membership. See
 [model connections](MODELS.md) for private setup, client requirements and
 qualification limits. These commands require release 0.5 or later

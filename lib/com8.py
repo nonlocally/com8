@@ -3977,6 +3977,35 @@ def _verify_card_v2(card):
     return True, fp, None
 
 
+def _card_signature_fp(card, v, allow_unsigned, noun="card"):
+    """The one signature gate for a peer's card, shared by `connect` and
+    `federate accept`. Returns (fp, None) with fp RECOMPUTED from the card's
+    own key, or (None, refusal). A v2 card must verify; a v1 card is refused
+    unless the human passed --allow-unsigned, and then a warning is printed.
+
+    What it proves: a v2 card is signed by the key it carries, so a valid
+    signature shows its fields (handle, device, addr, inbound path) were not
+    changed after signing. It does NOT show who made the card: anyone can
+    mint a key and sign a card with it. Only the fingerprint, confirmed with
+    the person out of band, ties the key to them."""
+    if v >= 2:
+        okv, fp, err = _verify_card_v2(card)
+        if not okv:
+            return None, "refusing %s: %s" % (noun, err)
+        return fp, None
+    if not allow_unsigned:
+        return None, ("refusing an UNSIGNED (v1) card — nothing shows its fields "
+                      "came from the holder of its key.\nIf you trust the channel "
+                      "it came over, re-run with --allow-unsigned.")
+    fp = _card_fp(card.get("pubkey"))
+    if not fp:
+        return None, "refusing card: cannot fingerprint its key"
+    sys.stderr.write("WARNING: unsigned v1 card accepted on your explicit "
+                     "--allow-unsigned; the fingerprint below was recomputed "
+                     "from its key.\n")
+    return fp, None
+
+
 def _authkeys_add(pubkey, peer_fleet, from_ip):
     """Append the peer's forward-only key so THEY can dial into us. restrict =
     deny-all; port-forwarding re-grants exactly the transport; the forced command
@@ -4819,24 +4848,10 @@ def _cli_connect(args):
         sys.stderr.write("--direct is the same-host test hook; set "
                          "COM8_CONNECT_DIRECT=1 if you really mean it\n")
         return 1
-    if v >= 2:
-        okv, fp, err = _verify_card_v2(card)
-        if not okv:
-            sys.stderr.write("refusing code: %s\n" % err)
-            return 1
-    else:
-        if "--allow-unsigned" not in rest:
-            sys.stderr.write("refusing an UNSIGNED (v1) card — it proves nothing "
-                             "about who holds the key.\nIf you trust the channel "
-                             "it came over, re-run with --allow-unsigned.\n")
-            return 1
-        fp = _card_fp(card.get("pubkey"))
-        if not fp:
-            sys.stderr.write("refusing card: cannot fingerprint its key\n")
-            return 1
-        sys.stderr.write("WARNING: unsigned v1 card accepted on your explicit "
-                         "--allow-unsigned; the fingerprint below was recomputed "
-                         "from its key.\n")
+    fp, err = _card_signature_fp(card, v, "--allow-unsigned" in rest, noun="code")
+    if err:
+        sys.stderr.write(err + "\n")
+        return 1
     # The card's own fingerprint claim must MATCH the key it carries — a
     # mismatch is a forged pairing of someone's fingerprint with another key.
     if card.get("fingerprint") and card["fingerprint"] != fp:
@@ -4885,6 +4900,9 @@ def _cli_connect(args):
           % (handle, card.get("device"),
              "VERIFIED (v2)" if v >= 2 else "UNSIGNED (v1, --allow-unsigned)"))
     print("key fingerprint:  %s" % fp)
+    if v >= 2:
+        print("The signature shows this card was not changed after it was signed; "
+              "it does not show who made it.")
     print("\nConfirm this fingerprint with @%s out-of-band before trusting it." % handle)
     if "--yes" not in rest:
         if sys.stdin.isatty():
@@ -4990,22 +5008,35 @@ def _cli_federate(args):
         return 1
     sub, rest = args[0], args[1:]
     if sub == "invite":
-        r = _call({"op": "card"})
+        # A signed (v2) card, as `connect --invite` issues: accept refuses an
+        # unsigned one unless told --allow-unsigned. This verb is also the
+        # documented fallback where signing is unavailable (OpenSSH < 8.0),
+        # so an unsigned card is still issued then, and says so.
+        r = _call({"op": "card", "signed": True})
+        unsigned = not r.get("ok")
+        if unsigned:
+            sys.stderr.write("! could not sign the card (%s); issuing it UNSIGNED — "
+                             "the acceptor must add --allow-unsigned\n"
+                             % (r.get("err") or "card signing failed"))
+            r = _call({"op": "card"})
         if not r.get("ok"):
             sys.stderr.write((r.get("err") or "failed") + "\n")
             return 1
         card = r["card"]
         blob = _encode_card(card)
         peer = rest[0] if rest else "<peer>"
-        print("# Your com8-card (fleet=%s, device=%s, fp=%s)."
-              % (card["fleet"], card["device"], card.get("fingerprint")))
-        print("# Send it to %s over a trusted channel; they run:" % peer)
-        print("communicate com8 federate accept %s --card '%s'" % (card["fleet"], blob))
+        print("# Your com8-card (fleet=%s, device=%s, fp=%s, %s)."
+              % (card["fleet"], card["device"], card.get("fingerprint"),
+                 "UNSIGNED v1" if unsigned else "signed v2"))
+        print("# Send it to %s over a trusted channel, and confirm the fp with them "
+              "out of band; they run:" % peer)
+        print("communicate com8 federate accept %s --card '%s'%s"
+              % (card["fleet"], blob, " --allow-unsigned" if unsigned else ""))
         return 0
     if sub == "accept":
         if not rest:
             sys.stderr.write("usage: communicate com8 federate accept <peer-fleet> --card '<blob>' "
-                             "[--yes] [--no-authkey]\n")
+                             "[--yes] [--allow-unsigned] [--no-authkey]\n")
             return 1
         peer_fleet = rest[0]
         if "--card" not in rest:
@@ -5016,27 +5047,41 @@ def _cli_federate(args):
         except Exception as e:
             sys.stderr.write("bad card: %s\n" % e)
             return 1
-        if peer.get("kind") != "com8-card":
+        if not isinstance(peer, dict) or peer.get("kind") != "com8-card":
             sys.stderr.write("not a com8-card\n")
+            return 1
+        try:
+            v = int(peer.get("v") or 1)
+        except (TypeError, ValueError):
+            sys.stderr.write("bad card: its version is not a number\n")
+            return 1
+        # The same signature gate as connect, before anything else: a v2 card
+        # must verify, a v1 card needs --allow-unsigned. The fingerprint shown
+        # and stored is RECOMPUTED from the key this accept is about to
+        # install — never the card's own claim (a forged card can carry a
+        # victim's real fingerprint over an attacker's key).
+        real_fp, err = _card_signature_fp(peer, v, "--allow-unsigned" in rest)
+        if err:
+            sys.stderr.write(err + "\n")
             return 1
         mine = _call({"op": "card"})
         if not mine.get("ok"):
             sys.stderr.write("cannot read own card: %s\n" % mine.get("err"))
             return 1
         my_fleet = mine["card"]["fleet"]
-        # The fingerprint shown and stored is RECOMPUTED from the key this
-        # accept is about to install — never the card's own claim (a forged
-        # card can carry a victim's real fingerprint over an attacker's key).
-        real_fp = _card_fp(peer.get("pubkey"))
-        if not real_fp:
-            sys.stderr.write("refusing card: cannot fingerprint its key\n")
-            return 1
         if peer.get("fingerprint") and peer["fingerprint"] != real_fp:
             sys.stderr.write("refusing card: its claimed fingerprint does not "
                              "match its key (tampering?)\n")
             return 1
-        sys.stderr.write("peer fleet=%s device=%s fingerprint=%s\n"
-                         % (peer.get("fleet"), peer.get("device"), real_fp))
+        sys.stderr.write("peer fleet=%s device=%s fingerprint=%s signature %s\n"
+                         % (peer.get("fleet"), peer.get("device"), real_fp,
+                            "VERIFIED (v2)" if v >= 2
+                            else "UNSIGNED (v1, --allow-unsigned)"))
+        if v >= 2:
+            sys.stderr.write("The signature shows this card was not changed after "
+                             "it was signed; it does not show who made it.\n")
+        sys.stderr.write("Confirm this fingerprint with the peer out-of-band "
+                         "before trusting it.\n")
         if not re.match(r"^[a-z0-9][a-z0-9._-]{0,63}$", peer_fleet):
             sys.stderr.write("bad peer-fleet name\n")
             return 1

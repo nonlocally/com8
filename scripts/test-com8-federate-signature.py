@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""`federate accept` passes a peer's card through the same signature gate as
+`connect`: a v2 card must verify, and a v1 card is refused unless the human
+passes --allow-unsigned (then accepted with a warning).
+
+Cards are signed for real with a throwaway key (ssh-keygen -Y sign) and
+accepted against a fixture daemon under a temporary HOME, state root, socket
+and sessions directory. A fake ssh/scp/rsync first on PATH records argv only,
+and a fake tmux keeps the daemon off every real tmux server; accept itself
+never dials, so nothing is contacted.
+"""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[1]
+LIB = ROOT / "lib"
+T = Path(tempfile.mkdtemp(prefix="c8sig-", dir="/tmp" if os.path.isdir("/tmp") else None))
+FAKEBIN = T / "fakebin"
+STATE = T / "state"
+
+FAKE = """#!%s -I
+import json, os, sys
+with open(os.environ["FAKE_SSH_LOG"], "a") as f:
+    f.write(json.dumps([os.path.basename(sys.argv[0])] + sys.argv[1:]) + "\\n")
+sys.exit(255)
+""" % sys.executable
+
+
+def _setup_environment():
+    FAKEBIN.mkdir(parents=True)
+    for name in ("ssh", "scp", "rsync"):
+        (FAKEBIN / name).write_text(FAKE)
+    (FAKEBIN / "tmux").write_text("#!/bin/sh\necho 'fixture: no tmux server' >&2\nexit 1\n")
+    for f in FAKEBIN.iterdir():
+        f.chmod(0o755)
+    for d in ("home", "sess", "socks", "claude", "codex", "data", "tmux", "keys"):
+        (T / d).mkdir(parents=True, exist_ok=True)
+        (T / d).chmod(0o700)
+    for k in ("CLAUDE_CODE_MESSAGING_SOCKET", "XDG_RUNTIME_DIR", "XDG_STATE_HOME",
+              "XDG_CONFIG_HOME", "COM8_FLEET", "TMUX"):
+        os.environ.pop(k, None)
+    os.environ.update({
+        "HOME": str(T / "home"),
+        "PATH": str(FAKEBIN) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
+        "COMM_STATE": str(STATE),
+        "COM8_SOCK_DIR": str(T / "socks"),
+        "COM8_SESSIONS_DIR": str(T / "sess"),
+        "CLAUDE_CONFIG_DIR": str(T / "claude"),
+        "CODEX_HOME": str(T / "codex"),
+        "COMMUNICATE_DATA": str(T / "data"),
+        "TMUX_TMPDIR": str(T / "tmux"),
+        "COM8_TMUX_SOCKET": "c8sig-test",
+        "COM8_SELF": "alpha",
+        "COM8_TICK": "1",
+        "FAKE_SSH_LOG": str(T / "argv.jsonl"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    })
+
+
+_setup_environment()
+sys.path.insert(0, str(LIB))
+import com8  # noqa: E402
+
+KEY = T / "keys" / "peer"
+subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C", "peer",
+                "-f", str(KEY)], check=True, capture_output=True, timeout=30)
+PUB = (T / "keys" / "peer.pub").read_text().strip()
+
+
+def signed_card(**fields):
+    """A v2 card signed by its own key, exactly as a daemon mints one."""
+    card = {"v": 2, "kind": "com8-card", "fleet": "peer", "user": "peer",
+            "device": "peerbox", "addr": "peer@peerbox.example", "pubkey": PUB,
+            "inbound_dir": "/far/state/com8/in"}
+    card.update(fields)
+    payload = T / "keys" / "payload"
+    payload.write_bytes(json.dumps(card, sort_keys=True, separators=(",", ":")).encode())
+    subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(KEY), "-n", "com8-card",
+                    str(payload)], check=True, capture_output=True, timeout=30)
+    sig = Path(str(payload) + ".sig")
+    card["sig"] = sig.read_text()
+    sig.unlink()
+    return card
+
+
+def unsigned_card():
+    return {"v": 1, "kind": "com8-card", "fleet": "peer", "user": "peer",
+            "device": "peerbox", "addr": "peer@peerbox.example", "pubkey": PUB,
+            "inbound_dir": "/far/state/com8/in"}
+
+
+def call(req, timeout=10.0):
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return com8._call(req, timeout=timeout)
+    except SystemExit:
+        return {"ok": False, "err": "no daemon answered"}
+
+
+class FederateAcceptSignature(unittest.TestCase):
+    proc = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.logf = open(T / "daemon.out", "ab")
+        cls.proc = subprocess.Popen([sys.executable, str(LIB / "com8.py"), "daemon"],
+                                    stdout=cls.logf, stderr=cls.logf,
+                                    start_new_session=True)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if call({"op": "status"}, timeout=2).get("ok"):
+                return
+            if cls.proc.poll() is not None:
+                break
+            time.sleep(0.2)
+        cls.logf.flush()
+        raise RuntimeError("fixture daemon did not start:\n%s"
+                           % (T / "daemon.out").read_text()[-2000:])
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.proc is not None:
+            call({"op": "stop"}, timeout=5)
+            try:
+                cls.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                cls.proc.terminate()  # our own child, by its recorded pid
+                cls.proc.wait(timeout=5)
+            cls.proc = None
+        cls.logf.close()
+
+    def accept(self, fleet, card, *flags):
+        """Run `federate accept FLEET --card BLOB --yes [flags]` with its own
+        HOME (so its authorized_keys is its own). Returns (rc, output,
+        authorized_keys text, this fleet's links.json record)."""
+        home = T / ("home-" + fleet)
+        home.mkdir(mode=0o700)
+        out = io.StringIO()
+        old_home = os.environ["HOME"]
+        os.environ["HOME"] = str(home)
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                rc = com8._cli_federate(["accept", fleet, "--card",
+                                         com8._encode_card(card), "--yes"] + list(flags))
+        finally:
+            os.environ["HOME"] = old_home
+        keys = home / ".ssh" / "authorized_keys"
+        links = STATE / "com8" / "links.json"
+        record = (json.loads(links.read_text()).get(fleet) if links.exists() else None)
+        return rc, out.getvalue(), (keys.read_text() if keys.exists() else ""), record
+
+    def test_card_changed_after_signing_is_refused_and_nothing_written(self):
+        for fleet, field, value in (("tamper-addr", "addr", "peer@elsewhere.example"),
+                                    ("tamper-device", "device", "otherbox"),
+                                    ("tamper-inbound", "inbound_dir", "/other/in")):
+            card = signed_card()
+            card[field] = value  # after signing, with the original key's signature
+            rc, out, keys, record = self.accept(fleet, card)
+            self.assertEqual(rc, 1, (field, out))
+            self.assertIn("signature does not verify", out, (field, out))
+            self.assertEqual(keys, "", (field, out))
+            self.assertIsNone(record, (field, out))
+
+    def test_v2_card_with_its_signature_removed_is_refused(self):
+        card = signed_card()
+        del card["sig"]
+        rc, out, keys, record = self.accept("nosig", card)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("card is unsigned", out)
+        self.assertEqual(keys, "")
+        self.assertIsNone(record)
+
+    def test_valid_v2_card_is_accepted(self):
+        rc, out, keys, record = self.accept("goodpeer", signed_card())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("signature VERIFIED (v2)", out)
+        self.assertIn("does not show who made it", out)
+        self.assertIn("out-of-band", out)
+        self.assertIn("com8-fleet:goodpeer", keys)
+        self.assertEqual(record.get("addr"), "peer@peerbox.example")
+        self.assertEqual(record.get("kind"), "fleet")
+        self.assertEqual(record.get("key_fp"), com8._card_fp(PUB))
+
+    def test_v1_card_refused_without_allow_unsigned(self):
+        rc, out, keys, record = self.accept("oldpeer", unsigned_card())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNSIGNED (v1)", out)
+        self.assertIn("--allow-unsigned", out)
+        self.assertEqual(keys, "")
+        self.assertIsNone(record)
+
+    def test_v1_card_accepted_with_allow_unsigned_and_a_warning(self):
+        rc, out, keys, record = self.accept("oldpeer2", unsigned_card(), "--allow-unsigned")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("WARNING: unsigned v1 card accepted", out)
+        self.assertIn("com8-fleet:oldpeer2", keys)
+        self.assertEqual(record.get("addr"), "peer@peerbox.example")
+
+    def test_federate_invite_issues_a_card_accept_takes(self):
+        # accept now refuses unsigned cards by default, so invite signs.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = com8._cli_federate(["invite", "peer"])
+        self.assertEqual(rc, 0, out.getvalue())
+        line = [l for l in out.getvalue().splitlines() if " --card '" in l][0]
+        self.assertNotIn("--allow-unsigned", line)
+        card = com8._decode_card(line.split(" --card '", 1)[1].split("'", 1)[0])
+        self.assertEqual(card.get("v"), 2)
+        fp, err = com8._card_signature_fp(card, 2, False)
+        self.assertIsNone(err)
+        self.assertEqual(fp, card.get("fingerprint"))
+
+    def test_connect_uses_the_same_gate(self):
+        # One implementation: connect's refusal of a changed card comes from
+        # the same helper, worded for its code.
+        card = signed_card()
+        card["addr"] = "peer@elsewhere.example"
+        fp, err = com8._card_signature_fp(card, 2, False, noun="code")
+        self.assertIsNone(fp)
+        self.assertEqual(err, "refusing code: signature does not verify")
+
+
+def tearDownModule():
+    shutil.rmtree(str(T), ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

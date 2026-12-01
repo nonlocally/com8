@@ -370,7 +370,7 @@ class CardEntry(Checks):
 
     def federate(self, addr, home):
         return self.run_card(com8._cli_federate,
-                             ["accept", "peer", "--card", self.card(addr, 1), "--yes"],
+                             ["accept", "peer", "--card", self.card(addr, 2), "--yes"],
                              home)
 
     def connect(self, addr, home):
