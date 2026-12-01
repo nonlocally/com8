@@ -68,7 +68,7 @@ CLI and makes no network request.
 };
 export const printHelp = (command) => log(HELP[command]);
 
-function parseFlags(argv) {
+function parseFlags(argv, { update = false } = {}) {
   const f = { claude: false, codex: false, antigravity: false, dryRun: false, uninstall: false, purge: false, yes: false, service: false, noClients: false, serviceInherit: [] };
   for (const a of argv) {
     if (a === "--claude") f.claude = true;
@@ -93,9 +93,13 @@ function parseFlags(argv) {
   if (f.service && f.noService) throw new Error("--service and --no-service cannot be combined");
   f.selective = f.claude || f.codex || f.antigravity;
   if (f.purge && f.selective) throw new Error("--purge requires full uninstall; do not combine it with --claude, --codex or --antigravity");
-  // With no client named, setup registers Claude Code and Codex. Antigravity CLI is registered when it is named;
-  // once it is, every later setup, update and full uninstall includes it (see runSetup).
-  if (!f.noClients && !f.selective) { f.claude = true; f.codex = true; }
+  // With no client named, setup registers Claude Code and Codex, and update keeps the clients this installation
+  // registered (runSetup reads them). Antigravity CLI is registered when it is named; once it is, every later setup,
+  // update and full uninstall includes it (see runSetup).
+  if (!f.noClients && !f.selective) {
+    if (update && !f.uninstall) f.fromRecord = true;
+    else { f.claude = true; f.codex = true; }
+  }
   if (f.purge && !f.uninstall) throw new Error("--purge only applies to uninstall; identity state is always preserved");
   return f;
 }
@@ -536,6 +540,9 @@ function showDefaultPlan(f, configs = {}, { narrated = true } = {}) {
   const saved = readJson(ledgerPath());
   log(narrated ? "No interactive terminal, so setup applies its default plan:" : "Setup plan:");
   log(`  - stage COM8 ${pkg.version} in ${dataRoot()} and make it current`);
+  // Plain setup registers the default clients even where an earlier setup chose fewer; update keeps that choice.
+  const added = narrated && existsSync(ledgerPath()) ? [["claude", "Claude Code"], ["codex", "Codex"]].filter(([id]) => f[id] && !saved.clients?.[id]).map(([, label]) => label) : [];
+  if (added.length) log(`  - note: this installation has not registered ${added.join(" or ")}; plain setup adds ${added.length > 1 ? "them" : "it"}, while com8 update keeps the registered clients`);
   const client = (id, label, cli, where) => {
     if (configs[id]?.refusal) log(`  - ${label}: setup refuses to write ${configs[id].file} (why below)`);
     else log(executable(cli) ? `  - register COM8 with ${label} (${configs[id] ? describeConfig(configs[id]) : where})` : `  - skip ${label}: its CLI is not on PATH`);
@@ -548,9 +555,18 @@ function showDefaultPlan(f, configs = {}, { narrated = true } = {}) {
   log("Preview without changes: com8 setup --dry-run. Choose clients with --claude, --codex, --antigravity or --no-clients, or run com8 setup in a terminal for guided setup.");
 }
 
-export async function runSetup(argv, { narratePlan = false } = {}) {
+export async function runSetup(argv, { narratePlan = false, update = false } = {}) {
   if (wantsHelp(argv)) return printHelp(argv.includes("--uninstall") ? "uninstall" : "setup");
-  const f = parseFlags(argv);
+  const f = parseFlags(argv, { update });
+  if (f.fromRecord) {
+    // update with no client named keeps the clients this installation registered: a person who chose --no-clients,
+    // or one client, keeps that choice. With no installation recorded yet it registers the default clients.
+    const recorded = existsSync(ledgerPath()) ? readJson(ledgerPath()).clients || {} : null;
+    f.claude = recorded ? !!recorded.claude : true;
+    f.codex = recorded ? !!recorded.codex : true;
+    if (recorded && !f.claude && !f.codex && !recorded.antigravity)
+      log("This installation has no client registered, and update keeps it so. com8 setup --claude or --codex registers one.");
+  }
   const configs = f.uninstall ? {} : clientConfigs(f);
   const refused = Object.values(configs).filter((config) => config.refusal);
   if (!f.dryRun && !f.uninstall && (narratePlan || refused.length)) showDefaultPlan(f, configs, { narrated: narratePlan });

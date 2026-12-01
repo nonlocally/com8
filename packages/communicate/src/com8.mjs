@@ -23,7 +23,7 @@ try {
       break;
     }
     case "update":
-      await (await import("./setup.mjs")).runSetup(args);
+      await (await import("./setup.mjs")).runSetup(args, { update: true });
       break;
     case "uninstall":
       await (await import("./setup.mjs")).runSetup(["--uninstall", ...args]);

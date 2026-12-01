@@ -438,3 +438,58 @@ test("doctor says where setup writes a linked settings file", () => {
   const shown = box.run(["doctor"]).stdout;
   assert(shown.includes(`Claude settings          symlink to ${fs.realpathSync(target)}; setup writes through it`), shown);
 });
+
+// ---- update keeps the clients this installation registered ----
+
+// The clients a plan registers, from a dry run's lines.
+const planned = (stdout) => ({ claude: /would run: claude plugin/.test(stdout), codex: /would run: codex plugin/.test(stdout) });
+
+test("update after --no-clients registers no client", () => {
+  const box = sandbox();
+  box.run(["setup", "--no-clients"]);
+  assert.deepEqual(planned(box.run(["update", "--dry-run"]).stdout), { claude: false, codex: false });
+  const { stdout } = box.run(["update"]);
+  assert.match(stdout, /no client registered, and update keeps it so/, stdout);
+  assert.deepEqual([...box.calls("claude"), ...box.calls("codex")], [], "update ran a client CLI on an installation without clients");
+  assert.deepEqual(json(box.ledger).clients, {}, "update registered a client");
+  assert(!fs.existsSync(box.settings), "update wrote Claude settings");
+});
+
+test("update after one client refreshes that client only", () => {
+  // Claude Code alone, for real.
+  const box = sandbox();
+  box.run(["setup", "--claude"]);
+  assert.deepEqual(planned(box.run(["update", "--dry-run"]).stdout), { claude: true, codex: false });
+  const before = box.calls("claude").length;
+  box.run(["update"]);
+  assert(box.calls("claude").length > before, "update did not refresh Claude Code");
+  assert.deepEqual(box.calls("codex"), [], "update ran codex, which this installation never registered");
+  assert.deepEqual(Object.keys(json(box.ledger).clients), ["claude"]);
+  // Codex alone, as the record of an earlier `setup --codex` (registration itself needs a real Codex).
+  const codex = sandbox();
+  codex.run(["setup", "--no-clients"]);
+  const ledger = json(codex.ledger);
+  ledger.clients = { codex: { marketRoot: path.join(codex.data, "integrations/earlier") } };
+  fs.writeFileSync(codex.ledger, JSON.stringify(ledger));
+  assert.deepEqual(planned(codex.run(["update", "--dry-run"]).stdout), { claude: false, codex: true });
+  assert.deepEqual(codex.calls("claude"), [], "a dry run ran claude");
+});
+
+test("update after both clients refreshes both, and explicit flags still choose", () => {
+  const box = sandbox();
+  box.run(["setup", "--claude"]);
+  const ledger = json(box.ledger);
+  ledger.clients.codex = { marketRoot: path.join(box.data, "integrations/earlier") };
+  fs.writeFileSync(box.ledger, JSON.stringify(ledger));
+  assert.deepEqual(planned(box.run(["update", "--dry-run"]).stdout), { claude: true, codex: true });
+  assert.deepEqual(planned(box.run(["update", "--dry-run", "--claude"]).stdout), { claude: true, codex: false });
+  assert.deepEqual(planned(box.run(["update", "--dry-run", "--no-clients"]).stdout), { claude: false, codex: false });
+  // Plain setup keeps registering the default clients, and its plan says it adds one the record lacks.
+  const fresh = sandbox({ codex: "none" });
+  fresh.run(["setup", "--no-clients"]);
+  const plain = fresh.run(["setup"]).stdout;
+  assert.match(plain, /note: this installation has not registered Claude Code or Codex; plain setup adds them, while com8 update keeps/, plain);
+  assert.deepEqual(Object.keys(json(fresh.ledger).clients), ["claude"], "plain setup did not register its default client");
+  // With no installation recorded, update registers the default clients, as setup does.
+  assert.deepEqual(planned(sandbox().run(["update", "--dry-run"]).stdout), { claude: true, codex: true });
+});

@@ -43,7 +43,7 @@ if (!["setup", "update", "uninstall", "rollback", "doctor"].includes(cmd) &&
     break;
   }
   case "update":
-    await (await import("./setup.mjs")).runSetup(rest);
+    await (await import("./setup.mjs")).runSetup(rest, { update: true });
     break;
   case "uninstall":
     await (await import("./setup.mjs")).runSetup(["--uninstall", ...rest]);

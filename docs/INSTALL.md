@@ -102,7 +102,7 @@ downloads. `update` remains the explicit release activation command.
 |---|---|
 | `--guided` | Choose features interactively and review the installation plan. |
 | `--install-missing` | Permit installation of missing dependencies for the selected features after confirmation, or with `--yes`. |
-| `--claude`, `--codex` | Select clients for plugin registration. In configuration-only setup, with none of `--claude`, `--codex` and `--antigravity`, setup attempts both existing CLIs; with any of them, it attempts Claude Code and Codex only when they are named. |
+| `--claude`, `--codex` | Select clients for plugin registration. In configuration-only setup, with none of `--claude`, `--codex` and `--antigravity`, setup attempts both existing CLIs; with any of them, it attempts Claude Code and Codex only when they are named. `com8 update` with none of them keeps the clients this installation registered: after `--no-clients` it registers none, after one client only that one. |
 | `--antigravity` | Install the plugin in Antigravity CLI. It is registered only when named; plain setup does not add it. In configuration-only setup; guided setup does not offer it yet. See [Antigravity CLI](#antigravity-cli). |
 | `--no-clients` | Install the CLI only; register clients later with `com8 setup --claude`, `--codex` or `--antigravity`. |
 | `--terminal`, `--mesh` | Select owned profiles and check their required tools. |
