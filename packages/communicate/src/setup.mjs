@@ -514,6 +514,18 @@ function showTools({ all }) {
   for (const tool of tools) if (tool.warning) log(`warning: ${tool.warning}`);
 }
 
+// A client this installation registered that this run leaves as it is keeps the copy of an earlier setup: say so.
+function notRefreshed(f) {
+  const clients = readJson(ledgerPath()).clients || {}, lines = [];
+  for (const [id, label, flag] of [["claude", "Claude Code", "--claude"], ["codex", "Codex", "--codex"], ["antigravity", "Antigravity CLI", "--antigravity"]]) {
+    const record = clients[id];
+    if (!record || (id === "antigravity" ? f.antigravity || !f.noClients : f[id])) continue;
+    const held = id === "antigravity" ? `COM8's plugin ${record.version || "from an earlier setup"}` : record.marketRoot ? `registered to ${record.marketRoot}` : "registered by an earlier setup";
+    lines.push(`note: ${label} stays ${held}; this run does not refresh it (com8 update ${flag} does)`);
+  }
+  return lines;
+}
+
 // Each selected client's file, checked before anything changes. A refusal is kept to show in the plan, then stops
 // setup: { claude: config | { file, refusal }, codex: ... }.
 function clientConfigs(f) {
@@ -572,6 +584,7 @@ export async function runSetup(argv, { narratePlan = false, update = false } = {
   if (!f.dryRun && !f.uninstall && (narratePlan || refused.length)) showDefaultPlan(f, configs, { narrated: narratePlan });
   if (refused.length && !f.dryRun) throw new Error(refusalMessage(refused));
   if (!f.uninstall && f.antigravity) assertManagedPath(antigravityStore());
+  if (!f.uninstall) for (const line of notRefreshed(f)) log(line);
   if (f.dryRun) {
     if (f.uninstall) {
       log(`[dry-run] would remove only owned registrations and executable links; preserve ${stateRoot()}`);

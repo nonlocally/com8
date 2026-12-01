@@ -493,3 +493,19 @@ test("update after both clients refreshes both, and explicit flags still choose"
   // With no installation recorded, update registers the default clients, as setup does.
   assert.deepEqual(planned(sandbox().run(["update", "--dry-run"]).stdout), { claude: true, codex: true });
 });
+
+// ---- A registered client that a run leaves alone is named ----
+
+test("a run that does not refresh a registered client says so, in the dry run and for real", () => {
+  const box = sandbox();
+  box.run(["setup", "--claude"]);
+  const ledger = json(box.ledger), earlier = path.join(box.data, "integrations/earlier");
+  ledger.clients.codex = { marketRoot: earlier };
+  fs.writeFileSync(box.ledger, JSON.stringify(ledger));
+  const line = `note: Codex stays registered to ${earlier}; this run does not refresh it (com8 update --codex does)`;
+  assert(box.run(["update", "--claude", "--dry-run"]).stdout.includes(line), "the dry run did not name the Codex registration it leaves");
+  assert(box.run(["update", "--claude"]).stdout.includes(line), "the update did not name the Codex registration it leaves");
+  const none = box.run(["update", "--no-clients", "--dry-run"]).stdout;
+  assert(none.includes("note: Claude Code stays registered to ") && none.includes(line), none);
+  assert(!box.run(["update", "--dry-run"]).stdout.includes("note: "), "an update that refreshes every registered client printed a note");
+});
