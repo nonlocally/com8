@@ -435,8 +435,12 @@ not logged in at the console: it moves to `user/<uid>`, and a console login is
 not expected to start it. `com8 doctor` says beforehand when a `gui/<uid>`
 service would move. To move a service yourself, even while it runs, use
 `com8 setup --service-domain=gui` or `--service-domain=user`. Setup stops the
-service, loads it in the other domain and says so. Later setups then keep it in
-the domain you chose whenever that domain exists, even after a restart;
+service, loads it in the other domain and says so. Setup remembers the choice:
+a later setup that finds the service not running (after a restart, say) loads it
+in the chosen domain whenever that domain exists. If the chosen domain is missing
+when setup runs, setup uses the other one; it moves the service back once it is
+not running and the chosen domain exists, or at once with `--service-domain`.
+`com8 doctor` shows the choice and where the service is.
 `com8 setup --service-domain=auto` clears the choice. `gui/<uid>` exists only
 while you are logged in at the console, so run the `gui` move from there.
 Uninstall, rollback and a failed activation find the service and remove it in

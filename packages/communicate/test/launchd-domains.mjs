@@ -523,6 +523,7 @@ test("INSTALL.md gives the device result with its limits, com8 start after a res
   // What the re-check of an accepted Python does not cover.
   assert.match(docs, /Setup checks an accepted Python only when setup runs; launchd \(or systemd\) starts whatever is at that path each time it starts the daemon, so accepting another account's Python means trusting that account/);
   assert.doesNotMatch(docs, /no longer starts it/);
+  assert.doesNotMatch(docs, /keep it in the domain you chose whenever that domain exists/, "a running service elsewhere is not moved");
 });
 
 test("accepting a Python on an unchanged service still saves the acceptance (a 0.7.0 record has none)", async () => {
@@ -557,7 +558,7 @@ test("an explicit --service-domain choice is kept by plain setups while that dom
     assert.equal(chosen.value.domain, "user");
     assert.equal(chosen.value.domainChoice, "user", "the choice is not in the service record");
     assert.match(chosen.text, new RegExp(`stays in user/${uid} on later setups while that domain exists.*--service-domain=auto`));
-    assert.match(lifecycle.serviceDomainReport(chosen.value), /--service-domain=auto/);
+    assert.match(lifecycle.serviceDomainReport(chosen.value), new RegExp(`chosen domain user/${uid} \\(--service-domain\\); com8 setup --service-domain=auto clears the choice`));
     // A restart with a console login: the job is not loaded and gui/<uid> exists. A plain setup keeps the choice.
     const restart = () => { const jobs = f.read(); jobs.jobs = {}; f.write(jobs); };
     restart();
@@ -581,5 +582,10 @@ test("an explicit --service-domain choice is kept by plain setups while that dom
     assert.equal(away.value.domain, "user");
     assert.match(away.text, /moved the service/);
     assert.equal(away.value.domainChoice, "gui", "the choice was lost when its domain was missing for a while");
+    // Doctor says where it is and when the choice applies again, not that it is kept where it is not.
+    const report = lifecycle.serviceDomainReport(away.value);
+    assert.match(report, new RegExp(`chosen domain gui/${uid} \\(--service-domain\\); it is in user/${uid} because gui/${uid} did not exist; ` +
+      `setup moves it once it is not running and gui/${uid} exists, or now with --service-domain=gui`));
+    assert.doesNotMatch(report, /Kept in/);
   });
 });

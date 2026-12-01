@@ -436,7 +436,13 @@ export function launchdPreflight(priorRecord, requested) {
 // what launchd does with it. Read-only; never throws.
 export function serviceDomainReport(record) {
   const report = launchdReport(record);
-  return report && record.domainChoice ? `${report}. Kept in ${launchdTarget(record.domainChoice)} by --service-domain; com8 setup --service-domain=auto clears that` : report;
+  if (!report || !record.domainChoice) return report;
+  const chosen = launchdTarget(record.domainChoice), where = launchdTarget(record.domain || "gui");
+  // After a fallback the service is not where the choice says; say where it is and when the choice applies again.
+  const fallback = record.domainChoice !== (record.domain || "gui")
+    ? `; it is in ${where} because ${chosen} did not exist; setup moves it once it is not running and ${chosen} exists, ` +
+      `or now with --service-domain=${record.domainChoice}` : "";
+  return `${report}. chosen domain ${chosen} (--service-domain)${fallback}; com8 setup --service-domain=auto clears the choice`;
 }
 function launchdReport(record) {
   if (record?.platform !== "darwin") return null;
