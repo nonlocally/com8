@@ -31,12 +31,13 @@ com8_start() {
 com8_wants_help() {
   local arg value=""
   for arg in "$@"; do
-    # The word after an option that takes a value is that value, never a help request.
+    # The word after an option that takes text is that text, never a help request. A number
+    # option (--every, --times, --timeout, --lines) is not listed: -h or --help after it asks for help.
     if [ -n "$value" ]; then value=""; continue; fi
     case "$arg" in
       --) return 1 ;;
       -h|--help) return 0 ;;
-      --what|--ask-me-for|--as|--from|--timeout|--cwd|--name|--device|--cli|--model-connection|--handle|--display|--lines|--addr|--sock|--pane|--cursor|--dir|--thread|--every|--message|--msg|--times|--on-pr|--coach-as|--coach-to) value=1 ;;
+      --what|--ask-me-for|--as|--from|--cwd|--name|--device|--cli|--model-connection|--handle|--display|--addr|--sock|--pane|--cursor|--dir|--thread|--message|--msg|--on-pr|--coach-as|--coach-to) value=1 ;;
     esac
   done
   return 1

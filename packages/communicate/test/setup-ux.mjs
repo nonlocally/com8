@@ -904,3 +904,56 @@ test("a group-writable settings file is excused only when its folder has no ACL 
   assert.equal(targetGroupWriteSafe(file, groupWritable, { ...linux, acl: () => false }), true, "no ACL on the file or its folder");
   assert.equal(targetGroupWriteSafe(file, { gid: 1000, mode: 0o100644 }, { ...linux, acl: () => true }), true, "a file without group write needs no excuse");
 });
+
+// ---- A wake never starts a loop on an interval or count that is not a positive whole number ----
+
+// A stand-in Claude session named `listener` whose socket counts the frames it gets, in a home with short paths.
+async function wakeFixture() {
+  const box = sandbox();
+  const short = fs.mkdtempSync("/tmp/c8ux-");
+  Object.assign(box.env, { COMM_STATE: path.join(short, "state"), COM8_SOCK_DIR: path.join(short, "socks") });
+  const frames = [], sessionSock = path.join(short, "listener.sock");
+  const session = net.createServer((socket) => { let data = ""; socket.on("data", (chunk) => { data += chunk; }); socket.on("end", () => frames.push(data)); });
+  await new Promise((resolve) => session.listen(sessionSock, resolve));
+  fs.writeFileSync(path.join(box.env.COM8_SESSIONS_DIR, "1.json"), JSON.stringify({ pid: process.pid, sessionId: "s-wake",
+    name: "listener", messagingSocketPath: sessionSock, startedAt: Date.now() }));
+  const communicate = path.join(repo, "bin/communicate");
+  const run = (args) => new Promise((resolve) => {
+    const child = spawn(communicate, args, { env: box.env, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    child.stdout.on("data", (chunk) => { out += chunk; });
+    child.stderr.on("data", (chunk) => { out += chunk; });
+    child.on("close", (status) => resolve({ status, out }));
+  });
+  const wakeDir = path.join(short, "state/wakes/listener");
+  const loopPid = () => { try { return Number(fs.readFileSync(path.join(wakeDir, "loop.pid"), "utf8").trim()); } catch { return null; } };
+  const alive = (pid) => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch { return false; } };
+  const close = async () => {
+    // A loop that should not have started is stopped by the pid it wrote, and its folder removed.
+    await run(["wake", "stop", "all"]);
+    const pid = loopPid();
+    if (alive(pid)) try { process.kill(pid, "SIGKILL"); } catch {}
+    session.close();
+    fs.rmSync(short, { recursive: true, force: true });
+  };
+  return { box, frames, run, wakeDir, loopPid, alive, close, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) };
+}
+
+test("wake refuses an interval or count that is not a positive whole number, and starts nothing", async () => {
+  const f = await wakeFixture();
+  try {
+    for (const args of [["--every", "--help"], ["--every", "-h"], ["--times", "--help", "--every", "1"], ["--every", "abc"], ["--every", "0"],
+      ["--every", "1", "--times", "0"], ["--every", "1.5"], ["--every", "1", "--times", "x"], ["--every", ""], ["--every"]]) {
+      const { status, out } = await f.run(["wake", "listener", ...args]);
+      const helped = out.includes("Nothing was run");
+      assert(helped || (status !== 0 && /needs a positive whole number/.test(out)), `wake listener ${args.join(" ")} neither answered help nor refused\n${out}`);
+      assert(!f.alive(f.loopPid()), `wake listener ${args.join(" ")} started a loop`);
+    }
+    await f.sleep(1500);
+    assert.equal(f.frames.length, 0, `a refused wake reached the agent ${f.frames.length} times`);
+    // A valid wake does fire, so the counting session can tell.
+    assert.equal((await f.run(["wake", "listener", "--every", "1", "--times", "2"])).status, 0);
+    for (let i = 0; i < 80 && f.frames.length < 2; i++) await f.sleep(100);
+    assert.equal(f.frames.length, 2, "the valid wake did not fire twice");
+  } finally { await f.close(); }
+});
