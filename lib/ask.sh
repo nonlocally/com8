@@ -127,8 +127,13 @@ $(comm_coach_text "$asker" "$rsock")"
   # lands between the checks above is still the answer, not litter.
   wait "$rpid" 2>/dev/null || true
   if [ -s "$out" ]; then
-    cat "$out"; echo
-    rm -f "$out"; return 0
+    # The answerer's text: shown, never raw. If the filter cannot run, the
+    # reply is kept and its file named instead of being printed raw.
+    if comm_show_far < "$out"; then
+      echo; rm -f "$out"; return 0
+    fi
+    log "the reply is kept in $out"
+    return 1
   fi
   rm -f "$out"
   log "no reply within ${timeout}s — the question WAS delivered; the answer may arrive later (codex: check that session's UI/history)"

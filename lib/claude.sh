@@ -73,7 +73,7 @@ for r in rows:
         str(r.get("pid","?")),
         (r.get("status") or "?")[:12],
         r.get("cwd","?")))
-'
+' | comm_show_far   # far sidecars (names, cwds) are far text
 }
 
 # Path to our own live sidecar (the session we are running inside).
@@ -137,8 +137,8 @@ claude_bridge() {
   rname="$(printf '%s' "$remote_json" | json_get name)"
   rpath="$(printf '%s' "$remote_json" | json_get messagingSocketPath)"
   [ -n "$rpath" ] || die "selected session has no messagingSocketPath"
-  _valid_sockpath "$rpath" || die "remote socket path looks unsafe, refusing: $rpath"
-  ok "target: ${rname:-unnamed} (pid $rpid) @ $rpath"
+  _valid_sockpath "$rpath" || die "remote socket path looks unsafe, refusing: $(printf '%s' "$rpath" | comm_show_far)"
+  ok "target: $(printf '%s' "${rname:-unnamed} (pid $rpid) @ $rpath" | comm_show_far)"
 
   # Forward each socket into the OTHER host's real socket dir — the dirs can
   # differ (macOS /tmp/cc-socks vs Linux /run/user/<uid>/cc-socks). The planted
@@ -149,8 +149,8 @@ claude_bridge() {
   local ldir rdir lfwd rfwd
   ldir="$(comm_socket_dir)"; rdir="${rpath%/*}"
   lfwd="$ldir/$rpid.sock"; rfwd="$rdir/$mypid.sock"
-  [ "$ldir" != "$rdir" ] && warn "socket dirs differ (mine=$ldir theirs=$rdir); messages flow, receipts may be suppressed"
-  [ -n "$(_claude_pick local "$rpid")" ] && die "local pid $rpid collides with the remote session id; cannot bridge safely"
+  [ "$ldir" != "$rdir" ] && warn "socket dirs differ (mine=$ldir theirs=$(printf '%s' "$rdir" | comm_show_far)); messages flow, receipts may be suppressed"
+  [ -n "$(_claude_pick local "$rpid")" ] && die "local pid $(printf '%s' "$rpid" | comm_show_far) collides with the remote session id; cannot bridge safely"
 
   comm_ensure_socket_dir "$ldir"
   on_device "$dev" "mkdir -p $(comm_shq "$rdir") && chmod 700 $(comm_shq "$rdir")" 2>/dev/null || true
@@ -177,7 +177,7 @@ claude_bridge() {
   local i
   for i in $(seq 1 20); do
     if [ -S "$lfwd" ] && [ -e "$(comm_sessions_dir)/$rpid.json" ]; then
-      ok "bridge up: '$rname' now reachable via SendMessage/ListAgents"
+      ok "bridge up: '$(printf '%s' "$rname" | comm_show_far)' now reachable via SendMessage/ListAgents"
       log "  tear down with: communicate claude unbridge $dev"
       return 0
     fi
@@ -215,7 +215,7 @@ _claude_supervise() {
   while :; do
     _replant
     ssh "${COMM_SSH_OPTS[@]}" -o StreamLocalBindUnlink=yes -o ExitOnForwardFailure=yes -N \
-        -L "$lfwd:$rpath" -R "$rfwd:$mpath" -- "$dev" &
+        -L "$lfwd:$rpath" -R "$rfwd:$mpath" -- "$dev" 2> >(comm_show_far >&2) &
     tpid=$!
     echo "$tpid" > "$sd/tunnel.pid"
     # Re-plant every 5s while the tunnel is alive (self-heals the discovery sweep).

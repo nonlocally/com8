@@ -124,6 +124,23 @@ comm_kill_hard() {
   kill -KILL "$pid" 2>/dev/null || true
 }
 
+# Text another machine wrote (a far sidecar, a far codex's output, a reply, a
+# far ssh session's stderr) reaches the terminal only through this filter: the
+# one rule in lib/com8_text.py (its body variant), run by the python3 this
+# front end already uses for the kernel, isolated (-I -B). It streams all of
+# stdin through one process. It fails closed: if the filter cannot run,
+# nothing of that text is printed raw, and a notice says why.
+comm_show_far() {
+  local filter="$COMM_HOME/lib/com8_text.py"
+  if [ -f "$filter" ] && python3 -I -B "$filter" --filter; then
+    return 0
+  fi
+  cat >/dev/null 2>&1 || true   # drain, so the writer is not cut off mid-way
+  printf 'communicate: text from another machine was not shown: its filter (%s) could not run\n' \
+    "$filter" >&2
+  return 70
+}
+
 # Run a command on a device. Args after the device are joined into one remote
 # command string. For local, runs under bash -c.
 on_device() {
@@ -132,7 +149,8 @@ on_device() {
     bash -c "$*"
   else
     comm_check_dev "$dev"
-    ssh "${COMM_SSH_OPTS[@]}" -- "$dev" "$*"
+    # The far side's stderr (its shell, its sshd banner) is far text too.
+    ssh "${COMM_SSH_OPTS[@]}" -- "$dev" "$*" 2> >(comm_show_far >&2)
   fi
 }
 
@@ -149,7 +167,7 @@ write_file_on() {
     cat > "$path"
   else
     comm_check_dev "$dev"
-    ssh "${COMM_SSH_OPTS[@]}" -- "$dev" "cat > $(comm_shq "$path")"
+    ssh "${COMM_SSH_OPTS[@]}" -- "$dev" "cat > $(comm_shq "$path")" 2> >(comm_show_far >&2)
   fi
 }
 

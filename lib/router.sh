@@ -9,7 +9,7 @@
 # description is the session's newest custom-title (the chat title the human
 # sees in their sidebar), pulled from the transcript. Names are addresses;
 # descriptions are for choosing whom to address.
-router_agents() {
+_router_agents() {
   comm_need_python
   local as_json=0
   [ "${1:-}" = "--json" ] && as_json=1
@@ -116,6 +116,14 @@ print()
 print("  address by NAME (communicate route <name>); DESCRIPTION = self-described card, else chat title")
 print("  sockets: communicate whereis <name> · full data: communicate agents --json")
 PY
+}
+
+# The table shows other sessions' names, titles and cards, bridged remote
+# sessions' among them: as_json goes out untouched, the table through the
+# one filter for text another machine wrote.
+router_agents() {
+  if [ "${1:-}" = "--json" ]; then _router_agents "$@"; return; fi
+  _router_agents "$@" | comm_show_far
 }
 
 # Resolve a name to "type\tvia\tsocket".

@@ -123,14 +123,21 @@ p = subprocess.run(["codex", "queue", "--thread=" + target.decode(),
 raise SystemExit(p.returncode)'
   local remote_cmd="${pp}python3 -c $(comm_shq "$py")"
 
+  # Whatever codex queue (and, remotely, the far device) prints is shown
+  # through comm_show_far; the queue's own exit status is kept.
+  local st
   if comm_is_local "$dev"; then
-    printf '%s\0%s' "$target" "$text" | bash -c "$remote_cmd"
+    printf '%s\0%s' "$target" "$text" | bash -c "$remote_cmd" 2>&1 | comm_show_far
+    st=("${PIPESTATUS[@]}")
   else
     # Force no PTY: a host-level RequestTTY setting could otherwise transform
     # or buffer the NUL-delimited binary payload.
     comm_check_dev "$dev"
-    printf '%s\0%s' "$target" "$text" | ssh -T "${COMM_SSH_OPTS[@]}" -- "$dev" "$remote_cmd"
+    printf '%s\0%s' "$target" "$text" | ssh -T "${COMM_SSH_OPTS[@]}" -- "$dev" "$remote_cmd" 2>&1 | comm_show_far
+    st=("${PIPESTATUS[@]}")
   fi
+  [ "${st[1]}" -eq 0 ] || return "${st[1]}"
+  return "${st[2]}"
 }
 
 # Ask a Codex agent a question and print its reply.
@@ -193,7 +200,7 @@ codex_ask() {
   parsed="$(printf '%s' "$out" | _codex_parse)"
   newtid="${parsed%%$'\t'*}"; reply="${parsed#*$'\t'}"
   [ -n "$newtid" ] && printf '%s' "$newtid" > "$tf"
-  printf '%s\n' "$reply"
+  printf '%s\n' "$reply" | comm_show_far   # the far codex's reply
 }
 
 # Forget stored Codex thread ids. Usage: codex_forget <device|all>

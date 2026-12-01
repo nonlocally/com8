@@ -102,10 +102,11 @@ cmd_link() {
   fi
   if device_reachable "$dev"; then
     ok "ssh: reachable"
+    # What the far device prints (its codex's version, its count) is far text.
     local rc; rc="$(codex_probe "$dev")"
-    [ -n "$rc" ] && ok "codex: $rc" || warn "codex: not installed on $dev"
+    [ -n "$rc" ] && ok "codex: $(printf '%s' "$rc" | comm_show_far)" || warn "codex: not installed on $dev"
     local cs; cs="$(on_device "$dev" 'ls "$HOME"/.claude/sessions/*.json 2>/dev/null | wc -l | tr -d " "')"
-    ok "claude: ${cs:-0} session sidecar(s) present"
+    ok "claude: $(printf '%s' "${cs:-0}" | comm_show_far) session sidecar(s) present"
   else
     die "ssh: NOT reachable — check Tailscale is up and ssh works: ssh $dev true"
   fi
@@ -120,7 +121,7 @@ cmd_ls() {
   fi
   log "Claude sessions on $dev:"; claude_list "$dev"
   local rc; rc="$(codex_probe "$dev")"
-  [ -n "$rc" ] && log "codex on $dev: $rc" || log "codex on $dev: (not installed)"
+  [ -n "$rc" ] && log "codex on $dev: $(printf '%s' "$rc" | comm_show_far)" || log "codex on $dev: (not installed)"
 }
 
 cmd_status() {
@@ -131,7 +132,7 @@ cmd_status() {
     local device remote_name; device=""; remote_name=""
     while IFS='=' read -r k v; do case "$k" in device) device="$v";; remote_name) remote_name="$v";; esac; done < "$sd/meta"
     local up="down"; [ -f "$sd/supervisor.pid" ] && kill -0 "$(cat "$sd/supervisor.pid")" 2>/dev/null && up="up"
-    printf '  claude-bridge  %-24s peer=%-20s [%s]\n' "$device" "${remote_name:-?}" "$up" >&2
+    printf '  claude-bridge  %-24s peer=%-20s [%s]\n' "$device" "${remote_name:-?}" "$up" | comm_show_far >&2
   done
   for sd in "$COMM_STATE"/peers/*/; do
     [ -f "$sd/meta" ] || continue; any=1
@@ -169,7 +170,7 @@ cmd_codex() {
     peer)   codex_peer "$@";;
     unpeer) codex_unpeer "$@";;
     forget) codex_forget "$@";;
-    probe)  codex_probe "$@";;
+    probe)  codex_probe "$@" | comm_show_far;;
     *) die "usage: communicate codex {queue|ask|peer|unpeer|forget|probe} ...";;
   esac
 }

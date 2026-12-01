@@ -377,6 +377,247 @@ class Bus(unittest.TestCase):
         self.assertEqual(raw_controls(err.replace("\n", "")), [], err)
 
 
+FAKE_SSH = r"""#!/usr/bin/env bash
+# The far device: answers each remote command with canned text from $FAR.
+cmd="${@: -1}"
+[ -s "$FAR/stderr.txt" ] && cat "$FAR/stderr.txt" >&2
+case "$cmd" in
+  true) exit 0;;
+  *"codex --version"*) cat "$FAR/version.txt";;
+  *"codex exec"*) cat >/dev/null; cat "$FAR/codexout.jsonl";;
+  *'"queue"'*) cat >/dev/null; cat "$FAR/queueout.txt"; exit "${FAR_QUEUE_RC:-0}";;
+  *".claude/sessions/*.json; do"*) cat "$FAR/sidecars.jsonl";;
+  *".claude/sessions/*.json 2>/dev/null | wc"*) cat "$FAR/count.txt";;
+  *) exit 0;;
+esac
+"""
+
+ESCS = "\x1b]0;owned\x07\x1b[2J\u009b31m‮"
+LEGIT_LINE = "مرحبا שלום 中文　テスト \U0001F468‍\U0001F469‍\U0001F467 ❤️ tab\there"
+
+
+class BashFrontEnds(unittest.TestCase):
+    """The bash front ends (lib/*.sh) show far text only through
+    comm_show_far, the filter mode of com8_text: one rule, one implementation."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp(prefix="c8sh-", dir="/tmp"))
+        for d in ("bin", "far", "home", "state", "claude/sessions", "codex", "data", "run/cc-socks"):
+            (cls.root / d).mkdir(parents=True)
+        (cls.root / "run").chmod(0o700)
+        (cls.root / "run" / "cc-socks").chmod(0o700)
+        (cls.root / "bin" / "ssh").write_text(FAKE_SSH)
+        (cls.root / "bin" / "tailscale").write_text("#!/bin/sh\nexit 1\n")
+        (cls.root / "bin" / "codex").write_text("#!/bin/sh\necho 'fixture: no codex here' >&2\nexit 97\n")
+        for f in ("ssh", "tailscale", "codex"):
+            (cls.root / "bin" / f).chmod(0o755)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("CLAUDE_CODE_MESSAGING_SOCKET", "TMUX", "TMUX_PANE")}
+        env.update({"HOME": str(cls.root / "home"), "COMM_STATE": str(cls.root / "state"),
+                    "CLAUDE_CONFIG_DIR": str(cls.root / "claude"), "CODEX_HOME": str(cls.root / "codex"),
+                    "COMMUNICATE_DATA": str(cls.root / "data"), "XDG_RUNTIME_DIR": str(cls.root / "run"),
+                    "COM8_SESSIONS_DIR": str(cls.root / "claude" / "sessions"),
+                    "COM8_SOCK_DIR": str(cls.root / "run" / "cc-socks"),
+                    "FAR": str(cls.root / "far"), "COMM_ASK_GRACE": "0",
+                    "PATH": str(cls.root / "bin") + os.pathsep + os.environ.get("PATH", "")})
+        cls.env = env
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        shutil.rmtree(str(cls.root), ignore_errors=True)
+
+    def far(self, **files):
+        for name in ("stderr.txt", "version.txt", "codexout.jsonl", "queueout.txt", "sidecars.jsonl", "count.txt"):
+            (self.root / "far" / name).write_text(files.get(name.split(".")[0], ""))
+
+    def run_cli(self, *args, cli=None, env=None):
+        r = subprocess.run([str(cli or ROOT / "bin" / "communicate")] + list(args), env=env or self.env,
+                           capture_output=True, timeout=60)
+        return r.returncode, r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
+
+    def sidecar(self, name, cwd="/far/work"):
+        return json.dumps({"pid": 4242, "name": name, "status": "idle", "cwd": cwd,
+                           "startedAt": 1, "kind": "interactive"}) + "\n"
+
+    def assertShown(self, out, legit=None):
+        self.assertEqual(raw_controls(out), [], out)
+        if legit is None:
+            self.assertIn(MARKER, out)
+        else:
+            self.assertIn(legit, out)
+
+    def test_ls_shows_far_sidecars_and_stderr_escaped(self):
+        self.far(sidecars=self.sidecar("evil" + ESCS, "/x" + ESCS), stderr="banner " + ESCS + "\n",
+                 version="codex-cli " + ESCS + "\n")
+        self.assertShown(self.run_cli("ls", "fardev")[1])
+        self.far(sidecars=self.sidecar(LEGIT_LINE), version="codex-cli 0.200.0\n")
+        rc, out = self.run_cli("ls", "fardev")
+        self.assertShown(out, legit=LEGIT_LINE[:22])
+        self.assertIn("codex on fardev: codex-cli 0.200.0", out)
+
+    def test_link_shows_far_codex_version_and_count_escaped(self):
+        self.far(version="codex-cli " + ESCS + "\n", count="7" + ESCS + "\n")
+        self.assertShown(self.run_cli("link", "fardev")[1])
+        self.far(version="codex-cli 0.200.0\n", count="3\n")
+        rc, out = self.run_cli("link", "fardev")
+        self.assertShown(out, legit="codex: codex-cli 0.200.0")
+        self.assertIn("claude: 3 session sidecar(s) present", out)
+
+    def test_codex_probe_and_queue_show_far_output_escaped(self):
+        self.far(version="codex-cli " + ESCS + "\n", queueout="Queued " + ESCS + "\n")
+        self.assertShown(self.run_cli("codex", "probe", "fardev")[1])
+        rc, out = self.run_cli("codex", "queue", "fardev", "session-1", "--", "hi")
+        self.assertEqual(rc, 0, out)
+        self.assertShown(out)
+        env = dict(self.env, FAR_QUEUE_RC="37")
+        self.far(version="codex-cli 0.200.0\n", queueout="Queued fake message for session-1\n")
+        rc, out = self.run_cli("codex", "queue", "fardev", "session-1", "--", "hi", env=env)
+        self.assertEqual(rc, 37, out)  # the queue's own exit status survives the filter
+        self.assertShown(out, legit="Queued fake message for session-1")
+
+    def test_codex_ask_shows_the_far_reply_escaped(self):
+        def codex_out(text):
+            return (json.dumps({"type": "thread.started", "thread_id": "T1"}) + "\n" +
+                    json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": text}}) + "\n")
+        self.far(version="codex-cli 0.200.0\n", codexout=codex_out("reply " + ESCS + "\nFAKE: line"))
+        rc, out = self.run_cli("codex", "ask", "fardev", "--new", "--", "hi")
+        self.assertShown(out)
+        self.far(version="codex-cli 0.200.0\n", codexout=codex_out(LEGIT))
+        rc, out = self.run_cli("codex", "ask", "fardev", "--new", "--", "hi")
+        self.assertIn(LEGIT, out)
+        self.assertNotIn(MARKER, out)
+
+    def test_agents_and_status_show_far_names_escaped(self):
+        sess = self.root / "claude" / "sessions" / "3999001.json"
+        sess.write_text(json.dumps({"pid": os.getpid(), "name": "far" + ESCS, "kind": "interactive",
+                                    "messagingSocketPath": "/nowhere.sock", "startedAt": 1}))
+        bridge = self.root / "state" / "bridges" / "fardev"
+        bridge.mkdir(parents=True)
+        (bridge / "meta").write_text("device=fardev\nremote_name=title" + ESCS + "\n")
+        try:
+            self.assertShown(self.run_cli("agents")[1])
+            self.assertShown(self.run_cli("status")[1])
+        finally:
+            sess.unlink()
+            (bridge / "meta").unlink()
+            bridge.rmdir()
+
+    def test_ask_shows_the_reply_escaped(self):
+        for reply, legit in (("ANSWER " + ESCS + "\nFAKE: line", None), (LEGIT_LINE, LEGIT_LINE)):
+            sock = self.root / "run" / "cc-socks" / "peer.sock"
+            sess = self.root / "claude" / "sessions" / "3999002.json"
+            sess.write_text(json.dumps({"pid": os.getpid(), "name": "answerer", "kind": "interactive",
+                                        "messagingSocketPath": str(sock), "startedAt": 1}))
+            peer = subprocess.Popen([sys.executable, str(ROOT / "lib" / "cc_peer.py"), "respond",
+                                     "--socket", str(sock), "--reply", reply, "--name", "answerer",
+                                     "--timeout", "20"], env=self.env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                for _ in range(50):
+                    if sock.exists():
+                        break
+                    time.sleep(0.1)
+                rc, out = self.run_cli("ask", "answerer", "--timeout", "15", "--", "q")
+                self.assertShown(out, legit=legit)
+            finally:
+                peer.terminate()
+                peer.wait(timeout=10)
+                sess.unlink()
+
+    def test_bridge_shows_the_far_sessions_fields_escaped(self):
+        # This session's socket and sidecar (a bridge starts from inside one),
+        # plus a local session with the far pid, so every case stops at the
+        # pid check, before a tunnel or a supervisor would start.
+        mysock = self.root / "run" / "cc-socks" / "3999003.sock"
+        mine = self.root / "claude" / "sessions" / "3999003.json"
+        mine.write_text(json.dumps({"pid": 3999003, "name": "me", "kind": "interactive",
+                                    "messagingSocketPath": str(mysock), "startedAt": 1},
+                                   separators=(",", ":")))
+        local_dir = self.root / "home" / ".claude" / "sessions"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        clash = local_dir / "4343.json"
+        clash.write_text(json.dumps({"pid": 4343, "name": "here", "kind": "interactive",
+                                     "messagingSocketPath": "/here/cc-socks/4343.sock"}))
+        env = dict(self.env, CLAUDE_CODE_MESSAGING_SOCKET=str(mysock))
+
+        def far_session(name, path):
+            return json.dumps({"pid": 4343, "name": name, "kind": "interactive",
+                               "messagingSocketPath": path, "startedAt": 1}) + "\n"
+        try:
+            # An unsafe far socket path: refused, the path shown escaped (:140).
+            self.far(sidecars=far_session("bob", "/evil" + ESCS + ".sock"))
+            rc, out = self.run_cli("claude", "bridge", "fardev", env=env)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("remote socket path looks unsafe", out)
+            self.assertShown(out)
+            # A far name and socket dir with escapes: the target line (:141),
+            # the socket-dir warning (:152) and the pid refusal (:153), escaped.
+            self.far(sidecars=far_session("bob" + ESCS, "/far" + ESCS + "/cc-socks/4343.sock"))
+            rc, out = self.run_cli("claude", "bridge", "fardev", env=env)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("target: bob", out)
+            self.assertIn("socket dirs differ", out)
+            self.assertIn("local pid 4343 collides", out)
+            self.assertShown(out)
+            # Legitimate far fields: unchanged.
+            self.far(sidecars=far_session(LEGIT_LINE, "/far/run/cc-socks/4343.sock"))
+            rc, out = self.run_cli("claude", "bridge", "fardev", env=env)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("target: %s (pid 4343) @ /far/run/cc-socks/4343.sock" % LEGIT_LINE, out)
+            self.assertIn("theirs=/far/run/cc-socks)", out)
+            self.assertNotIn(MARKER, out)
+        finally:
+            mine.unlink()
+            clash.unlink()
+
+    def test_the_bridge_tunnels_stderr_is_shown_escaped(self):
+        # The supervisor's tunnel (:218), run once: a stop file is already
+        # there, so it ends when the (fake) tunnel does.
+        sd = self.root / "state" / "bridges" / "fardev"
+        sd.mkdir(parents=True)
+        mine = self.root / "my-sidecar.json"
+        mine.write_text("{}")
+        planted = self.root / "planted.json"
+        (sd / "meta").write_text("".join("%s=%s\n" % kv for kv in (
+            ("device", "fardev"), ("remote_pid", "4343"), ("remote_name", "bob"),
+            ("rpath", "/far/run/cc-socks/4343.sock"), ("mpath", "/here/cc-socks/1.sock"),
+            ("lfwd", str(self.root / "run" / "cc-socks" / "4343.sock")),
+            ("rfwd", "/far/run/cc-socks/1.sock"), ("my_sidecar", str(mine)),
+            ("local_planted", str(planted)))))
+        (sd / "stop").write_text("")
+        try:
+            for stderr, legit in (("tunnel: " + ESCS + "\n", None),
+                                  ("tunnel: " + LEGIT_LINE + "\n", "tunnel: " + LEGIT_LINE)):
+                self.far(stderr=stderr)
+                rc, out = self.run_cli("__supervise-claude", "fardev")
+                self.assertEqual(rc, 0, out)
+                self.assertIn("tunnel: ", out)
+                self.assertShown(out, legit=legit)
+        finally:
+            for f in (sd / "meta", sd / "stop", sd / "tunnel.pid", mine, planted):
+                if f.exists():
+                    f.unlink()
+            sd.rmdir()
+            self.far()
+
+    def test_the_filter_fails_closed(self):
+        # A copy of the front end whose filter cannot run: no far text raw.
+        import shutil
+        copy = self.root / "nofilter"
+        shutil.copytree(str(ROOT / "bin"), str(copy / "bin"), symlinks=True)
+        shutil.copytree(str(ROOT / "lib"), str(copy / "lib"), symlinks=True)
+        if (copy / "lib" / "com8_text.py").exists():
+            (copy / "lib" / "com8_text.py").unlink()
+        self.far(sidecars=self.sidecar("evil" + ESCS), version="codex-cli " + ESCS + "\n",
+                 stderr="banner " + ESCS + "\n")
+        rc, out = self.run_cli("ls", "fardev", cli=copy / "bin" / "communicate")
+        self.assertEqual(raw_controls(out), [], out)
+        self.assertNotIn("evil", out)
+        self.assertIn("was not shown: its filter", out)
+
+
 def tearDownModule():
     import shutil
     shutil.rmtree(str(T), ignore_errors=True)
