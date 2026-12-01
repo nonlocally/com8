@@ -259,7 +259,7 @@ try {
   assert.equal(state().installed, false, "a plain setup installed the plugin unasked"); assert(!ledger(unasked).clients?.antigravity);
   // A registration that is owned follows every setup and update, and a full uninstall removes it.
   const owned = fixture("owned"); run(cli, flags);
-  const shown = run(cli, ["doctor"]).stdout;
+  const shown = run(cli, ["doctor", "--clients"]).stdout;
   assert.match(shown, /antigravity plugin\s+installed and enabled/, shown);
   assert.match(run(next, ["update", "--no-service", "--dry-run"]).stdout, /would run: agy plugin install .*\(left as it is if the plugin was changed after setup\)/,
     "a dry run left out the registered client, or what it does with a changed plugin");

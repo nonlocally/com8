@@ -99,7 +99,7 @@ $(comm_coach_text "$asker" "$rsock")"
   case "$lane" in
     claude)
       log "ask -> $name [claude] (reply listener: $asker)"
-      python3 "$CC_PEER_PY" send --to "$sock" --text "$coached" --from "$rsock" --name "$asker" \
+      python3 "$CC_PEER_PY" send --to "$sock" "--text=$coached" --from "$rsock" --name "$asker" \
         || { _ask_stop "$rpid" "$spid"; rm -f "$out"; die "delivery failed"; };;
     codex)
       log "ask -> $name [codex session $thread] (reply listener: $asker)"

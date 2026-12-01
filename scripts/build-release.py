@@ -108,9 +108,17 @@ def isolated_source(revision, snapshot=None, root=ROOT):
                 git("worktree", "remove", "--force", str(source), cwd=root)
 
 
-def launcher(entry):
+def launcher(entry, prog):
+    # Without node, `exec node` would end in a bare "exec: node: not found": say what is missing and how to get it.
     return '''#!/usr/bin/env bash
 set -euo pipefail
+if ! command -v node >/dev/null 2>&1; then
+  printf '%s\\n' "''' + prog + ''': COM8 needs Node.js 20 or later, and no node command is on PATH." \\
+    "  PATH: $PATH" \\
+    "  Install Node.js for this account (https://nodejs.org/, or brew install node, or your distribution's" \\
+    "  nodejs package), check that \\`command -v node\\` finds it, then run this again." >&2
+  exit 127
+fi
 self="${BASH_SOURCE[0]}"
 while [ -L "$self" ]; do
   base="$(cd "$(dirname "$self")" && pwd)"
@@ -171,7 +179,7 @@ def build(source, output, revision, epoch, dirty, snapshot_hash):
         (stage / "bin").mkdir()
         for name, entry in (("com8", "com8.mjs"), ("communicate", "cli.mjs")):
             path = stage / "bin" / name
-            path.write_text(launcher(entry))
+            path.write_text(launcher(entry, name))
             path.chmod(0o755)
         dependencies = {}
         lock = json.loads((stage / "package-lock.json").read_text())

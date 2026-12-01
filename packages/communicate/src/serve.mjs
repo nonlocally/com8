@@ -91,10 +91,11 @@ const dashboardResult = (out, a) => {
     : `Bus dashboard: ${origin}. Its link carries this device's bus credential, so it is not returned here. Call bus_dashboard with open: true to open it in this computer's browser, or run com8 bus dashboard --open in a terminal on this computer.`;
 };
 
-const TOOLS = [
+// Exported for tests that check what each tool hands the CLI.
+export const TOOLS = [
   { name: "agents_list", desc: "Legacy socket routing table (separate from explicit bus membership): local Claude sessions, bridged remotes, and Codex peers with status, working dir, and DESCRIPTION — each session's own chat title. Match intent against descriptions, then address by exact name.", schema: { json: z.boolean().optional().describe("machine-readable rows incl. sockets") }, argv: (a) => a.json ? ["agents", "--json"] : ["agents"] },
   { name: "whereis", desc: "Resolve an agent name to type/via/socket.", schema: { name: z.string() }, argv: (a) => ["whereis", a.name] },
-  { name: "route", desc: "Send a message to any agent by name (Claude or Codex, local or bridged). The reply returns to the caller's messaging socket when one exists.", schema: { name: z.string(), message: z.string() }, argv: (a) => ["route", a.name, a.message] },
+  { name: "route", desc: "Send a message to any agent by name (Claude or Codex, local or bridged). The reply returns to the caller's messaging socket when one exists.", schema: { name: z.string(), message: z.string() }, argv: (a) => ["route", a.name, "--", a.message] },
   { name: "send", desc: "Raw-inject one message into a peer socket or named peer, with optional from-name attribution.", schema: { target: z.string(), message: z.string(), as: z.string().optional() }, argv: (a) => a.as ? ["send", a.target, "--as", a.as, "--", a.message] : ["send", a.target, "--", a.message] },
   { name: "codex_queue", desc: "Enqueue a turn into an EXISTING Codex session by native name/UUID (async; the reply stays in that session). Codex CLI >= 0.151.", schema: { device: z.string(), session: z.string(), message: z.string() }, argv: (a) => ["codex", "queue", a.device, a.session, "--", a.message] },
   { name: "codex_ask", desc: "Ask a headless Codex agent synchronously (codex exec with remembered thread continuity; read-only sandbox unless auto).", schema: { device: z.string(), message: z.string(), dir: z.string().optional(), thread: z.string().optional(), fresh: z.boolean().optional(), auto: z.boolean().optional() }, argv: (a) => ["codex", "ask", a.device, ...(a.dir ? ["--dir", a.dir] : []), ...(a.thread ? ["--thread", a.thread] : []), ...(a.fresh ? ["--new"] : []), ...(a.auto ? ["--auto"] : []), "--", a.message] },
@@ -129,7 +130,7 @@ const TOOLS = [
   { name: "com8_restart", desc: "Restart an existing supervised identity using its recorded command/cwd. Process restart is not proof of restored conversation state.", schema: { name: identityName }, argv: (a) => ["com8", "restart", a.name] },
   { name: "com8_seats", desc: "List terminal seats and the observed socket/PID of the daemon's configured tmux server. Pane IDs are local to that server's lifetime.", schema: {}, argv: () => ["com8", "seat", "ls", "--json"] },
   { name: "com8_seat_spawn", desc: "Explicitly run a command in a new terminal seat and return its tmux server socket/PID. Remote creation needs an existing link with seat permission. An ordinary seat is not sandboxed.", schema: { command: z.string(), cwd: z.string().optional(), device: z.string().optional() }, argv: (a) => ["com8", "seat", "spawn", "--json", ...(a.cwd ? ["--cwd", a.cwd] : []), ...(a.device ? ["--device", a.device] : []), "--", a.command] },
-  { name: "com8_seat_send", desc: "Explicitly submit terminal input to a seat. This can execute shell commands; it is not agent messaging.", schema: { seat: z.string(), input: z.string() }, argv: (a) => ["com8", "seat", "send", a.seat, a.input] },
+  { name: "com8_seat_send", desc: "Explicitly submit terminal input to a seat. This can execute shell commands; it is not agent messaging.", schema: { seat: z.string(), input: z.string() }, argv: (a) => ["com8", "seat", "send", a.seat, "--", a.input] },
   { name: "com8_seat_read", desc: "Read a terminal screen and observed state; screen text is not a correlated agent answer.", schema: { seat: z.string(), lines: z.number().int().min(1).max(2000).optional() }, argv: (a) => ["com8", "seat", "read", a.seat, "--lines", String(a.lines ?? 40)] },
   { name: "com8_seat_state", desc: "Observe a seat's terminal state. Unknown means the driver could not establish its state, not that it died.", schema: { seat: z.string() }, argv: (a) => ["com8", "seat", "state", a.seat] },
   { name: "com8_seat_bind", desc: "Bind a seat to a claimed identity. Keyboard relay is a separate explicit opt-in, not implied by binding.", schema: { seat: z.string(), name: identityName, relay: z.boolean().optional() }, argv: (a) => ["com8", "seat", "bind", a.seat, a.name, ...(a.relay ? ["--relay"] : [])] },
@@ -140,7 +141,12 @@ const TOOLS = [
 
 ];
 
-export async function runServe() {
+export async function runServe(argv = []) {
+  // A client starts this server with no arguments. Help must not start it: it would wait on stdin for a client.
+  if (argv.some((a) => a === "-h" || a === "--help")) {
+    console.log("Usage: com8 serve\nRun COM8's MCP server on stdin/stdout. Claude Code, Codex and Antigravity CLI start it from the\nCOM8 plugin; it is not an interactive command.\n  -h, --help  show this help");
+    return;
+  }
   const server = new McpServer({ name: "communicate", version: packageVersion }, { instructions: INSTRUCTIONS });
   for (const t of TOOLS) {
     server.registerTool(t.name, { description: t.desc, inputSchema: t.schema }, async (args, extra) => {

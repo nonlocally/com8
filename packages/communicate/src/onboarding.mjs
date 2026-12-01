@@ -18,6 +18,8 @@ export const INSTALLERS = Object.freeze({
 const NEW_FLAGS = ["--guided", "--install-missing", "--terminal", "--mesh", "--ghostty", "--login-claude", "--login-codex", "--model"];
 const SERVICE_ENV = ["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET"];
 export function shouldGuide(argv, { stdinTTY = process.stdin.isTTY, stdoutTTY = process.stdout.isTTY } = {}) {
+  // Help is answered by setup's own usage, whichever flags come with it.
+  if (argv.some((a) => a === "-h" || a === "--help")) return false;
   return (argv.length === 0 && !!stdinTTY && !!stdoutTTY) || argv.some((a) => NEW_FLAGS.includes(a) || a.startsWith("--bus=") || a.startsWith("--bus-invite-file="));
 }
 
@@ -66,6 +68,8 @@ const pythonSupported = (version) => {
 export function requirementMet(requirement, snapshot) {
   const tool = snapshot.tools?.[requirement.id];
   if (!tool?.path) return false;
+  // Found by a dry run, which does not run a client: the real run checks its version before relying on it.
+  if (tool.unprobed) return true;
   if (requirement.id === "python3") return pythonSupported(tool.version);
   if (requirement.id === "claude") return major(tool.version) >= 2;
   if (requirement.id === "codex") {
@@ -153,7 +157,8 @@ function version(command) {
   const r = spawnSync(command, ["--version"], { env: environment(), encoding: "utf8", timeout: 10000 });
   return r.status === 0 ? (r.stdout || r.stderr || "").match(/\d+(?:\.\d+)+/)?.[0] || "" : "";
 }
-export function probeOnboarding() {
+// clientVersions: false (a dry run) finds Claude Code and Codex on PATH without running them.
+export function probeOnboarding({ clientVersions = true } = {}) {
   const env = environment(), tools = {};
   for (const id of ["node", "python3", "bash", "sh", "claude", "codex", "tmux", "fzf", "jq", "ssh", "ghostty", "brew", "curl", "apt-get", "sudo"])
     if (find(id, env)) tools[id] = { path: find(id, env) };
@@ -167,7 +172,10 @@ export function probeOnboarding() {
         tools[id] = { path: file, version: v };
     }
   }
-  for (const id of ["claude", "codex"]) if (tools[id]) tools[id].version = version(tools[id].path);
+  for (const id of ["claude", "codex"]) if (tools[id]) {
+    if (clientVersions) tools[id].version = version(tools[id].path);
+    else tools[id].unprobed = true;
+  }
   const home = process.env.HOME || os.homedir();
   for (const dir of process.platform === "darwin" ? [path.join(home, "Library/Fonts"), "/Library/Fonts"] : [path.join(home, ".local/share/fonts"), "/usr/share/fonts/truetype/jetbrains-mono"])
     try { if (readdirSync(dir).some((name) => /JetBrainsMono.*Nerd.*\.(ttf|otf)$/i.test(name))) tools.font = { path: dir }; } catch {}
@@ -233,7 +241,10 @@ function promptSession() {
 export async function executeOnboarding(plan, io) {
   const { log = console.log, stdinTTY = false } = io;
   log("COM8 setup plan:");
-  for (const r of plan.requirements) log(`  ${requirementMet(r, plan.snapshot) ? "reuse" : "need"}: ${r.label}`);
+  for (const r of plan.requirements) {
+    const tool = plan.snapshot.tools?.[r.id];
+    log(`  ${requirementMet(r, plan.snapshot) ? "reuse" : "need"}: ${r.label}${tool?.unprobed ? ` (found at ${tool.path}; its version is checked when the plan is applied, not in a dry run)` : ""}`);
+  }
   for (const step of plan.steps) log(`  ${step.command} ${step.args.map((a) => JSON.stringify(a)).join(" ")}${step.url ? ` (download ${step.url} to a private temporary file first)` : ""}`);
   log(`  com8 setup ${plan.setupArgs.join(" ")}`);
   if (plan.profileArgs.length) log(`  com8 profile preview/install ${plan.profileArgs.join(" ")} (managed shell/tmux/Ghostty configuration; no live reload)`);
@@ -340,7 +351,9 @@ export async function runOnboarding(argv, injected = {}) {
   const confirm = injected.confirm || prompt?.confirm || (async () => false);
   const ask = injected.ask || prompt?.ask || (async () => undefined);
   const secret = injected.secret || prompt?.secret || (async () => undefined);
-  const busStatus = injected.busStatus || (() => inspectBus({ env: environment() }));
+  // The saved selection, read from its file: the guide never contacts a hub before the person chooses one
+  // (com8 doctor --online checks the connection).
+  const busStatus = injected.busStatus || (() => inspectBus({ env: environment(), offline: true }));
   const applyBus = injected.applyBus || applyBusChoice;
   const probe = injected.probe || probeOnboarding;
   const profile = async (args) => {
@@ -427,6 +440,6 @@ export async function runOnboarding(argv, injected = {}) {
       login: async (provider) => (injected.run || runOnboardingCommand)(provider, provider === "claude" ? ["auth", "login"] : ["login"]),
       ...injected,
     };
-    return await executeOnboarding(planOnboarding(options, await probe()), io);
+    return await executeOnboarding(planOnboarding(options, await probe(options.dryRun ? { clientVersions: false } : undefined)), io);
   } finally { prompt?.close(); }
 }

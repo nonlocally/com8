@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -138,6 +139,52 @@ class SourceIsolationTest(unittest.TestCase):
             self.assertTrue(archive.extractfile("com8-0.0.0-fixture/vendor/VERSION").read().endswith(b".dirty\n"))
 
 
+class LauncherTest(unittest.TestCase):
+    """The release's bin/com8 and bin/communicate, as launcher() writes them."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="com8-launcher-test-")
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.release = root / "com8-fixture"
+        (self.release / "bin").mkdir(parents=True)
+        (self.release / "src").mkdir()
+        for name, entry in (("com8", "com8.mjs"), ("communicate", "cli.mjs")):
+            (self.release / "src" / entry).write_text("")
+            path = self.release / "bin" / name
+            path.write_text(builder.launcher(entry, name))
+            path.chmod(0o755)
+        # Only what the launcher itself runs: an absence test builds its own PATH, so no node can be on it.
+        self.tools = root / "tools"
+        self.tools.mkdir()
+        for tool in ("dirname", "readlink"):
+            (self.tools / tool).symlink_to(shutil.which(tool))
+
+    def run_launcher(self, name, *first):
+        return subprocess.run([shutil.which("bash"), str(self.release / "bin" / name), "version"],
+                              env={"PATH": os.pathsep.join([*map(str, first), str(self.tools)]), "HOME": self.temp.name},
+                              capture_output=True, text=True)
+
+    def test_missing_node_is_named_with_how_to_get_it(self):
+        for name in ("com8", "communicate"):
+            with self.subTest(name=name):
+                result = self.run_launcher(name)
+                self.assertEqual(result.returncode, 127, result.stderr)
+                self.assertIn(name + ": COM8 needs Node.js 20 or later, and no node command is on PATH.", result.stderr)
+                self.assertIn("https://nodejs.org/", result.stderr)
+                self.assertIn("PATH: " + str(self.tools), result.stderr)
+                self.assertNotIn("exec: node", result.stderr)
+
+    def test_node_on_path_runs_the_entry_with_literal_arguments(self):
+        fake = Path(self.temp.name) / "fake-node"
+        fake.mkdir()
+        (fake / "node").write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        (fake / "node").chmod(0o755)
+        result = self.run_launcher("com8", fake)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [str(self.release / "src/com8.mjs"), "version"])
+
+
 def fingerprint(root):
     digest = hashlib.sha256()
     if not root.exists():
@@ -194,7 +241,7 @@ if __name__ == "__main__":
     parser.add_argument("--real-builds", action="store_true")
     parser.add_argument("--evidence", type=Path)
     args = parser.parse_args()
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(SourceIsolationTest)
+    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case) for case in (SourceIsolationTest, LauncherTest))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful():
         sys.exit(1)

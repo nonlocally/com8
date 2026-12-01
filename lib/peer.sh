@@ -132,6 +132,8 @@ peer_send() {
   [ "$coach" = 1 ] && text="$text
 
 $(comm_coach_text "$as" "$from")"
-  python3 "$CC_PEER_PY" send --to "$sock" --text "$text" --from "$from" --name "$as"
+  # --text=VALUE: a text that starts with a dash (exactly -h or --help, say) is the value, not an option.
+  python3 "$CC_PEER_PY" send --to "$sock" "--text=$text" --from "$from" --name "$as" \
+    || die "delivery to '$target' failed"
   ok "delivered to '$target'"
 }

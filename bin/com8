@@ -18,6 +18,13 @@ package_cli() {
   for candidate in "${COM8_PACKAGE_CLI:-}" \
       "$root/../src/com8.mjs" "$root/packages/communicate/src/com8.mjs"; do
     if [ -n "$candidate" ] && [ -f "$candidate" ]; then
+      if ! command -v node >/dev/null 2>&1; then
+        printf '%s\n' "com8: COM8 needs Node.js 20 or later, and no node command is on PATH." \
+          "  PATH: $PATH" \
+          "  Install Node.js for this account (https://nodejs.org/, or brew install node, or your distribution's" \
+          "  nodejs package), check that \`command -v node\` finds it, then run this again." >&2
+        exit 127
+      fi
       exec node "$candidate" "$cmd" "$@"
     fi
   done
@@ -25,9 +32,8 @@ package_cli() {
   exit 127
 }
 
-case "$cmd" in
-  help|-h|--help)
-    cat <<'EOF'
+usage() {
+  cat <<'EOF'
 COM8 — persistent agent identities, communication, and execution
 
   com8 setup [--claude|--codex|--antigravity|--no-clients] [--service] [--dry-run]
@@ -57,7 +63,42 @@ and native sessions retain their own addresses and delivery capabilities.
 The communicate command remains compatible. See docs/CLI.md for examples.
 Bare setup in a terminal starts the guide. Dependencies are installed only
 after a reviewed plan; noninteractive dependency setup requires --yes.
+Package commands take -h or --help (com8 setup --help).
 EOF
+}
+
+# -h or --help before a literal `--` asks for help. The daemon's commands would
+# read it as a name or a message, and start or stop would act, so it is answered
+# here and the command is never run.
+wants_help() {
+  local arg value=""
+  for arg in "$@"; do
+    # The word after an option that takes text is that text, never a help request. A number
+    # option (--every, --times, --timeout, --lines) is not listed: -h or --help after it asks for help.
+    if [ -n "$value" ]; then value=""; continue; fi
+    case "$arg" in
+      --) return 1 ;;
+      -h|--help) return 0 ;;
+      --what|--ask-me-for|--as|--from|--cwd|--name|--device|--cli|--model-connection|--handle|--display|--addr|--sock|--pane|--cursor|--dir|--thread|--message|--msg|--on-pr|--coach-as|--coach-to) value=1 ;;
+    esac
+  done
+  return 1
+}
+
+sub_help() {
+  local line found=""
+  while IFS= read -r line; do
+    case "$line" in
+      "  com8 $1"|"  com8 $1 "*) printf '%s\n' "$line"; found=1 ;;
+    esac
+  done < <(usage)
+  [ -n "$found" ] || printf '  com8 %s ...\n' "$1"
+  printf 'Nothing was run. com8 help lists every command; docs/CLI.md has their options and examples.\n'
+}
+
+case "$cmd" in
+  help|-h|--help)
+    usage
     ;;
   setup|update|rollback|uninstall|doctor|serve)
     package_cli "$@"
@@ -86,9 +127,11 @@ EOF
     exec python3 -B "$root/profiles/manage.py" "$@"
     ;;
   daemon)
+    if wants_help "$@"; then sub_help daemon; exit 0; fi
     exec "$root/bin/communicate" com8 "$@"
     ;;
   *)
+    if wants_help "$@"; then sub_help "$cmd"; exit 0; fi
     exec "$root/bin/communicate" com8 "$cmd" "$@"
     ;;
 esac

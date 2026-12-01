@@ -52,7 +52,7 @@ if (rest === null || (!local && dispatchActive("cli.mjs", process.argv.slice(2))
     break;
   }
   case "update":
-    await (await import("./setup.mjs")).runSetup(rest);
+    await (await import("./setup.mjs")).runSetup(rest, { update: true });
     break;
   case "uninstall":
     await (await import("./setup.mjs")).runSetup(["--uninstall", ...rest]);
@@ -61,10 +61,10 @@ if (rest === null || (!local && dispatchActive("cli.mjs", process.argv.slice(2))
     await (await import("./setup.mjs")).runRollback(rest);
     break;
   case "doctor":
-    await (await import("./setup.mjs")).runDoctor();
+    await (await import("./setup.mjs")).runDoctor(rest);
     break;
   case "serve":
-    await (await import("./serve.mjs")).runServe();
+    await (await import("./serve.mjs")).runServe(rest);
     break;
   default: {
     if (!existsSync(communicateCli)) {

@@ -158,11 +158,11 @@ try {
     run(next, ["setup", "--codex", "--no-service"]);
     run(next, ["rollback"]);
     assert.deepEqual(JSON.parse(fs.readFileSync(f.ledger)).clients.codex.original, first, "update/rollback replaced the first original");
+    // Doctor asks Codex only with --clients, and only while this installation registers it.
+    assert.match(run(next, ["doctor", "--clients"]).stdout, /codex plugin\s+installed and enabled/);
     run(next, ["uninstall", "--codex"]);
     assert.deepEqual(await state(), before, `${variant}: original state not restored`);
-    const doctor = run(next, ["doctor"]);
-    const status = !before.installed ? "not installed" : before.enabled ? "installed and enabled" : "installed but disabled";
-    assert.match(doctor.stdout, new RegExp("codex plugin\\s+" + status));
+    assert.match(run(next, ["doctor", "--clients"]).stdout, /codex plugin\s+not registered by this installation/);
     if (!real) assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, "client.json"))).unrelated, "preserve");
   }
   const changed = fixture("user-edits"); run(cli, ["setup", "--codex", "--no-service"]);

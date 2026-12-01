@@ -26,7 +26,7 @@ try {
       break;
     }
     case "update":
-      await (await import("./setup.mjs")).runSetup(args);
+      await (await import("./setup.mjs")).runSetup(args, { update: true });
       break;
     case "uninstall":
       await (await import("./setup.mjs")).runSetup(["--uninstall", ...args]);
@@ -35,10 +35,10 @@ try {
       await (await import("./setup.mjs")).runRollback(args);
       break;
     case "doctor":
-      await (await import("./setup.mjs")).runDoctor();
+      await (await import("./setup.mjs")).runDoctor(args);
       break;
     case "serve":
-      await (await import("./serve.mjs")).runServe();
+      await (await import("./serve.mjs")).runServe(args);
       break;
     case "version": case "--version": {
       const describe = (dir) => {

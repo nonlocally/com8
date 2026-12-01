@@ -39,17 +39,27 @@ _gh_pr_numbers() { _gh_prs "$1" | cut -f1; }
 wake_start() {
   local name="$1"; shift || true
   [ -n "$name" ] || die "usage: communicate wake <name> [--every SEC] [--message MSG] [--times N] [--on-pr REPO]"
-  local every="" times=0 message="" repo="" catchup=0
+  local every="" times="" message="" repo="" catchup=0 given=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --every) every="$2"; shift 2;;
+      --every) every="${2-}"; given="$given every"; shift; [ $# -gt 0 ] && shift;;
       --message|--msg) message="$2"; shift 2;;
-      --times) times="$2"; shift 2;;
+      --times) times="${2-}"; given="$given times"; shift; [ $# -gt 0 ] && shift;;
       --on-pr) repo="$2"; shift 2;;
       --catchup) catchup=1; shift;;
       *) die "unknown option $1";;
     esac
   done
+  # A loop sleeps --every seconds between messages and stops after --times: anything but a positive whole number
+  # (text, 0, a fraction, a missing value) would make it fire without pause and without end. Nothing is started.
+  local whole='^[1-9][0-9]*$'
+  if [[ "$given" == *every* ]] && ! [[ "$every" =~ $whole ]]; then
+    die "--every needs a positive whole number of seconds (got '$every'); nothing was started"
+  fi
+  if [[ "$given" == *times* ]] && ! [[ "$times" =~ $whole ]]; then
+    die "--times needs a positive whole number (got '$times'); nothing was started"
+  fi
+  times="${times:-0}"
   router_whereis "$name" >/dev/null 2>&1 || die "no agent named '$name' to wake (see: communicate agents)"
 
   local mode="timer"
@@ -113,7 +123,8 @@ _wake_loop() {
         grep -qx "$num" "$sd/seen" 2>/dev/null && continue
         local m="New PR #$num in $repo: $title — by $author"$'\n'"$url"
         [ -n "$message" ] && m="$message"$'\n'"$m"
-        if router_route "$name" -- "$m" >/dev/null 2>&1; then
+        # In a subshell: a failed delivery dies there, and this loop counts it and retries.
+        if (router_route "$name" -- "$m") >/dev/null 2>&1; then
           echo "$num" >> "$sd/seen"; n=$((n+1)); echo "$n" > "$sd/count"
         else
           warn "wake '$name': could not deliver PR #$num (will retry next poll)"
@@ -123,7 +134,8 @@ _wake_loop() {
   else
     while :; do
       _nap "$sd" "$every" || break
-      if router_route "$name" -- "$message" >/dev/null 2>&1; then
+      # In a subshell: a failed delivery dies there, and this loop counts it and retries.
+      if (router_route "$name" -- "$message") >/dev/null 2>&1; then
         n=$((n+1)); echo "$n" > "$sd/count"; fails=0
       else
         fails=$((fails+1)); warn "wake '$name': target unreachable ($fails/$MAXFAIL)"

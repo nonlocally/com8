@@ -656,9 +656,11 @@ export function antigravityLeftovers(record) {
   } catch { return []; }
 }
 
-// One line for doctor: what the client holds, without changing anything.
-export function antigravityStatus(record) {
+// One line for doctor: what the client holds, without changing anything. Without inspect, agy is not run: the line
+// says what the record holds.
+export function antigravityStatus(record, { inspect = true } = {}) {
   const unsure = record?.uncertain ? "; a step did not finish, so run com8 setup --antigravity or com8 uninstall --antigravity" : "";
+  if (!inspect) return `registered by this installation${unsure}; agy not run (com8 doctor --clients runs it)`;
   if (!executable("agy")) return "agy CLI not found" + unsure;
   try {
     const state = snapshotAntigravity(10000);

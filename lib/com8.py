@@ -5924,7 +5924,9 @@ def cli_call(argv):
             boundary = args.index("--")
             args, literal = args[:boundary], args[boundary + 1:]
         frm = "cli"
-        if "--from" in args:
+        explicit_from = "--from" in args
+        empty_from = False
+        if explicit_from:
             i = args.index("--from")
             try:
                 frm = args[i + 1]
@@ -5932,6 +5934,9 @@ def cli_call(argv):
                 sys.stderr.write("--from needs a value\n")
                 return 1
             args = args[:i] + args[i + 2:]
+            if not frm:
+                # The daemon sends an empty sender as 'cli' (--from "$NAME" with NAME unset): say that, below.
+                frm, explicit_from, empty_from = "cli", False, True
         args = args + literal
         if len(args) < 2:
             sys.stderr.write("usage: communicate com8 send <name> <message...> [--from NAME]\n")
@@ -5943,11 +5948,19 @@ def cli_call(argv):
             if r.get("from_unclaimed"):
                 # Locally honest, globally false — the write succeeded, but
                 # the return address does not exist, so a reply to it dies.
-                _fn = r.get("from_name") or ""
-                sys.stderr.write(
-                    "warning: --from %r is not claimed on this device, so a "
-                    "reply addressed to that name will fail\n"
-                    "         (communicate com8 claim %s)\n" % (_fn, _fn))
+                # The daemon's answer carries no sender name: name the one
+                # this command sent.
+                if explicit_from:
+                    sys.stderr.write(
+                        "warning: --from %r is not claimed on this device, so a "
+                        "reply addressed to that name will fail\n"
+                        "         (claim it first: com8 claim %s)\n" % (frm, frm))
+                else:
+                    sys.stderr.write(
+                        "warning: sent as %r (%s), which is not claimed "
+                        "on this device, so a reply cannot reach you\n"
+                        "         (com8 claim NAME, then send with --from NAME)\n"
+                        % (frm, "--from was empty" if empty_from else "no --from given"))
             return 0
         sys.stderr.write((r.get("err") or "failed") + "\n")
         return 1
@@ -6236,10 +6249,15 @@ def cli_call(argv):
                   r.get("seat") if r.get("ok") else (r.get("err") or "failed"))
             return 0 if r.get("ok") else 1
         if sub in ("send",):
-            if len(sargs) < 2:
-                sys.stderr.write("usage: communicate com8 seat send <seat> <text...>\n")
+            # A `--` after the seat separates the text, even text that is
+            # exactly -h or --help; it is not typed.
+            text_args = sargs[1:]
+            if text_args[:1] == ["--"]:
+                text_args = text_args[1:]
+            if not sargs or not text_args:
+                sys.stderr.write("usage: communicate com8 seat send <seat> [--] <text...>\n")
                 return 1
-            req.update({"seat": sargs[0], "text": " ".join(sargs[1:])})
+            req.update({"seat": sargs[0], "text": " ".join(text_args)})
             r = _call(req)
             if r.get("ok"):
                 print("sent")

@@ -102,7 +102,7 @@ downloads. `update` remains the explicit release activation command.
 |---|---|
 | `--guided` | Choose features interactively and review the installation plan. |
 | `--install-missing` | Permit installation of missing dependencies for the selected features after confirmation, or with `--yes`. |
-| `--claude`, `--codex` | Select clients for plugin registration. In configuration-only setup, with none of `--claude`, `--codex` and `--antigravity`, setup attempts both existing CLIs; with any of them, it attempts Claude Code and Codex only when they are named. |
+| `--claude`, `--codex` | Select clients for plugin registration. In configuration-only setup, with none of `--claude`, `--codex` and `--antigravity`, setup attempts both existing CLIs; with any of them, it attempts Claude Code and Codex only when they are named. `com8 update` with none of them keeps the clients this installation registered: after `--no-clients` it registers none, after one client only that one. |
 | `--antigravity` | Install the plugin in Antigravity CLI. It is registered only when named; plain setup does not add it. In configuration-only setup; guided setup does not offer it yet. See [Antigravity CLI](#antigravity-cli). |
 | `--no-clients` | Install the CLI only; register clients later with `com8 setup --claude`, `--codex` or `--antigravity`. |
 | `--terminal`, `--mesh` | Select owned profiles and check their required tools. |
@@ -118,7 +118,7 @@ downloads. `update` remains the explicit release activation command.
 | `--service-inherit=NAME` | Add an allowed variable to the service environment, such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Repeat for each variable. |
 | `--service-new-path` | Compose the service PATH again from where setup finds the programs now, instead of reusing the saved one. Implies `--service`. Refused together with `--service-inherit=PATH`, which copies this shell's PATH instead. |
 | `--service-domain=gui\|user\|auto` | macOS: move the service to that launchd domain, even while it runs, and keep it there on later setups while that domain exists. The domain must exist now. `auto` clears the choice. Implies `--service`. |
-| `--dry-run` | Print the selected setup/dependency plan and change nothing. Use `com8 profile preview` for the exact profile paths and conflicts. |
+| `--dry-run` | Print the selected setup/dependency plan and change nothing. It runs no client CLI: Claude Code, Codex and Antigravity CLI are looked up on PATH, and their versions are checked when the plan is applied. Use `com8 profile preview` for the exact profile paths and conflicts. |
 | `--allow-downgrade` | Install this package although the active release is newer. Without it, `setup` and `update` from an older package refuse and print the command to run with the active release's launcher. `com8 rollback` is the supported way back. |
 
 ### Choosing a model
@@ -208,10 +208,18 @@ com8 doctor
 
 `doctor` reports the executable in use, the installed release and its source
 commit, the running daemon and whether it runs the installed release, client
-registration and the cached plugin version, the managed service, and optional
-dependencies. It also reports the selected bus, enrollment and reachability,
-including saved connections that are offline. It never starts a daemon and never
-prints credentials. A bus worker heartbeat does not prove a model is running.
+registration, the managed service, and optional dependencies. It also reports
+the selected bus and enrollment. It never starts a daemon or a bus worker and
+never prints credentials. It makes no network request and runs no client binary
+unless asked: by default it reads files, asks the local daemon over its socket,
+and runs `ps` and `id`. `com8 doctor --clients` also asks the client CLIs
+this installation registered (`claude plugin list`; `codex --version`,
+`codex plugin list` and `codex plugin marketplace list`; `agy plugin list`) for
+their plugin state and cached version. `com8 doctor --online` also asks the saved
+hub whether this device's enrollment works, with an authenticated request. A bus
+worker heartbeat does not prove a model is running.
+A check that cannot complete is one `FAILED` row that says why; doctor still
+prints every other row, then exits 1.
 
 ## Clients
 
@@ -233,6 +241,26 @@ setup checks these capabilities before replacing a registration. Installation an
 restoration are verified with Codex 0.156.1; queued input is also verified with
 0.153.4. These are separate from full model and platform qualification, recorded
 in [PROVIDER-QUALIFICATION.md](PROVIDER-QUALIFICATION.md).
+
+`~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) and Codex's
+`config.toml` may be symlinks into a dotfiles folder. Setup writes through such a
+link, to the file it leads to, only when nobody else could have made the link or
+changed where it leads: the link is yours, it leads in one step (not through
+another link or a linked folder) to a regular file you own, and no other account
+can write that file, the link's folders or the file's folders (by mode bits or,
+on macOS, an access control entry). On Linux, group write is fine when the group
+is your own user-private group (as distributions with umask 002 create) and the
+local files are the whole account database (`/etc/nsswitch.conf` names `files`
+alone for `passwd` and `group`); otherwise the refusal names the
+`chmod g-w,o-w` that fixes it. The link stays a
+link; the private backup of the file's earlier content is written beside the
+link, not in the dotfiles folder; rollback and uninstall restore the keys setup
+owns in that file. Setup refuses every other link (a dangling one, one to another
+account's file or to a folder, a chain of links, one in a folder others can write)
+and says why, after printing its plan. Choose `--codex` or `--claude` to register
+only the other client, or `--no-clients`. Claude Code and Codex also write these
+files through their own CLIs during setup; if one replaces the link with a file,
+setup says so and how to put the link back.
 
 Avoid concurrent edits to client configuration while setup, rollback, or removal
 is running. Changes already present are checked before replacement; client CLI
@@ -641,8 +669,15 @@ removes only what is still exactly what it wrote. See [PROFILES.md](PROFILES.md)
 
 - **`com8: command not found`** — add `~/.local/share/communicate/bin` to PATH, or
   call the installed `~/.local/share/communicate/bin/com8` directly.
+- **`COM8 needs Node.js 20 or later, and no node command is on PATH`** — install
+  Node.js for your account and make sure `command -v node` finds it in the shell
+  your clients start from; clients start COM8's MCP server with the `node` on PATH.
+- **`warning: node belongs to another account`** (or python3, tmux, the login
+  shell) — setup's plan and `doctor` show where each tool is and who owns it. On
+  a shared machine a tool from another account's prefix (its Homebrew, say) can be
+  changed or removed by that account; install your own and put it first on PATH.
 - **The session does not see COM8** — restart Claude Code or start a new Codex
-  thread; `com8 doctor` shows the registration and cached version. A cached
+  thread; `com8 doctor --clients` shows the registration and cached version. A cached
   plugin proves installation, not that a running client loaded it.
 - **`daemon release parity: different`** in `doctor` — the running daemon was
   started from another source (an unmanaged `com8 start`, or an older service).

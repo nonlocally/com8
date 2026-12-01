@@ -155,6 +155,8 @@ router_route() {
   [ -n "$name" ] || die "usage: communicate route <name> [--coach] <message>"
   local -a extra=()
   [ "${1:-}" = "--coach" ] && { extra+=(--coach); shift; }
+  # A leading -- separates the message, even one that is exactly -h or --help; it is not part of it.
+  [ "${1:-}" = "--" ] && shift
   [ "$#" -gt 0 ] || die "empty message"
   local info; info="$(router_whereis "$name" 2>/dev/null)" || die "no agent named '$name' (see: communicate agents). Bridge/peer it first."
   local typ via sock
