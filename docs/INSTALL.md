@@ -363,9 +363,14 @@ found the daemon's programs. The selected Python comes first. Then come the
 directories where `node`, `tmux`, `bash`, `claude` and `codex` resolve on your
 PATH, including a version manager's shims or wrappers. Then come the shared
 package directories (`/opt/homebrew/bin` and `/usr/local/bin` on macOS,
-`/usr/local/bin` on Linux), and last `/usr/bin:/bin:/usr/sbin:/sbin`. A
-directory that belongs to another account, or sits inside one, is left out, and
-setup names it. The usual case is the console owner's Homebrew on a shared Mac.
+`/usr/local/bin` on Linux), and last `/usr/bin:/bin:/usr/sbin:/sbin`. Setup
+leaves out, and names, any folder or program that another account could change.
+That is one that belongs to another account, sits inside a folder that does, or
+can be written by other accounts. Setup follows links to where they lead before
+it checks. A group whose members can already act as root (`wheel`, `admin`,
+`sudo`) does not count as another account, nor does your own private group, so
+Homebrew's `admin`-writable `bin` folder is yours. The usual case left out is the
+console owner's Homebrew on a shared Mac.
 Use `--service-inherit=PATH` to give the service your current PATH instead. The
 first installation saves the PATH, and later setups reuse it, so an unchanged
 service is not rewritten. A service installed by an earlier release keeps the

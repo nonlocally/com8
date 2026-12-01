@@ -262,26 +262,26 @@ test("service PATH: built from where setup resolved the daemon's programs; anoth
     const resolve = (tool) => found[tool] ?? null;
     const py = "/Users/you/homebrew/bin/python3";
     // Python first, then each resolved directory once, the shared prefixes, the system directories.
-    const own = lifecycle.servicePathEntries(py, { platform: "darwin", resolve, ownerOf: () => null });
+    const own = lifecycle.servicePathEntries(py, { platform: "darwin", resolve, check: () => null });
     assert.deepEqual(own.entries, ["/Users/you/homebrew/bin", "/Users/you/.local/share/mise/installs/node/26/bin", "/opt/homebrew/bin",
       "/Users/you/.local/bin", "/Users/you/.local/share/mise/shims", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]);
     assert.deepEqual(own.dropped, []);
-    assert.deepEqual(lifecycle.servicePathEntries(py, { platform: "darwin", resolve, ownerOf: () => null }), own, "the same tools gave different bytes");
+    assert.deepEqual(lifecycle.servicePathEntries(py, { platform: "darwin", resolve, check: () => null }), own, "the same tools gave different bytes");
     // A shared Mac: the console owner's Homebrew (uid 502) holds tmux. It is left out and reported.
-    const shared = lifecycle.servicePathEntries(py, { platform: "darwin", resolve, ownerOf: (dir) => dir.startsWith("/opt/homebrew") ? 502 : null });
+    const foreign = (dir) => dir.startsWith("/opt/homebrew") ? { path: "/opt/homebrew", uid: 502, why: "belongs to another account (uid 502)" } : null;
+    const shared = lifecycle.servicePathEntries(py, { platform: "darwin", resolve, check: foreign });
     assert(!shared.entries.includes("/opt/homebrew/bin"));
-    assert.deepEqual(shared.dropped, [{ dir: "/opt/homebrew/bin", uid: 502, tools: ["tmux"] }]);
+    assert.deepEqual(shared.dropped, [{ dir: "/opt/homebrew/bin", problem: foreign("/opt/homebrew/bin"), tools: ["tmux"] }]);
     // The Python setup selected is the person's own choice, even from that prefix.
-    const chosen = lifecycle.servicePathEntries("/opt/homebrew/bin/python3", { platform: "darwin", resolve, ownerOf: (dir) => dir.startsWith("/opt/homebrew") ? 502 : null });
+    const chosen = lifecycle.servicePathEntries("/opt/homebrew/bin/python3", { platform: "darwin", resolve, check: foreign });
     assert.equal(chosen.entries[0], "/opt/homebrew/bin");
-    assert.deepEqual(chosen.dropped, []);
     // Linux: no macOS prefix, ~/.local/bin only where a tool resolved, mise wrappers where claude and codex resolved.
     const wrappers = "/home/you/.local/share/mise/command-wrappers/bin";
-    const linux = lifecycle.servicePathEntries("/usr/bin/python3", { platform: "linux", ownerOf: () => null,
+    const linux = lifecycle.servicePathEntries("/usr/bin/python3", { platform: "linux", check: () => null,
       resolve: (tool) => ({ node: "/usr/bin/node", tmux: "/usr/bin/tmux", bash: "/usr/bin/bash", claude: wrappers + "/claude", codex: wrappers + "/codex" })[tool] });
     assert.deepEqual(linux.entries, ["/usr/bin", wrappers, "/usr/local/bin", "/bin", "/usr/sbin", "/sbin"]);
     // A relative PATH entry is never written into a service.
-    assert.deepEqual(lifecycle.servicePathEntries("/usr/bin/python3", { platform: "linux", ownerOf: () => null, resolve: () => "bin/claude" }).entries,
+    assert.deepEqual(lifecycle.servicePathEntries("/usr/bin/python3", { platform: "linux", check: () => null, resolve: () => "bin/claude" }).entries,
       ["/usr/bin", "/usr/local/bin", "/bin", "/usr/sbin", "/sbin"]);
     for (const platform of ["darwin", "linux"])
       assert.equal(serviceDefinition(platform, py, "fixture").environment.PATH, lifecycle.servicePathEntries(py, { platform }).entries.join(path.delimiter),

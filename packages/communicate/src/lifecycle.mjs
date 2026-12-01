@@ -144,47 +144,81 @@ function serviceScope() {
 // runs, not from the invoking shell's whole PATH: the selected Python, then the
 // directories of node, tmux, bash, claude and codex as this setup resolves them
 // (a version manager's shims included), then the platform's shared package
-// prefixes for anything installed later, then the system directories. A
-// directory that is, or sits under, a directory owned by another account (the
-// console owner's Homebrew on a shared Mac) is left out and reported, so the
-// daemon never runs that account's programs unasked; --service-inherit=PATH
-// remains the explicit way to accept the shell's PATH. The same tools in the
-// same places give the same bytes, and a saved PATH is replayed unchanged.
+// prefixes for anything installed later, then the system directories. A folder
+// or program that another account could change (see untrustedPath) is left out
+// and reported; --service-inherit=PATH remains the explicit way to accept the
+// shell's PATH. The same tools in the same places give the same bytes, and a
+// saved PATH is replayed unchanged.
 const SERVICE_TOOLS = ["node", "tmux", "bash", "claude", "codex"];
 const SHARED_BIN = { darwin: ["/opt/homebrew/bin", "/usr/local/bin"], linux: ["/usr/local/bin"] };
 const SYSTEM_BIN = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
-function foreignOwner(dir) {
-  for (let current = path.resolve(dir); ; current = path.dirname(current)) {
-    let stat = null;
-    try { stat = fs.statSync(current); } catch {}
-    if (stat && stat.uid !== process.getuid() && stat.uid !== 0) return stat.uid;
-    if (path.dirname(current) === current) return null;
+let groupNames;
+function groupName(gid) {
+  if (!groupNames) {
+    groupNames = new Map();
+    try {
+      for (const line of fs.readFileSync("/etc/group", "utf8").split("\n")) {
+        const [name, , id] = line.split(":");
+        if (name && /^\d+$/.test(id || "")) groupNames.set(Number(id), name);
+      }
+    } catch {}
+  }
+  return groupNames.get(gid);
+}
+// A group whose members can already act as root (wheel, admin, sudo), or this
+// user's own private group. Homebrew leaves its bin folder writable by admin.
+const vouchedGroup = (gid) => gid === 0 || ["wheel", "admin", "sudo", "root", os.userInfo().username].includes(groupName(gid));
+// Whether an account other than this user or root could change what runs from
+// `target`: null when none can, else the folder or file that lets it, and why.
+// Links are resolved first, then the real path and every folder above it are
+// checked. Each must belong to this user or root and must not be writable by
+// other accounts; a sticky folder above (such as /tmp) protects what this user
+// or root owns inside it, but a sticky folder is no protection as the target,
+// where anyone could add a program. A missing path runs nothing and passes.
+export function untrustedPath(target) {
+  let current;
+  try { current = fs.realpathSync(target); } catch { return null; }
+  for (let first = true; ; first = false) {
+    const stat = fs.statSync(current);
+    if (stat.uid !== process.getuid() && stat.uid !== 0)
+      return { path: current, uid: stat.uid, why: `belongs to another account (uid ${stat.uid})` };
+    const mode = stat.mode & 0o7777;
+    if (((mode & 0o002) || ((mode & 0o020) && !vouchedGroup(stat.gid))) && (first || !(mode & 0o1000)))
+      return { path: current, mode, why: `other accounts can change it (mode ${mode.toString(8)})` };
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
   }
 }
-export function servicePathEntries(py, { platform = process.platform, resolve = executable, ownerOf = foreignOwner } = {}) {
+export function servicePathEntries(py, { platform = process.platform, resolve = executable, check = untrustedPath } = {}) {
   const found = new Map(); // directory -> tools resolved there, in a fixed order
+  const dropped = new Map();
+  const drop = (dir, problem, tools) => dropped.set(dir, { dir, problem, tools: [...(dropped.get(dir)?.tools || []), ...tools] });
   for (const tool of SERVICE_TOOLS) {
     const file = resolve(tool);
     if (!file || !path.isAbsolute(file)) continue;
     const dir = path.dirname(file);
-    found.set(dir, [...(found.get(dir) || []), tool]);
+    // The folder on PATH, and the program itself wherever its links lead.
+    const problem = check(dir) || check(file);
+    if (problem) drop(dir, problem, [tool]);
+    else found.set(dir, [...(found.get(dir) || []), tool]);
   }
-  for (const dir of SHARED_BIN[platform] || []) if (!found.has(dir)) found.set(dir, []);
+  for (const dir of SHARED_BIN[platform] || []) if (!found.has(dir) && !dropped.has(dir)) found.set(dir, []);
   // The selected Python's directory is the person's own choice and always comes first.
-  const entries = [path.dirname(py)], dropped = [];
+  const entries = [path.dirname(py)];
   for (const [dir, tools] of found) {
     if (entries.includes(dir) || SYSTEM_BIN.includes(dir)) continue;
-    const uid = ownerOf(dir);
-    if (uid === null) entries.push(dir); else dropped.push({ dir, uid, tools });
+    const problem = check(dir);
+    if (problem) drop(dir, problem, tools); else entries.push(dir);
   }
-  return { entries: [...new Set([...entries, ...SYSTEM_BIN])], dropped };
+  return { entries: [...new Set([...entries, ...SYSTEM_BIN])], dropped: [...dropped.values()] };
 }
 // What the service PATH left out, for setup to say. Nothing when the PATH came
 // from a saved record or --service-inherit and already names the directory.
 function servicePathNotes(py, definition) {
   const named = definition.environment.PATH.split(path.delimiter);
-  return servicePathEntries(py, { platform: definition.platform }).dropped.filter(({ dir }) => !named.includes(dir)).map(({ dir, uid, tools }) =>
-    `service PATH leaves out ${dir}${tools.length ? ` (where ${tools.join(", ")} resolved)` : ""}: it belongs to another account (uid ${uid}). ` +
+  return servicePathEntries(py, { platform: definition.platform }).dropped.filter(({ dir }) => !named.includes(dir)).map(({ dir, problem, tools }) =>
+    `service PATH leaves out ${dir}${tools.length ? ` (where ${tools.join(", ")} resolved)` : ""}: ${problem.path} ${problem.why}. ` +
     "Install your own copy, or pass --service-inherit=PATH to give the service this shell's PATH.");
 }
 export function serviceDefinition(platform, py, device, options = {}) {
