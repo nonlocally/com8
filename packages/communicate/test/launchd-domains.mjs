@@ -81,7 +81,8 @@ async function withFixture(domains, body) {
     for (const key of ["COMMUNICATE_DATA", "COMM_STATE", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "COM8_SOCK"]) delete process.env[key];
     fs.mkdirSync(bin, { recursive: true });
     fs.mkdirSync(path.join(state, "com8"), { recursive: true });
-    fs.writeFileSync(path.join(bin, "launchctl"), FAKE_LAUNCHCTL, { mode: 0o755 });
+    // Its own node by absolute path, so tests that narrow PATH still reach it.
+    fs.writeFileSync(path.join(bin, "launchctl"), FAKE_LAUNCHCTL.replace("#!/usr/bin/env node", "#!" + process.execPath), { mode: 0o755 });
     // Nothing here is a client; a stand-in keeps the machine's codex from running.
     fs.writeFileSync(path.join(bin, "codex"), "#!/bin/sh\necho 'codex is no client in this test' >&2\nexit 1\n", { mode: 0o755 });
     Object.assign(process.env, { HOME: home, COMMUNICATE_DATA: data, COMM_STATE: state, COM8_SELF: "fixture",
@@ -125,7 +126,7 @@ async function withFixture(domains, body) {
       try { return { value: await fn(), text: lines.join("\n") }; } finally { console.log = log; }
     };
     await body({ temp, home, data, state, one, two, point, read, write, label, callLog, mutations, quiet, said,
-      launchctl: (...args) => spawnSync(path.join(bin, "launchctl"), args, { encoding: "utf8", env: process.env }) });
+      bin, launchctl: (...args) => spawnSync(path.join(bin, "launchctl"), args, { encoding: "utf8", env: process.env }) });
   } finally {
     if (server) await new Promise((resolve) => server.close(resolve));
     Object.defineProperty(process, "platform", { value: realPlatform });
@@ -379,4 +380,56 @@ test("what setup, doctor and the docs say about user/<uid> is only what is shown
   const docs = fs.readFileSync(new URL("../../../docs/INSTALL.md", import.meta.url), "utf8");
   assert.doesNotMatch(docs, unshown);
   assert.match(docs, /pam_launchd/, "the ssh-login claim does not cite where it comes from");
+});
+
+test("another account's Python accepted once through COM8_PYTHON is remembered, re-checked, and given up for one of your own", async () => {
+  await withFixture({ gui: true, user: true }, async (f) => {
+    const prior = { PATH: process.env.PATH, COM8_PYTHON: process.env.COM8_PYTHON };
+    try {
+      // The only python3 is in a folder other accounts can write (the console owner's Homebrew, say).
+      const open = path.join(f.temp, "open"); fs.mkdirSync(open); fs.chmodSync(open, 0o777);
+      const theirs = path.join(open, "python3"); fs.writeFileSync(theirs, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      process.env.PATH = [f.bin, open].join(path.delimiter);
+      delete process.env.COM8_PYTHON;
+      await assert.rejects(f.quiet(() => installService()), new RegExp(`COM8_PYTHON=${theirs}`));
+      process.env.COM8_PYTHON = theirs;
+      const accepted = await f.said(() => installService());
+      assert.equal(accepted.value.python, theirs);
+      assert.equal(accepted.value.pythonAccepted?.path, theirs, "the acceptance is not in the service record");
+      // A later update or rollback without the variable keeps it, and says so.
+      delete process.env.COM8_PYTHON;
+      const kept = await f.said(() => installService(false, () => {}, accepted.value));
+      assert.equal(kept.value.python, theirs);
+      assert.match(lifecycle.servicePython({ accepted: kept.value.pythonAccepted }).note, /accepted earlier through COM8_PYTHON.*install your own Python.*COM8_PYTHON/);
+      // Replaced by something else at the same path: not the file that was accepted.
+      fs.writeFileSync(theirs, "#!/bin/sh\n# replaced\nexit 0\n", { mode: 0o755 });
+      await assert.rejects(f.quiet(() => installService(false, () => {}, kept.value)), /no longer the same file.*COM8_PYTHON/);
+      // A Python of this account's own is preferred, and the acceptance lapses.
+      const own = path.join(f.temp, "own"); fs.mkdirSync(own); fs.writeFileSync(path.join(own, "python3"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      process.env.PATH = [f.bin, own, open].join(path.delimiter);
+      const mine = await f.said(() => installService(false, () => {}, kept.value));
+      assert.equal(mine.value.python, path.join(own, "python3"));
+      assert.equal(mine.value.pythonAccepted, undefined);
+    } finally {
+      process.env.PATH = prior.PATH;
+      if (prior.COM8_PYTHON === undefined) delete process.env.COM8_PYTHON; else process.env.COM8_PYTHON = prior.COM8_PYTHON;
+    }
+  });
+});
+
+test("com8 setup checks the service's Python before it stages anything", async () => {
+  const cli = new URL("../src/com8.mjs", import.meta.url).pathname;
+  await withFixture({ gui: true, user: true }, async (f) => {
+    fs.rmSync(path.join(f.data, "current")); fs.rmSync(path.join(f.data, "one"), { recursive: true }); fs.rmSync(path.join(f.data, "two"), { recursive: true });
+    const open = path.join(f.temp, "open"); fs.mkdirSync(open); fs.chmodSync(open, 0o777);
+    fs.writeFileSync(path.join(open, "python3"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const env = { ...process.env, PATH: [f.bin, open].join(path.delimiter), CLAUDE_CONFIG_DIR: path.join(f.home, ".claude"),
+      CODEX_HOME: path.join(f.home, ".codex"), XDG_CONFIG_HOME: path.join(f.home, ".config") };
+    for (const key of ["CLAUDE_CODE_MESSAGING_SOCKET", "CODEX_THREAD_ID", "COM8_SOCK", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "COM8_PYTHON"]) delete env[key];
+    const r = spawnSync(process.execPath, [cli, "setup", "--no-clients", "--service"], { env, encoding: "utf8", timeout: 60000 });
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /needs a Python 3\.9 or later that no other account can change.*COM8_PYTHON=/);
+    assert.doesNotMatch(r.stderr, /Activation failed|previous payload restored/);
+    assert.deepEqual(fs.readdirSync(f.data).filter((name) => name !== "install.lock"), [], "setup staged a release before refusing");
+  });
 });

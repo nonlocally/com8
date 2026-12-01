@@ -378,9 +378,14 @@ group, so Homebrew's `admin`-writable `bin` folder is yours. A folder that holds
 such a program is left out whole, so no copy of it can come first. The usual
 case is the console owner's Homebrew on a shared Mac. The service's Python is
 the first `python3` on your PATH that no other account can change. If the only
-one is another account's, setup does not install the service: install your own
-Python 3.9 or later, or set `COM8_PYTHON` to that Python to accept it. Its
-folder still stays off the service PATH.
+one is another account's, setup refuses before it changes anything: install your
+own Python 3.9 or later, or set `COM8_PYTHON` to that Python to accept it. Its
+folder still stays off the service PATH. Setup saves that acceptance in the
+service record. Later updates and rollbacks then keep that Python without
+`COM8_PYTHON`, and say so each time, as long as it is the same file. If the
+file there changes or goes away, setup refuses until you accept a Python
+again. To change or revoke the choice, install your own Python 3.9 or later,
+which setup then prefers, or set `COM8_PYTHON` to another Python.
 Use `--service-inherit=PATH` to give the service your current PATH instead. The
 first installation saves the PATH, and later setups reuse it, so an unchanged
 service is not rewritten. A service installed by an earlier release keeps the

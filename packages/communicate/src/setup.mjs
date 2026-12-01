@@ -8,7 +8,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { copyRuntimeDependencies, hasRuntimeDependencies } from "./runtime-deps.mjs";
 import { home, dataRoot, currentLink, ledgerPath, readJson, writeJson, hash, linkTarget, switchCurrent,
-  withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus, serviceDomainReport, launchdPreflight, servicePathReport } from "./lifecycle.mjs";
+  withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus, serviceDomainReport, launchdPreflight, servicePathReport, servicePython } from "./lifecycle.mjs";
 import { communicateCli } from "./paths.mjs";
 import { buildIntegration, removeIntegration } from "./integration.mjs";
 import { readCodexSettings, writeCodexSettings } from "./codex-settings.mjs";
@@ -577,12 +577,9 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       if (!f.selective) for (const line of remainingAfterUninstall()) log(line);
       return;
     }
-    // A Mac with no launchd domain for this account fails here, before setup
-    // stages or changes anything, with the reason and com8 start as the interim.
-    if (!f.noService && (f.service || saved.service)) {
-      const placement = launchdPreflight(saved.service);
-      if (placement?.note) log(placement.note);
-    }
+    // The service's Python and, on a Mac, its launchd domain are checked here,
+    // before setup stages or changes anything, so a refusal changes nothing.
+    if (!f.noService && (f.service || saved.service)) servicePreflight(saved.service);
     const previous = linkTarget();
     const claudeBefore = f.claude ? snapshotClaude() : null;
     const before = claudeBefore?.settings || {};
@@ -697,6 +694,13 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
   });
 }
 
+function servicePreflight(record) {
+  const chosen = servicePython({ accepted: record?.pythonAccepted });
+  if (chosen.note) log(chosen.note);
+  const placement = launchdPreflight(record);
+  if (placement?.note) log(placement.note);
+}
+
 export async function runRollback(argv = []) {
   if (argv.some((a) => a !== "--dry-run")) throw new Error("usage: com8 rollback [--dry-run]");
   const saved = readJson(ledgerPath());
@@ -711,6 +715,7 @@ export async function runRollback(argv = []) {
   if (legacy && saved.service) throw new Error("Legacy rollback requires restoring or removing the managed daemon service first; the old package has no durable kernel. No pointer or client changes made. Keep the retained new archive for lifecycle commands.");
   if (argv.includes("--dry-run")) { log(`[dry-run] would restore ${saved.previous}; identities and mail stay at ${stateRoot()}`); return; }
   await withInstallLock(async () => {
+    if (saved.service) servicePreflight(saved.service);
     const from = linkTarget();
     const claudeBefore = saved.clients?.claude ? snapshotClaude() : null;
     if (claudeBefore) checkClaudeOwnership(saved.clients.claude, claudeBefore);

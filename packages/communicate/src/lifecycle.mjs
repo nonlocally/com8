@@ -122,21 +122,42 @@ export function executable(name) {
 // Otherwise the first python3 on PATH that no other account could change; a
 // copy another account could change is never chosen silently, so with only
 // such copies setup refuses and names COM8_PYTHON as the way to accept one.
-export function python({ searchPath = pathEntries(), check = untrustedPath } = {}) {
+// Accepting one is remembered in the service record (`accepted`): later runs
+// without COM8_PYTHON keep it while it is the same file and no Python of this
+// account's own is on PATH, and say so. One of your own always wins.
+const pythonIdentity = (file) => { const real = fs.realpathSync(file); return { path: file, real, sha256: hash(fs.readFileSync(real)) }; };
+const PYTHON_CHANGE = "To change it, install your own Python 3.9 or later, which setup then prefers, or set COM8_PYTHON to another Python.";
+export function servicePython({ searchPath = pathEntries(), check = untrustedPath, accepted } = {}) {
   const works = (file) => spawnSync(file, ["-B", "-c", "import sys; assert sys.version_info >= (3,9)"], { stdio: "ignore", timeout: 10000 }).status === 0;
   if (process.env.COM8_PYTHON) {
     const chosen = executable(process.env.COM8_PYTHON);
     if (!chosen || !works(chosen)) throw new Error("COM8 requires Python 3.9 or later; set COM8_PYTHON to its executable");
-    return chosen;
+    const problem = check(path.dirname(chosen)) || check(chosen);
+    if (!problem) return { file: chosen };
+    return { file: chosen, accepted: pythonIdentity(chosen),
+      note: `the service's daemon runs ${chosen}, as COM8_PYTHON says, although ${problem.path} ${problem.why}; its folder stays off the service PATH. ` +
+        `Setup remembers this choice for later updates and rollbacks. ${PYTHON_CHANGE}` };
   }
   const found = candidates("python3", searchPath, check);
   const usable = found.find((entry) => !entry.problem && works(entry.file));
-  if (usable) return usable.file;
+  if (usable) return { file: usable.file,
+    note: accepted ? `the service now uses ${usable.file}, which no other account can change, instead of ${accepted.path}, accepted earlier through COM8_PYTHON` : undefined };
+  if (accepted) {
+    let now = null;
+    try { now = pythonIdentity(accepted.path); } catch {}
+    if (!now) throw new Error(`The Python accepted earlier through COM8_PYTHON, ${accepted.path}, no longer exists. ` +
+      "Install your own Python 3.9 or later, or set COM8_PYTHON to the Python to use.");
+    if (now.real !== accepted.real || now.sha256 !== accepted.sha256) throw new Error(`The Python accepted earlier through COM8_PYTHON, ${accepted.path}, ` +
+      `is no longer the same file. Set COM8_PYTHON=${accepted.path} again to accept the one there now, or install your own Python 3.9 or later.`);
+    if (!works(accepted.path)) throw new Error(`The Python accepted earlier through COM8_PYTHON, ${accepted.path}, no longer runs as Python 3.9 or later. ${PYTHON_CHANGE}`);
+    return { file: accepted.path, accepted, note: `the service keeps ${accepted.path}, accepted earlier through COM8_PYTHON, although another account can change it. ${PYTHON_CHANGE}` };
+  }
   const other = found.find((entry) => entry.problem);
   if (other) throw new Error(`The service needs a Python 3.9 or later that no other account can change. The python3 at ${other.file} ` +
     `on PATH is not one: ${other.problem.path} ${other.problem.why}. Install your own Python, or set COM8_PYTHON=${other.file} to accept it.`);
   throw new Error("COM8 requires Python 3.9 or later; set COM8_PYTHON to its executable");
 }
+export const python = (options) => servicePython(options).file;
 const xml = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 const unit = (s) => '"' + String(s).replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%").replaceAll("\n", "\\n") + '"';
 const INHERITABLE = ["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET"];
@@ -533,7 +554,7 @@ function originalBytes(original) {
   return bytes;
 }
 export async function installService(dry = false, beforeRestore = () => {}, priorRecord = null, options = {}) {
-  const py = python();
+  const chosenPython = servicePython({ accepted: priorRecord?.pythonAccepted }), py = chosenPython.file;
   assertManagedPath(stateRoot());
   const incumbent = dry ? null : await daemonRequest("status", 3000, true);
   const device = process.env.COM8_SELF || incumbent?.self?.device || os.hostname().split(".")[0].toLowerCase();
@@ -547,6 +568,7 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
     const placement = launchdPreflight(priorRecord);
     if (placement) receipt.domain = launchdTarget(placement.domain);
     console.log(`[dry-run] would verify/update service ${JSON.stringify(receipt)}`);
+    if (chosenPython.note) console.log(`[dry-run] ${chosenPython.note}`);
     if (placement?.note) console.log(`[dry-run] ${placement.note}`);
     for (const line of servicePathNotes(py, definition, pathSource)) console.log(`[dry-run] ${line}`);
     return null;
@@ -601,7 +623,8 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
       if (status?.ok && status.self?.source_file === expectedSource) {
         console.log(`managed service: ${JSON.stringify(receipt)}`);
         const record = { ...definition, hash: hash(definition.content), original, backup, previousActive: active.active, previousEnabled: active.enabled, previousUnitFileState: active.unitFileState,
-          ...(active.domain ? { previousDomain: active.domain } : {}), previousMode: beforeMode, state: stateRoot() };
+          ...(active.domain ? { previousDomain: active.domain } : {}), previousMode: beforeMode, state: stateRoot(),
+          ...(chosenPython.accepted ? { pythonAccepted: chosenPython.accepted } : {}) };
         // A record from 0.7.0 or earlier names no domain; those releases used gui/<uid>.
         const moved = priorRecord && launchdMoveNote(priorRecord.domain || "gui", definition.domain);
         if (moved) console.log(moved);
