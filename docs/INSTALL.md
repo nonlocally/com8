@@ -205,10 +205,15 @@ com8 doctor
 
 `doctor` reports the executable in use, the installed release and its source
 commit, the running daemon and whether it runs the installed release, client
-registration and the cached plugin version, the managed service, and optional
-dependencies. It also reports the selected bus, enrollment and reachability,
-including saved connections that are offline. It never starts a daemon and never
-prints credentials. A bus worker heartbeat does not prove a model is running.
+registration, the managed service, and optional dependencies. It also reports
+the selected bus and enrollment. It never starts a daemon or a bus worker and
+never prints credentials. By default it reads files only: it runs no client CLI
+and makes no network request. `com8 doctor --clients` also asks the client CLIs
+this installation registered (`claude plugin list`; `codex --version`,
+`codex plugin list` and `codex plugin marketplace list`; `agy plugin list`) for
+their plugin state and cached version. `com8 doctor --online` also asks the saved
+hub whether this device's enrollment works, with an authenticated request. A bus
+worker heartbeat does not prove a model is running.
 A check that cannot complete is one `FAILED` row that says why; doctor still
 prints every other row, then exits 1.
 
@@ -495,7 +500,7 @@ removes only what is still exactly what it wrote. See [PROFILES.md](PROFILES.md)
 - **`com8: command not found`** — add `~/.local/share/communicate/bin` to PATH, or
   call the installed `~/.local/share/communicate/bin/com8` directly.
 - **The session does not see COM8** — restart Claude Code or start a new Codex
-  thread; `com8 doctor` shows the registration and cached version. A cached
+  thread; `com8 doctor --clients` shows the registration and cached version. A cached
   plugin proves installation, not that a running client loaded it.
 - **`daemon release parity: different`** in `doctor` — the running daemon was
   started from another source (an unmanaged `com8 start`, or an older service).

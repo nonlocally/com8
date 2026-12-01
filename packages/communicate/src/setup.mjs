@@ -54,9 +54,13 @@ Identities, mail, credentials and configuration are kept.
 Make the retained previous release current again, with its client registrations and service.
   --dry-run   print what would be restored and change nothing
   -h, --help  show this help`,
-  doctor: `Usage: com8 doctor
+  doctor: `Usage: com8 doctor [--clients] [--online]
 Report the installed release, client registrations, the daemon, the service, the bus and the tools COM8 uses.
-It changes nothing and never starts a daemon.
+It changes nothing and never starts a daemon or a bus worker. By default it reads files only: it runs no client
+CLI and makes no network request.
+  --clients   also ask the client CLIs this installation registered (claude plugin list; codex --version,
+              plugin list and marketplace list; agy plugin list)
+  --online    also ask the saved bus hub whether this device's enrollment works (an authenticated request)
   -h, --help  show this help`,
 };
 export const printHelp = (command) => log(HELP[command]);
@@ -822,6 +826,12 @@ export async function runRollback(argv = []) {
 
 export async function runDoctor(argv = []) {
   if (wantsHelp(argv)) return printHelp("doctor");
+  const ask = { clients: false, online: false };
+  for (const a of argv) {
+    if (a === "--clients") ask.clients = true;
+    else if (a === "--online") ask.online = true;
+    else throw new Error(`unknown doctor flag: ${a} (see com8 doctor --help)`);
+  }
   // Doctor is a diagnosis. A check that fails is one row that says why, and every other check still runs.
   const rows = [];
   let failed = false;
@@ -842,12 +852,14 @@ export async function runDoctor(argv = []) {
     });
     rows.push(["runtime state", stateRoot()]);
     await check("bus connection", () => {
-      const bus = inspectBus();
-      const found = [["bus connection", busSummary(bus)]];
+      // Offline, the saved selection is read from its file; only --online contacts the hub.
+      const bus = inspectBus({ offline: !ask.online });
+      const found = [["bus connection", `${busSummary(bus)}${bus.configured && !ask.online ? "; not contacted (com8 doctor --online checks it)" : ""}`]];
       if (bus.user) found.push(["bus account", bus.user]);
       if (bus.device) found.push(["bus device", bus.device]);
       if (bus.deviceId) found.push(["bus device ID", bus.deviceId]);
-      if (bus.configured) found.push(["bus worker", bus.workerRecent ? "recent heartbeat (not proof of model activity)" : "no recent heartbeat; registration starts its worker"]);
+      if (bus.configured) found.push(["bus worker", !ask.online ? "not inspected offline; doctor never starts it"
+        : bus.workerRecent ? "recent heartbeat (not proof of model activity)" : "no recent heartbeat; registration starts its worker; doctor never starts it"]);
       return found;
     });
     await check("installation lock", () => {
@@ -875,7 +887,14 @@ export async function runDoctor(argv = []) {
       return [["claude marketplace", s.extraKnownMarketplaces?.[MARKET_ID]?.source?.path || "not registered"],
         ["claude plugin enabled", s.enabledPlugins?.[PLUGIN_ID] ? "ok" : "not enabled"]];
     });
+    // Client CLIs run only with --clients, and only for the clients this installation registered.
+    let recorded = {};
+    await check("recorded clients", () => { recorded = readJson(ledgerPath()).clients || {}; });
+    const notAsked = (cli) => { const found = executable(cli); return found ? `${cli} at ${found}; not run (com8 doctor --clients runs it)` : `${cli} CLI not on PATH`; };
+    const notRecorded = (cli) => { const found = executable(cli); return `not registered by this installation${found ? `; ${cli} at ${found} not run` : ""}`; };
     await check("codex plugin", () => {
+      if (!recorded.codex) return [["codex plugin", notRecorded("codex")]];
+      if (!ask.clients) return [["codex plugin", `registered by this installation; ${notAsked("codex")}`]];
       if (!hasCodex()) return [["codex plugin", "codex CLI not found"]];
       const found = [["Codex CLI version", clientExec("codex", ["--version"]).stdout.trim()]];
       try {
@@ -886,10 +905,12 @@ export async function runDoctor(argv = []) {
       return found;
     });
     await check("antigravity plugin", () => {
-      const agyRecord = readJson(ledgerPath()).clients?.antigravity;
-      return executable("agy") || agyRecord ? [["antigravity plugin", antigravityStatus(agyRecord)]] : [];
+      if (!recorded.antigravity) return executable("agy") ? [["antigravity plugin", notRecorded("agy")]] : [];
+      return [["antigravity plugin", antigravityStatus(recorded.antigravity, { inspect: ask.clients })]];
     });
     await check("Claude cached version", () => {
+      if (!recorded.claude) return [["Claude cached version", notRecorded("claude")]];
+      if (!ask.clients) return [["Claude cached version", notAsked("claude")]];
       if (!executable("claude")) return [];
       const r = spawnSync("claude", ["plugin", "list", "--json"], { encoding: "utf8", timeout: 10000 });
       try { return [["Claude cached version", JSON.parse(r.stdout).find((p) => p.id === PLUGIN_ID)?.version || "not installed"]]; } catch { return []; }

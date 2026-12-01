@@ -8,7 +8,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import net from "node:net";
 import { fileURLToPath } from "node:url";
 
 const pkg = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -173,4 +174,54 @@ test("a guided dry run finds Claude Code and Codex without running them", () => 
   assert.match(stdout, /reuse: claude \(found at .*checked when the plan is applied/, `the plan did not say how it found claude\n${stdout}`);
   assert.match(stdout, /reuse: codex \(found at /, `the plan did not say how it found codex\n${stdout}`);
   assert.deepEqual([...box.calls("claude"), ...box.calls("codex")], [], "a guided dry run ran a client CLI");
+});
+
+// ---- Doctor reads files only unless asked: no client CLI, no hub request ----
+
+// The test's own process must keep running while doctor waits on its hub, so this run does not block.
+const runAsync = (box, args) => new Promise((resolve) => {
+  const child = spawn(process.execPath, [com8, ...args], { env: box.env, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "", stderr = "";
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  child.on("close", (status) => resolve({ status, stdout, stderr }));
+});
+
+test("doctor contacts the saved hub only with --online and runs registered client CLIs only with --clients", async () => {
+  const box = sandbox();
+  // A saved local hub on loopback that counts the connections it gets and answers none.
+  let contacts = 0;
+  const hub = net.createServer((socket) => { contacts++; socket.destroy(); });
+  await new Promise((resolve) => hub.listen(0, "127.0.0.1", resolve));
+  try {
+    const url = `http://127.0.0.1:${hub.address().port}`;
+    fs.mkdirSync(path.join(box.env.COMM_STATE, "bus"), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(box.env.COMM_STATE, "bus/client.json"), JSON.stringify({ default: url,
+      connections: { [url]: { url, local: true, principal: "p_fixture", token: "fixture-token" } } }), { mode: 0o600 });
+    fs.mkdirSync(box.data, { recursive: true });
+    fs.writeFileSync(box.ledger, JSON.stringify({ schema: 1, clients: { claude: {}, codex: {} }, links: {}, releases: [] }));
+
+    const plain = await runAsync(box, ["doctor"]);
+    assert.equal(contacts, 0, "plain doctor contacted the saved hub");
+    assert.deepEqual([...box.calls("claude"), ...box.calls("codex"), ...box.calls("agy")], [], "plain doctor ran a client CLI");
+    assert.match(plain.stdout, /bus connection .*not contacted \(com8 doctor --online/, plain.stdout);
+    assert.match(plain.stdout, /codex plugin +registered by this installation; codex at .* not run/, plain.stdout);
+    assert(!`${plain.stdout}${plain.stderr}`.includes("fixture-token"), "doctor printed the saved credential");
+
+    await runAsync(box, ["doctor", "--online"]);
+    assert(contacts > 0, "doctor --online did not ask the saved hub");
+    assert.deepEqual([...box.calls("claude"), ...box.calls("codex")], [], "doctor --online ran a client CLI");
+
+    await runAsync(box, ["doctor", "--clients"]);
+    assert(box.calls("codex").includes("--version"), "doctor --clients did not ask the registered Codex");
+    assert(box.calls("claude").includes("plugin list --json"), "doctor --clients did not ask the registered Claude Code");
+    assert.deepEqual(box.calls("agy"), [], "doctor --clients ran agy, which this installation never registered");
+  } finally { hub.close(); }
+
+  // A client this installation did not register is not run, even with --clients.
+  const fresh = sandbox();
+  const shown = fresh.run(["doctor", "--clients"]).stdout;
+  assert.deepEqual([...fresh.calls("claude"), ...fresh.calls("codex"), ...fresh.calls("agy")], [], "doctor ran a client CLI nobody registered");
+  assert.match(shown, /codex plugin +not registered by this installation/, shown);
+  assert.match(fresh.run(["doctor", "--bogus"], { ok: false }).stderr, /unknown doctor flag: --bogus/);
 });
