@@ -8,7 +8,7 @@ import path from "node:path";
 import net from "node:net";
 import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
-import { serviceDefinition, installService, uninstallService, assertManagedPath, withInstallLock, writeJson, daemonRequest, hash } from "../src/lifecycle.mjs";
+import { serviceDefinition, installService, uninstallService, assertManagedPath, withInstallLock, writeJson, daemonRequest, hash, processIdentity, stillRunning } from "../src/lifecycle.mjs";
 
 // Exercise the actual Linux command branch on macOS without a Linux manager.
 if (process.argv.includes("--linux-fixture")) Object.defineProperty(process, "platform", { value: "linux" });
@@ -227,6 +227,32 @@ fs.writeFileSync(file,JSON.stringify(jobs));
   assert(spawnSync("ps", ["-o", "stat=", "-p", String(zombie)], { encoding: "utf8" }).stdout.trim().startsWith("Z"), "the fixture's daemon was not a zombie");
   assert.equal(readRegistry()[definition.label].source, fs.realpathSync(path.join(first, "vendor/lib/com8.py")));
   helper.kill(); await once(helper, "exit"); daemonPid = undefined;
+  // A pid file that a crashed daemon left, naming a live process of this user with "com8" in its command (an editor on
+  // a com8 path, say), while no daemon answers: the update does not wait on that process, and does not signal it.
+  helper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", "/Users/you/src/com8/notes.txt"], { stdio: "ignore" });
+  const pidFile = path.join(state, "com8/daemon.pid"); fs.writeFileSync(pidFile, `${helper.pid}\n`);
+  jobs = readRegistry(); jobs[definition.label].active = false; writeRegistry(jobs);
+  switchRelease(second);
+  const staleStart = Date.now();
+  record = await installService(false, () => {}, record, { stopWaitMs: 4000 });
+  assert(Date.now() - staleStart < 3500, "the update waited on the process a stale pid file named");
+  assert.equal(readRegistry()[definition.label].source, fs.realpathSync(path.join(second, "vendor/lib/com8.py")));
+  assert.equal(helper.exitCode, null, "the process a stale pid file named was signalled");
+  assert.equal(helper.signalCode, null, "the process a stale pid file named was signalled");
+  helper.kill(); await once(helper, "exit"); fs.rmSync(pidFile);
+  // A process is told by its start as well as its pid: a recorded start that is not the running process's is that of an
+  // earlier process given the same pid, which has exited, however much the later one looks like a daemon.
+  helper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", "com8-fixture-daemon"], { stdio: "ignore" });
+  let running = null;
+  for (let i = 0; !running?.command.includes("com8-fixture-daemon"); i++) {
+    assert(i < 200, "the fixture's process did not start"); running = processIdentity(helper.pid);
+    if (!running?.command.includes("com8-fixture-daemon")) await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(stillRunning({ pid: helper.pid, start: running.start }), true, "a running process was taken for an exited one");
+  assert.equal(stillRunning({ pid: helper.pid, start: `${running.start}-earlier` }), false,
+    "a later process given a recorded pid was taken for the one recorded");
+  helper.kill(); await once(helper, "exit");
+  assert.equal(stillRunning({ pid: helper.pid, start: running.start }), false, "an exited process was taken for a running one");
 
   fs.appendFileSync(definition.path, "# user edit\n");
   await assert.rejects(installService(false, () => {}, record), /changed outside/);

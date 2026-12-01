@@ -268,7 +268,7 @@ export const STOP_WAIT_MS = 20000;
 // What tells a pid's process from any later one given the same pid, while it runs: { start, uid, command }. null once
 // it has exited, a zombie included (an exited process not yet reaped holds no socket or lock); false when it cannot be
 // read here.
-function processIdentity(pid) {
+export function processIdentity(pid) {
   if (!Number.isInteger(pid) || pid <= 1) return null;
   if (fs.existsSync("/proc/self/stat")) {
     // Linux: the kernel's own record. starttime is field 22, counted in clock ticks after boot; the command name before
@@ -298,7 +298,7 @@ function daemonIdentity(pid) {
   return identity && identity.uid === process.getuid() && identity.command.includes("com8") ? { pid, start: identity.start } : null;
 }
 // Still the same process: not yet exited, and not replaced by a later one given its pid. Unreadable counts as running.
-function stillRunning({ pid, start }) {
+export function stillRunning({ pid, start }) {
   const now = processIdentity(pid);
   return now === false || (now !== null && now.start === start);
 }
@@ -398,9 +398,10 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
   unloadService(definition);
   const stopped = await daemonRequest("stop", 3000, true);
   // The daemon that answered status before, the one its pid file named, and the one that answered stop (an older one
-  // does not say its pid there).
+  // does not say its pid there). The pid file counts only when a daemon answered: one that crashed leaves its pid file,
+  // whose pid can since name any process.
   const stoppedDaemons = [];
-  for (const daemon of [incumbentDaemon, filedDaemon, daemonIdentity(stopped?.pid)])
+  for (const daemon of [incumbentDaemon, incumbent || stopped ? filedDaemon : null, daemonIdentity(stopped?.pid)])
     if (daemon && !stoppedDaemons.some((d) => d.pid === daemon.pid && d.start === daemon.start)) stoppedDaemons.push(daemon);
   try {
     // Inside the try: a daemon that does not exit leaves the previous unit restored.
