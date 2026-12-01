@@ -543,21 +543,55 @@ class MoveEntry(Checks):
             self.assertTrue(cmd[0].startswith("bash -lc "), cmd)
 
 
+# Every bash the helpers may meet: the one on PATH, and macOS's /bin/bash 3.2.
+BASHES = []
+for _b in (shutil.which("bash"), "/bin/bash"):
+    if _b and os.path.exists(_b) and os.path.realpath(_b) not in [os.path.realpath(x) for x in BASHES]:
+        BASHES.append(_b)
+
+# Devices comm_check_dev must refuse, and ones it must accept. Its verdict must
+# match _valid_ssh_addr's on every one of them.
+BAD_DEVICES = (ATTACK, "user@host evil", "x$(touch${IFS}/tmp/p)", "a;b", "a|b", "`id`",
+               "ssh://-oProxyCommand=x", "ssh://%24%28touch%20%2Ftmp%2Fp%29@host",
+               "alice@-Fevil", "-alice@host", "@host", "user@", "h\u00e9llo",
+               "-\x1b]0;title\x07", "user@host\nx", "user@host\r", "user@\x1b[31mhost",
+               "a\u009bb", "user@host\x7f")
+GOOD_DEVICES = ("host", "user@host", "alice@100.64.0.1", "alice@[fe80::1%en0]",
+                "alice@fe80::1%en0", "ssh://alice@host.example:2222",
+                "ssh://alice@[fe80::1]:2222", "my_host-2", "a@-Fevil@host")
+
+
 class BashHelpers(Checks):
     """lib/common.sh helpers and the codex verbs that use them."""
 
-    BASH = shutil.which("bash") or "/bin/bash"
+    BASH = BASHES[0] if BASHES else "/bin/bash"
 
-    def run_bash(self, script, *args, stdin=""):
-        return subprocess.run([self.BASH, "-c", 'LIB="$1"; shift; ' + script, "_",
+    def run_bash(self, script, *args, stdin="", bash=None):
+        return subprocess.run([bash or self.BASH, "-c", 'LIB="$1"; shift; ' + script, "_",
                                str(LIB)] + list(args), input=stdin,
                               capture_output=True, text=True, timeout=60)
+
+    def test_check_dev_mirrors_the_python_allow_list_on_every_bash(self):
+        raw_controls = [chr(c) for c in list(range(0, 10)) + list(range(11, 32)) + [127]
+                        + list(range(128, 160))]
+        for bash in BASHES:
+            for dev in BAD_DEVICES + GOOD_DEVICES:
+                r = self.run_bash('. "$LIB/common.sh"; comm_check_dev "$1" && echo ACCEPT',
+                                  dev, bash=bash)
+                accepted = r.returncode == 0 and r.stdout == "ACCEPT\n"
+                self.assertEqual(accepted, com8._valid_ssh_addr(dev), (bash, dev, r.stderr))
+                self.assertEqual(accepted, dev in GOOD_DEVICES, (bash, dev, r.stderr))
+                if not accepted:
+                    self.assertIn("invalid device", r.stderr, (bash, dev))
+                    # A refusal never echoes the device's raw control bytes.
+                    for c in raw_controls:
+                        self.assertNotIn(c, r.stderr, (bash, dev, r.stderr))
 
     def test_common_helpers_refuse_option_address(self):
         for script in ('. "$LIB/common.sh"; on_device "$1" true',
                        '. "$LIB/common.sh"; device_reachable "$1"',
                        '. "$LIB/common.sh"; write_file_on "$1" note.txt'):
-            for dev in (ATTACK, "user@host evil"):
+            for dev in (ATTACK, "user@host evil", "x$(touch${IFS}/tmp/p)", "a;b"):
                 clear()
                 r = self.run_bash(script, dev)
                 self.assertNoOptionInjection()

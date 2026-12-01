@@ -74,17 +74,42 @@ comm_ensure_socket_dir() {
 
 comm_is_local() { [ "$1" = "local" ] || [ "$1" = "localhost" ]; }
 
-# A device becomes ssh's destination. ssh reads an argument that begins with
-# "-" as an OPTION (-oProxyCommand=... runs a command here), so refuse that,
-# and whitespace or control characters, before any ssh runs. Every ssh below
-# also puts `--` before the device.
+# A device becomes ssh's destination. The rules mirror _ssh_addr_error in
+# lib/com8.py, as an allow-list: [user@]host (a name, an alias, an IP literal)
+# or ssh://[user@]host[:port]. ssh reads an argument that begins with "-" as
+# an OPTION (-oProxyCommand=... runs a command here), so neither the device
+# nor its user or host part may begin with "-"; whitespace, control and shell
+# characters are refused; and an ssh:// device may not contain "%", because
+# ssh decodes it. Every ssh below also puts `--` before the device. A refused
+# value is shown only through printf %q, never raw.
 comm_check_dev() {
-  case "$1" in
+  local dev="$1" rest="$1" user host shown
+  # Character lists, not ranges, so no locale can widen them.
+  local re='^[]ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.@:%+/[-]{1,255}$'
+  case "$dev" in
     "") die "invalid device: empty";;
-    -*) die "invalid device '$1': it starts with '-', which ssh would read as an option";;
-    *@-*) die "invalid device '$1': its host starts with '-', which ssh would read as an option";;
-    *[[:space:][:cntrl:]]*) die "invalid device: it contains whitespace or a control character";;
+    *[[:cntrl:]]*) die "invalid device: it contains a control character";;
   esac
+  shown="$(printf %q "$dev")"
+  case "$dev" in
+    -*) die "invalid device $shown: it starts with '-', which ssh would read as an option";;
+    *[[:space:]]*) die "invalid device $shown: it contains whitespace";;
+    [Ss][Ss][Hh]://*%*) die "invalid device $shown: an ssh:// device may not contain '%' (ssh decodes it)";;
+    [Ss][Ss][Hh]://*) rest="${dev#??????}";;
+  esac
+  host="${rest##*@}"
+  case "$rest" in
+    *@*) user="${rest%@*}"
+         [ -n "$user" ] || die "invalid device $shown: its user name is empty"
+         case "$user" in
+           -*) die "invalid device $shown: its user name starts with '-', which ssh would read as an option";;
+         esac;;
+  esac
+  [ -n "$host" ] || die "invalid device $shown: it has no host"
+  case "$host" in
+    -*) die "invalid device $shown: its host starts with '-', which ssh would read as an option";;
+  esac
+  [[ $dev =~ $re ]] || die "invalid device $shown: use letters, digits and . _ - @ : % + / [ ] only (at most 255)"
 }
 
 # Kill a pid for real. bash defers a trapped signal until a running `sleep`
