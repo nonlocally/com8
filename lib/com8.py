@@ -4047,6 +4047,32 @@ def _card_fields_error(card, addr="required"):
     return None
 
 
+def _fleet_petname_error(name, fp, mine):
+    """May `name` become, or stay, a fleet link pinned to key `fp`? The one
+    guard connect and federate accept share (`mine` is this device's own
+    card). A petname is never one of this user's own names; never shadows a
+    device link, which would turn the route to your own device into a route
+    to a stranger's host; and never moves to a different key without
+    `federate revoke` first. Returns (refusal or None, already linked)."""
+    if name in [n for n in (mine.get("user"), mine.get("fleet")) if n]:
+        return "refusing: @%s is YOUR OWN handle" % name, False
+    if name == mine.get("device"):
+        return "refusing: %s is one of your device names" % name, False
+    links = _read_json(os.path.join(state_root(), "links.json"), {})
+    prior = links.get(name) if isinstance(links, dict) else None
+    if not isinstance(prior, dict) or not prior:
+        return None, False
+    if prior.get("kind") != "fleet":
+        return ("refusing: %r is already a device link here — a handle may not "
+                "shadow a device (collision)" % name), False
+    if prior.get("key_fp") and prior["key_fp"] != fp:
+        return ("refusing: @%s is already bound to a different key (%s).\n"
+                "A re-key never happens silently — if this is real, `com8 "
+                "federate revoke %s` first, and re-confirm out of band."
+                % (name, prior["key_fp"], name)), False
+    return None, True
+
+
 def _authkeys_add(pubkey, peer_fleet, from_ip):
     """Append the peer's forward-only key so THEY can dial into us. restrict =
     deny-all; port-forwarding re-grants exactly the transport; the forced command
@@ -4920,28 +4946,10 @@ def _cli_connect(args):
         sys.stderr.write("claim a handle first (the link's return address is "
                          "your handle): communicate com8 init\n")
         return 1
-    if handle == my_name:
-        sys.stderr.write("refusing: @%s is YOUR OWN handle\n" % handle)
+    err, already = _fleet_petname_error(handle, fp, mine["card"])
+    if err:
+        sys.stderr.write(err + "\n")
         return 1
-    if handle == mine["card"].get("device"):
-        sys.stderr.write("refusing: %s is one of your device names\n" % handle)
-        return 1
-    links = _read_json(os.path.join(state_root(), "links.json"), {})
-    prior = links.get(handle) or {}
-    already = False
-    if prior:
-        if prior.get("kind") != "fleet":
-            sys.stderr.write("refusing: %r is already a device link here — a "
-                             "handle may not shadow a device (collision)\n" % handle)
-            return 1
-        if prior.get("key_fp") and prior["key_fp"] != fp:
-            sys.stderr.write("refusing: @%s is already bound to a different key "
-                             "(%s).\nA re-key never happens silently — if this "
-                             "is real, `com8 federate revoke %s` first, and "
-                             "re-confirm out of band.\n"
-                             % (handle, prior["key_fp"], handle))
-            return 1
-        already = True
 
     print("card: @%-12s device %s   signature %s"
           % (handle, card.get("device"),
@@ -5103,14 +5111,32 @@ def _cli_federate(args):
         if err:
             sys.stderr.write(err + "\n")
             return 1
+        if not re.match(r"^[a-z0-9][a-z0-9._-]{0,63}$", peer_fleet):
+            sys.stderr.write("bad peer-fleet name\n")
+            return 1
+        # The petname is typed, not signed: bind it to the card's own (signed)
+        # name, as connect binds its handle, so a stranger's valid card cannot
+        # be accepted under the name of one of your devices or peers.
+        if peer_fleet not in [n for n in (peer.get("fleet"), peer.get("user")) if n]:
+            sys.stderr.write("refusing card: it names itself %r (user %r), not %r — "
+                             "accept it under its own fleet name, and check with "
+                             "the sender.\n"
+                             % (peer.get("fleet"), peer.get("user"), peer_fleet))
+            return 1
+        if peer.get("fingerprint") and peer["fingerprint"] != real_fp:
+            sys.stderr.write("refusing card: its claimed fingerprint does not "
+                             "match its key (tampering?)\n")
+            return 1
         mine = _call({"op": "card"})
         if not mine.get("ok"):
             sys.stderr.write("cannot read own card: %s\n" % mine.get("err"))
             return 1
         my_fleet = mine["card"]["fleet"]
-        if peer.get("fingerprint") and peer["fingerprint"] != real_fp:
-            sys.stderr.write("refusing card: its claimed fingerprint does not "
-                             "match its key (tampering?)\n")
+        # connect's collision guards, here too and before any write: never one
+        # of your own names, never over a device link, never a silent re-key.
+        err, already = _fleet_petname_error(peer_fleet, real_fp, mine["card"])
+        if err:
+            sys.stderr.write(err + "\n")
             return 1
         sys.stderr.write("peer fleet=%s device=%s fingerprint=%s signature %s\n"
                          % (peer.get("fleet"), peer.get("device"), real_fp,
@@ -5121,9 +5147,6 @@ def _cli_federate(args):
                              "it was signed; it does not show who made it.\n")
         sys.stderr.write("Confirm this fingerprint with the peer out-of-band "
                          "before trusting it.\n")
-        if not re.match(r"^[a-z0-9][a-z0-9._-]{0,63}$", peer_fleet):
-            sys.stderr.write("bad peer-fleet name\n")
-            return 1
         if "--yes" not in rest:
             sys.stderr.write("re-run with --yes to install the key + link.\n")
             return 1
@@ -5143,8 +5166,9 @@ def _cli_federate(args):
                "key_fp": real_fp}
         r = _call(req)
         if r.get("ok"):
-            print("federated with %s (fleet link). Grant identities with: "
-                  "communicate com8 grant %s <name>" % (peer_fleet, peer_fleet))
+            print("federated with %s (fleet link%s). Grant identities with: "
+                  "communicate com8 grant %s <name>"
+                  % (peer_fleet, ", re-verified" if already else "", peer_fleet))
             return 0
         sys.stderr.write((r.get("err") or "link failed") + "\n")
         return 1

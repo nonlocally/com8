@@ -101,10 +101,12 @@ def signed_card(key=None, **fields):
     return card
 
 
-def unsigned_card():
-    return {"v": 1, "kind": "com8-card", "fleet": "peer", "user": "peer",
+def unsigned_card(**fields):
+    card = {"v": 1, "kind": "com8-card", "fleet": "peer", "user": "peer",
             "device": "peerbox", "addr": "peer@peerbox.example", "pubkey": PUB,
             "inbound_dir": "/far/state/com8/in"}
+    card.update(fields)
+    return card
 
 
 def call(req, timeout=10.0):
@@ -189,7 +191,7 @@ class FederateAcceptSignature(CardFixture):
         for fleet, field, value in (("tamper-addr", "addr", "peer@elsewhere.example"),
                                     ("tamper-device", "device", "otherbox"),
                                     ("tamper-inbound", "inbound_dir", "/other/in")):
-            card = signed_card()
+            card = signed_card(fleet=fleet, user=fleet)
             card[field] = value  # after signing, with the original key's signature
             rc, out, keys, record = self.accept(fleet, card)
             self.assertEqual(rc, 1, (field, out))
@@ -198,7 +200,7 @@ class FederateAcceptSignature(CardFixture):
             self.assertIsNone(record, (field, out))
 
     def test_v2_card_with_its_signature_removed_is_refused(self):
-        card = signed_card()
+        card = signed_card(fleet="nosig", user="nosig")
         del card["sig"]
         rc, out, keys, record = self.accept("nosig", card)
         self.assertEqual(rc, 1, out)
@@ -207,7 +209,8 @@ class FederateAcceptSignature(CardFixture):
         self.assertIsNone(record)
 
     def test_valid_v2_card_is_accepted(self):
-        rc, out, keys, record = self.accept("goodpeer", signed_card())
+        rc, out, keys, record = self.accept("goodpeer", signed_card(fleet="goodpeer",
+                                                                    user="goodpeer"))
         self.assertEqual(rc, 0, out)
         self.assertIn("signature VERIFIED (v2)", out)
         self.assertIn("does not show who made it", out)
@@ -218,7 +221,8 @@ class FederateAcceptSignature(CardFixture):
         self.assertEqual(record.get("key_fp"), com8._card_fp(PUB))
 
     def test_v1_card_refused_without_allow_unsigned(self):
-        rc, out, keys, record = self.accept("oldpeer", unsigned_card())
+        rc, out, keys, record = self.accept("oldpeer", unsigned_card(fleet="oldpeer",
+                                                                     user="oldpeer"))
         self.assertEqual(rc, 1, out)
         self.assertIn("UNSIGNED (v1)", out)
         self.assertIn("--allow-unsigned", out)
@@ -226,7 +230,9 @@ class FederateAcceptSignature(CardFixture):
         self.assertIsNone(record)
 
     def test_v1_card_accepted_with_allow_unsigned_and_a_warning(self):
-        rc, out, keys, record = self.accept("oldpeer2", unsigned_card(), "--allow-unsigned")
+        rc, out, keys, record = self.accept("oldpeer2", unsigned_card(fleet="oldpeer2",
+                                                                      user="oldpeer2"),
+                                            "--allow-unsigned")
         self.assertEqual(rc, 0, out)
         self.assertIn("WARNING: unsigned v1 card accepted", out)
         self.assertIn("com8-fleet:oldpeer2", keys)
@@ -294,6 +300,78 @@ class CardFieldsBeforeAnyWrite(CardFixture):
             self.assertIn('from="100.64.0.9",', keys)
             self.assertEqual(record.get("addr"), "peer@peerbox.example")
             self.assertEqual(record.get("remote_in"), "/far/state/com8/in/me.sock")
+
+
+class AcceptPetnameGuards(CardFixture):
+    """The petname typed after `federate accept` is bound to the card's own
+    signed name, and accept has connect's collision guards, all before any
+    write."""
+
+    MALLORY = make_key("mallory")
+
+    def links(self):
+        return json.loads((STATE / "com8" / "links.json").read_text())
+
+    def test_petname_must_be_the_cards_own_name(self):
+        # The probe: a stranger's validly signed card, accepted as "studio".
+        card = signed_card(key=self.MALLORY, fleet="mallory", user="mallory",
+                           addr="mallory@evil.example")
+        rc, out, keys, record = self.accept("studio-a", card)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("names itself", out)
+        self.assertEqual(keys, "")
+        self.assertIsNone(record)
+
+    def test_own_device_link_is_never_turned_into_a_fleet_link(self):
+        r = call({"op": "link", "device": "studio", "addr": "me@studio.example"})
+        self.assertTrue(r.get("ok"), r)
+        card = signed_card(key=self.MALLORY, fleet="studio", user="studio",
+                           addr="mallory@evil.example")
+        rc, out, keys, record = self.accept("studio", card)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("already a device link", out)
+        self.assertEqual(keys, "")
+        self.assertEqual(record.get("kind"), "device", record)
+        self.assertEqual(record.get("addr"), "me@studio.example", record)
+
+    def test_own_names_are_refused(self):
+        for name, why in (("alpha", "one of your device names"), ("me", "YOUR OWN")):
+            rc, out, keys, record = self.accept(name, signed_card(fleet=name, user=name))
+            self.assertEqual(rc, 1, (name, out))
+            self.assertIn(why, out, (name, out))
+            self.assertEqual(keys, "", (name, out))
+            self.assertIsNone(record, (name, out))
+
+    def test_a_different_key_never_silently_rekeys_a_peer(self):
+        home = T / "home-rekey"
+        rc, out, keys, record = self.accept("bob", signed_card(fleet="bob", user="bob"),
+                                            home=home)
+        self.assertEqual(rc, 0, out)
+        bob_fp = record.get("key_fp")
+        evil = signed_card(key=self.MALLORY, fleet="bob", user="bob",
+                           addr="mallory@evil.example")
+        rc, out, keys2, record = self.accept("bob", evil, home=home)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("already bound to a different key", out)
+        self.assertEqual(keys2, keys)
+        self.assertEqual(record.get("key_fp"), bob_fp)
+        self.assertEqual(record.get("addr"), "peer@peerbox.example")
+        # The documented ceremony still works: revoke, then accept the new key.
+        rc, out, _, _ = self.run_verb("bob", [com8._cli_federate, "revoke", "bob"], home)
+        self.assertEqual(rc, 0, out)
+        rc, out, keys3, record = self.accept("bob", evil, home=home)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(record.get("addr"), "mallory@evil.example")
+        self.assertNotIn(PUB.split()[1], keys3)
+
+    def test_accepting_the_same_card_again_is_a_re_verify(self):
+        home = T / "home-again"
+        card = signed_card(fleet="carol", user="carol")
+        for expect in ("(fleet link)", "re-verified"):
+            rc, out, keys, record = self.accept("carol", card, home=home)
+            self.assertEqual(rc, 0, out)
+            self.assertIn(expect, out)
+        self.assertEqual(keys.count("com8-fleet:carol"), 1)
 
 
 def tearDownModule():
