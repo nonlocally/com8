@@ -284,12 +284,12 @@ test("the MCP launchers name a missing node and say how to get it", () => {
 const ORIGINAL = { permissions: { allow: ["Read(/fixture)"] }, enabledPlugins: { "other@fixture": true } };
 const canonicalJson = (value) => JSON.stringify(value, null, 2) + "\n";
 // A dotfiles folder in the case's home, and ~/.claude/settings.json linked to its file by a relative link.
-function dotfiles(box, { mode = 0o644 } = {}) {
-  const folder = path.join(box.home, "dotfiles/claude"), target = path.join(folder, "settings.json");
+function dotfiles(box, { mode = 0o644, dir = "dotfiles" } = {}) {
+  const folder = path.join(box.home, dir, "claude"), target = path.join(folder, "settings.json");
   fs.mkdirSync(folder, { recursive: true });
   fs.writeFileSync(target, canonicalJson(ORIGINAL), { mode });
   fs.chmodSync(target, mode);
-  const text = "../dotfiles/claude/settings.json";
+  const text = `../${dir}/claude/settings.json`;
   fs.symlinkSync(text, box.settings);
   return { folder, target, text };
 }
@@ -369,14 +369,20 @@ test("a failed activation restores the linked file and keeps the link", () => {
   assert.deepEqual({ permissions: after.permissions, enabledPlugins: after.enabledPlugins }, ORIGINAL, "the failed setup changed other settings");
 });
 
-test("setup says so when a client CLI replaces the link with a file", () => {
+test("setup says so when a client CLI replaces the link with a file, and how to put the link back", () => {
   const box = sandbox();
-  const { target } = dotfiles(box);
+  const { target, text } = dotfiles(box, { dir: "dot files" });
   fs.writeFileSync(path.join(box.home, "claude-replaces-link"), "fixture");
   const { stdout } = box.run(["setup", "--claude"]);
   assert(stdout.includes(`warning: ${box.settings} was a symlink to ${target}, and a client CLI replaced it with a regular file`), stdout);
   assert(!fs.lstatSync(box.settings).isSymbolicLink(), "the fixture client did not replace the link");
-  assert(stdout.includes(`ln -sf ${target} ${box.settings}`), stdout);
+  // The command is quoted for the shell and restores the link's own (relative) text: run it as printed.
+  const command = stdout.match(/To keep the link, run: (.*)$/m)?.[1];
+  assert(command?.includes(`ln -sfn -- '${text}' '${box.settings}'`), stdout);
+  const restore = spawnSync("/bin/sh", ["-c", command], { env: box.env, encoding: "utf8" });
+  assert.equal(restore.status, 0, restore.stderr);
+  assert(isLinkTo(box.settings, text), "the printed command did not restore the link with its own text");
+  assert.equal(json(target).enabledPlugins["communicate@communicate"], true, "the printed command lost the client's changes");
 });
 
 for (const [name, prepare, reason] of [

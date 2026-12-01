@@ -134,7 +134,10 @@ export function watchLink(file) {
     try { after = fs.readlinkSync(file); } catch { /* replaced or removed */ }
     if (after === before) return null;
     const target = path.resolve(path.dirname(file), before);
+    // Quoted for the shell, and the link gets back its own text (a relative link stays relative).
+    const quote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+    const keep = after === null ? `cp -- ${quote(file)} ${quote(target)} && ` : "";
     return `warning: ${file} was a symlink to ${target}, and a client CLI ${after === null ? "replaced it with a regular file" : `pointed it at ${after}`} ` +
-      `during this run. ${target} no longer receives its changes. To keep the link, copy ${file} over ${target}, then run: ln -sf ${target} ${file}`;
+      `during this run. ${target} no longer receives its changes. To keep the link, run: ${keep}ln -sfn -- ${quote(before)} ${quote(file)}`;
   };
 }
