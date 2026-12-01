@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Real isolated daemon startup/shutdown barriers; no operator services."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -9,10 +11,13 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from com8_fixture_lifecycle import _alive as alive, lifecycle
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+import com8  # noqa: E402  (the stop wait is driven in process by StopPathsTest)
 
 
 class LifecycleTest(unittest.TestCase):
@@ -278,6 +283,121 @@ else:
         self.assertTrue((self.root / "entered-stop").exists())
         (self.root / "release-stop").touch()
         self.wait_for(lambda: not (self.state / "daemon.pid").exists(), "owned daemon did not exit")
+
+
+class StopPathsTest(unittest.TestCase):
+    """The wait of `com8 stop` against real processes, with the control socket
+    replaced: the reply to stop and whether the socket answers are set here."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="com8-stop-", dir="/tmp")
+        self.root = Path(self.temp.name)
+        (self.root / "state/com8").mkdir(parents=True)
+        self.env = mock.patch.dict(os.environ, {
+            "HOME": str(self.root / "home"), "COMM_STATE": str(self.root / "state"),
+            "CLAUDE_CONFIG_DIR": str(self.root / "home/.claude"), "CODEX_HOME": str(self.root / "home/.codex"),
+            "COMMUNICATE_DATA": str(self.root / "home/data"), "COM8_SOCK_DIR": str(self.root / "socks"),
+            "COM8_SESSIONS_DIR": str(self.root / "sessions")})
+        self.env.start()
+        self.children = []
+
+    def tearDown(self):
+        self.env.stop()
+        for child in self.children:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+        self.temp.cleanup()
+
+    def child(self, *argv):
+        child = subprocess.Popen([sys.executable, "-c", *argv])
+        self.children.append(child)
+        return child
+
+    def stop(self, reply, answers, args=("--timeout", "5")):
+        out, err = io.StringIO(), io.StringIO()
+        started = time.monotonic()
+        with mock.patch.object(com8, "_call", return_value=reply), \
+                mock.patch.object(com8, "probe", return_value="live" if answers else "dead"), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = com8._cli_stop(list(args))
+        return code, out.getvalue(), err.getvalue(), time.monotonic() - started
+
+    def zombie(self, child):
+        # Exited and not reaped: this process never waits on it before the check.
+        deadline = time.monotonic() + 10
+        while not subprocess.run(["ps", "-o", "stat=", "-p", str(child.pid)], capture_output=True,
+                                 text=True).stdout.strip().startswith("Z"):
+            self.assertLess(time.monotonic(), deadline, "the child did not exit")
+            time.sleep(0.02)
+
+    def test_another_daemon_answers_once_the_stopped_one_has_exited(self):
+        daemon = self.child("import time; time.sleep(0.4)", "com8-fixture-daemon")
+        code, out, err, took = self.stop({"ok": True, "pid": daemon.pid}, answers=True)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("stopped (pid %d); another com8 daemon now answers at " % daemon.pid, out)
+        self.assertLess(took, 4)
+
+    def test_a_pid_that_runs_something_else_is_not_waited_on(self):
+        other = self.child("import time; time.sleep(30)")
+        code, out, err, took = self.stop({"ok": True, "pid": other.pid}, answers=False)
+        self.assertEqual((code, out), (0, "stopped\n"), err)
+        self.assertLess(took, 2)
+        self.assertIsNone(other.poll(), "the other process was signalled")
+
+    def test_a_daemon_that_exits_as_a_zombie_counts_as_exited(self):
+        # It exits while stop waits, and this process, its parent, does not reap it.
+        daemon = self.child("import time; time.sleep(0.4)", "com8-fixture-daemon")
+        code, out, err, took = self.stop({"ok": True, "pid": daemon.pid}, answers=False)
+        self.assertEqual((code, out), (0, "stopped\n"), err)
+        self.assertLess(took, 4)
+        self.zombie(daemon)
+
+    def test_a_zombie_by_the_time_of_the_reply_counts_as_exited(self):
+        daemon = self.child("pass", "com8-fixture-daemon")
+        self.zombie(daemon)
+        code, out, err, took = self.stop({"ok": True, "pid": daemon.pid}, answers=False)
+        self.assertEqual((code, out), (0, "stopped\n"), err)
+        self.assertLess(took, 2)
+
+    def test_a_later_process_given_the_daemons_pid_is_not_the_daemon(self):
+        # The daemon's pid now names a later process with "com8" in its command: its start differs.
+        daemon = self.child("import time; time.sleep(30)", "com8-fixture-daemon")
+        first = com8._process_identity(daemon.pid)
+        self.assertTrue(first and "com8-fixture-daemon" in first[2], first)
+        later = (first[0] + " later", first[1], "python3 com8-reused-pid")
+        calls = []
+        def identity(pid):
+            calls.append(pid)
+            return first if len(calls) == 1 else later
+        with mock.patch.object(com8, "_process_identity", side_effect=identity):
+            code, out, err, took = self.stop({"ok": True, "pid": daemon.pid}, answers=False)
+        self.assertEqual((code, out), (0, "stopped\n"), err)
+        self.assertLess(took, 2)
+        self.assertIsNone(daemon.poll(), "the process was signalled")
+
+    def test_the_same_process_is_waited_on_to_the_bound(self):
+        daemon = self.child("import time; time.sleep(30)", "com8-fixture-daemon")
+        code, out, err, took = self.stop({"ok": True, "pid": daemon.pid}, answers=True, args=("--timeout", "1"))
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("the daemon (pid %d) was asked to stop and has not exited after 1s" % daemon.pid, err)
+        self.assertGreaterEqual(took, 1)
+        self.assertIsNone(daemon.poll(), "the daemon was signalled")
+
+    def test_process_identity_reads_this_system(self):
+        daemon = self.child("import time; time.sleep(30)", "com8-fixture-daemon")
+        ident = com8._process_identity(daemon.pid)
+        self.assertTrue(ident, ident)
+        self.assertEqual(ident[1], os.getuid())
+        self.assertIn("com8-fixture-daemon", ident[2])
+        # The start tells processes apart; the command can change (an interpreter that execs itself).
+        self.assertEqual(com8._process_identity(daemon.pid)[:2], ident[:2], "one process gave two starts")
+        self.assertNotEqual(com8._process_identity(1)[0], ident[0], "two processes gave one start")
+        exited = self.child("pass", "com8-fixture-daemon")
+        self.zombie(exited)
+        self.assertIsNone(com8._process_identity(exited.pid), "a zombie was taken for a running process")
+        exited.wait()
+        self.assertIsNone(com8._process_identity(exited.pid))
 
 
 if __name__ == "__main__":

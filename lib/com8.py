@@ -379,7 +379,7 @@ class Com8:
         """Is this pid actually a com8 daemon of ours? Pids get reused —
         especially across reboots — so a live pid alone proves nothing."""
         try:
-            out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
+            out = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)],
                                  capture_output=True, text=True, timeout=5)
             return "com8" in (out.stdout or "")
         except Exception:
@@ -5410,30 +5410,61 @@ def _call(req, timeout=10.0):
 STOP_WAIT_S = 20.0   # how long `com8 stop` waits for the daemon to exit
 
 
-def _com8_running(pid):
-    """Is this pid still a running com8 process? An exited one that is not yet
-    reaped (a zombie) holds no socket or lock, and a pid that now belongs to
-    another user or another program is not the daemon any more."""
+def _process_identity(pid):
+    """What tells this pid's process from any later one given the same pid,
+    while it runs: (start, uid, command). None once it has exited, a zombie
+    included (an exited process not yet reaped holds no socket or lock);
+    False when it cannot be read here."""
+    if os.path.exists("/proc/self/stat"):
+        # Linux: the kernel's own record. starttime is field 22, counted in
+        # clock ticks after boot; the command name before it may hold spaces.
+        try:
+            with open("/proc/%d/stat" % pid, "rb") as f:
+                fields = f.read().rsplit(b")", 1)[1].split()
+            if fields[0] == b"Z":
+                return None
+            uid = os.stat("/proc/%d" % pid).st_uid
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                command = f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+            return (fields[19].decode(), uid, command)
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        except (OSError, IndexError):
+            return False
+    # Elsewhere ps: -ww so that no command is cut short, C locale for one
+    # start format ("Tue Dec  1 05:45:36 2026", five words).
     try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    try:
-        out = subprocess.run(["ps", "-o", "stat=,command=", "-p", str(pid)],
-                             capture_output=True, text=True, timeout=5)
+        out = subprocess.run(["ps", "-ww", "-o", "stat=,uid=,lstart=,command=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=5,
+                             env=dict(os.environ, LC_ALL="C"))
     except (OSError, subprocess.SubprocessError):
-        return True   # cannot tell: keep waiting, within the bound
-    fields = out.stdout.strip().split(None, 1)
-    if out.returncode != 0 or len(fields) < 2:
         return False
-    return not fields[0].startswith("Z") and "com8" in fields[1]
+    fields = out.stdout.split(None, 7)
+    if out.returncode != 0 or not fields:
+        return None
+    if len(fields) < 7 or not fields[1].isdigit():
+        return False
+    if fields[0].startswith("Z"):
+        return None
+    return (" ".join(fields[2:7]), int(fields[1]), fields[7].strip() if len(fields) > 7 else "")
+
+
+def _daemon_identity(pid):
+    """The identity of this pid's process if it is a com8 process of this
+    user, else None: that start, with the pid, is what is waited on."""
+    ident = _process_identity(pid) if pid else None
+    if ident and ident[1] == os.getuid() and "com8" in ident[2]:
+        return ident
+    return None
 
 
 def _cli_stop(args):
     """Ask the daemon to stop, then wait until its process has exited and its
     control socket no longer answers, so an immediate start, or a restart by
-    an upgrade, finds nothing left of it. The wait is bounded; the daemon is
-    never signalled from here."""
+    an upgrade, finds nothing left of it. The process is named by its pid and
+    its start, read while it was known to be the daemon, so a later process
+    given the same pid is not taken for it. The wait is bounded; the daemon
+    is never signalled from here."""
     usage = "usage: communicate com8 stop [--timeout SEC]\n"
     wait_s = STOP_WAIT_S
     if args:
@@ -5449,41 +5480,59 @@ def _cli_stop(args):
     root = state_root()
     sock = os.path.join(root, "com8.sock")
     # A daemon from before the stop reply carried its pid is named by its pid
-    # file, which it removes while it shuts down: read it first.
+    # file, which it removes while it shuts down: read it, and who runs at
+    # that pid, first.
     try:
         with open(os.path.join(root, "daemon.pid")) as f:
             filed = int(f.read().strip())
     except (OSError, ValueError):
         filed = None
+    if filed is not None and filed <= 1:
+        filed = None
+    filed_ident = _daemon_identity(filed)
     r = _call({"op": "stop"})
     if not r.get("ok"):
         print(json.dumps(r))
         return 1
-    pid = r.get("pid") if type(r.get("pid")) is int else filed
-    if pid is not None and pid <= 1:
-        pid = None
+    reply_pid = r.get("pid") if type(r.get("pid")) is int and r.get("pid") > 1 else None
+    exited = False
+    if reply_pid is None:
+        pid, ident = filed, filed_ident
+    else:
+        # The daemon answers before it shuts down, so it still runs here. For
+        # its pid file's pid, the identity read before the stop is kept: by
+        # now that pid could name another process.
+        pid = reply_pid
+        ident = filed_ident if reply_pid == filed and filed_ident else _daemon_identity(reply_pid)
+        exited = ident is None and _process_identity(reply_pid) is None
     lock = os.path.join(root, "daemon.lock")
     deadline = time.monotonic() + wait_s
     while True:
-        # Without a pid, the lock is the last thing the daemon releases.
-        gone = not _com8_running(pid) if pid else not os.path.isdir(lock)
+        if exited:
+            gone = True
+        elif ident:
+            now = _process_identity(pid)
+            gone = now is None or (now is not False and now[0] != ident[0])
+        else:
+            # Nothing names its process: the lock is the last thing it releases.
+            gone = not os.path.isdir(lock)
         if gone:
             if probe(sock) != "live":
                 print("stopped")
                 return 0
-            if pid:
+            if ident or exited:
                 # The process that was asked has exited, so another one answers.
-                print("stopped (pid %d); another com8 daemon now answers at %s, "
-                      "perhaps restarted by a service manager" % (pid, sock))
+                print("stopped%s; another com8 daemon now answers at %s, "
+                      "perhaps restarted by a service manager" % (" (pid %d)" % pid if pid else "", sock))
                 return 0
         if time.monotonic() >= deadline:
-            what = ("the daemon (pid %d)" % pid) if pid else ("the daemon holding %s" % lock)
+            what = ("the daemon (pid %d)" % pid) if ident else ("the daemon holding %s" % lock)
             sys.stderr.write(
                 "com8 stop: %s was asked to stop and has not exited after %gs; "
                 "nothing was signalled. Its log: %s. A new daemon cannot start "
                 "until it has exited.\n" % (what, wait_s, os.path.join(root, "daemon.log")))
             return 1
-        time.sleep(0.05)
+        time.sleep(0.1)
 
 
 def _human_status(st):
