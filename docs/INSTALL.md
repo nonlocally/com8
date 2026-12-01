@@ -397,8 +397,10 @@ Rules that hold throughout:
   `doctor`, `uninstall` and `rollback` are run by the active release, which wrote
   the state they act on. Launchers from before 0.7.1 have no such check: an older
   Homebrew or archive `com8` that comes first on PATH runs its own setup and can
-  put its release back. `com8 doctor` and `com8 setup` report such a launcher;
-  see [An older com8 first on PATH](#an-older-com8-first-on-path).
+  put its release back, and plain `com8 doctor` runs that copy's own doctor. The
+  active release's doctor, run by its full path
+  (`~/.local/share/communicate/bin/com8 doctor`), and its setup report such a
+  launcher; see [An older com8 first on PATH](#an-older-com8-first-on-path).
 - An interrupted run leaves `~/.local/share/communicate/install.lock` with the
   owner's PID and start time. `doctor` shows it. After confirming that process is
   gone, rename that exact directory out of the way and retry; COM8 never removes
@@ -440,27 +442,6 @@ and `~/.config/`. Before running `com8 setup --service`:
   you install the new service.
 - Delete planted session files that the stopped daemon left in
   `~/.claude/sessions`; 0.6.0 would otherwise treat them as real sessions.
-
-### Leftovers from HOMI
-
-`com8 doctor` lists what the HOMI-named releases may have left, each with the
-step that removes it, and `setup` says how many it found. COM8 never removes
-them itself:
-
-- `HOMI command`: a `homi` command, or a `communicate` or `com8` shim that runs
-  HOMI, in a PATH directory, `~/.local/bin` or COM8's `bin`. A HOMI shim in a
-  directory that comes first on PATH, such as `~/.local/bin`, runs instead of
-  COM8's `communicate`. Remove it with `rm` once nothing uses it.
-- `HOMI service`: `~/Library/LaunchAgents/com.communicate.homi*.plist` or
-  `~/.config/systemd/user/communicate-homi*.service`. One with `RunAtLoad` or
-  `KeepAlive` starts the HOMI daemon at the next login. Stop and remove it with
-  `launchctl bootout gui/$(id -u)/LABEL` and `rm`, or with `systemctl --user
-  disable --now UNIT`, `rm` and `systemctl --user daemon-reload`.
-- `HOMI state`: `~/.local/state/communicate/homi` holds HOMI identities and
-  saved messages, which COM8 does not read. Keep it while you need them, then
-  move it out of the way.
-- `HOMI payload`: `~/.local/share/homi`, an early HOMI daemon's code. Remove it
-  after its service and commands are gone.
 - Re-create saved model connections with `com8 model add` (or
   `com8 setup --model`). They now live in `~/.config/com8/models` with the
   ownership marker `com8-model-connection-v1`, so connections saved by the
@@ -482,6 +463,28 @@ Invite codes and signed cards issued by the previous release are rejected;
 re-issue them after the upgrade. `authorized_keys` lines appended by the
 previous release are not recognised by `federate accept` or `federate revoke`;
 remove them by hand before accepting the same peer again.
+
+### Leftovers from HOMI
+
+The active release's `doctor` lists what the HOMI-named releases may have left,
+each with the step that removes it, and its `setup` says how many it found.
+COM8 never removes them itself:
+
+- `HOMI command`: a `homi` command, or a `communicate` or `com8` shim that runs
+  HOMI, in a PATH directory, `~/.local/bin` or COM8's `bin`. A HOMI shim in a
+  directory that comes first on PATH, such as `~/.local/bin`, runs instead of
+  COM8's `communicate`. Remove it with `rm` once nothing uses it. A link in
+  COM8's `bin` that an earlier setup recorded is also removed by `com8 uninstall`.
+- `HOMI service`: `~/Library/LaunchAgents/com.communicate.homi*.plist` or
+  `~/.config/systemd/user/communicate-homi*.service`. One with `RunAtLoad` or
+  `KeepAlive` starts the HOMI daemon at the next login. Stop and remove it with
+  `launchctl bootout "gui/$(id -u)/"LABEL` and `rm`, or with `systemctl --user
+  disable --now UNIT`, `rm` and `systemctl --user daemon-reload`.
+- `HOMI state`: `~/.local/state/communicate/homi` holds HOMI identities and
+  saved messages, which COM8 does not read. Keep it while you need them, then
+  move it out of the way.
+- `HOMI payload`: `~/.local/share/homi`, an early HOMI daemon's code. Remove it
+  after its service and commands are gone.
 
 ## Private configuration
 
@@ -540,10 +543,19 @@ removes only what is still exactly what it wrote. See [PROFILES.md](PROFILES.md)
 
 ### An older com8 first on PATH
 
-`doctor` shows `com8 on PATH release` and `com8 on PATH warning` when the first
-`com8` on PATH is another copy, such as a Homebrew keg or an archive. It reads
-that copy's version from the package files beside it and never runs it. When the
-copy is older than the active release, until it is upgraded or removed from
+When an older copy comes first on PATH, plain `com8 doctor` runs that copy's
+doctor, which knows none of this. Run the active release's doctor by its full
+path to see it:
+
+```sh
+~/.local/share/communicate/bin/com8 doctor
+```
+
+It shows `com8 on PATH release` when the first `com8` on PATH is another copy,
+such as a Homebrew keg or an archive (and `communicate on PATH release` for
+`communicate`). It reads that copy's version from the package files beside it
+and never runs it. `com8 on PATH warning` follows unless the copy is newer than
+the active release, or the same version and your own. Until that copy is upgraded or removed from
 PATH, run `setup`, `update`, `uninstall`, `rollback` and `doctor` by the full
 path of the active release's launcher, which the warning prints (normally
 `~/.local/share/communicate/bin/com8`). A copy that belongs to another account,
@@ -551,8 +563,9 @@ such as that account's Homebrew, can only be upgraded or removed by that account
 To make COM8's own launcher the first, add the line that `com8 on PATH fix`
 prints to your shell startup file, or create the link that `com8 on PATH link`
 offers in a directory of your own that comes earlier on PATH. COM8 makes neither
-change itself: setup does not change your shell or its PATH. `setup` prints the
-same findings when it finishes, and `communicate` gets the same check.
+change itself: setup does not change your shell or its PATH. The active
+release's `setup` prints the same findings for `com8` (not `communicate`) when
+it finishes.
 
 `com8 version` prints the active release first, since everyday commands run it.
 When the launcher you ran belongs to another copy (an archive before its setup,
