@@ -771,3 +771,38 @@ test("M7: client and service flags pass through unchanged and none are added", {
     assert.deepEqual(w.calls().at(-1).args, [...flags, "--dry-run"]);
   }
 });
+
+test("N5: links in a release survive setup and the removal of the folder it came from", { timeout: 120000 }, async (t) => {
+  // com8 upgrade deletes the extracted archive right after its update; the installed copy must not point into it.
+  const w = world(t);
+  const data = path.join(w.root, "fresh-data");
+  const source = path.join(w.root, "extracted/com8-9.3.0");
+  fs.cpSync(path.join(pkg, "src"), path.join(source, "src"), { recursive: true });
+  fs.writeFileSync(path.join(source, "package.json"), JSON.stringify({ name: "@aadarwal/communicate", version: "9.3.0",
+    type: "module", dependencies: { "fixture-dep": "1.0.0" } }));
+  fs.writeFileSync(path.join(source, "LICENSE"), "MIT fixture\n");
+  fs.mkdirSync(path.join(source, "vendor/fixture"), { recursive: true });
+  fs.writeFileSync(path.join(source, "vendor/release.json"), JSON.stringify({ schema: 1, version: "9.3.0", files: {}, packageFiles: {} }));
+  fs.writeFileSync(path.join(source, "vendor/fixture/target.txt"), "linked\n");
+  fs.symlinkSync("target.txt", path.join(source, "vendor/fixture/link.txt"));
+  fs.symlinkSync("../release.json", path.join(source, "vendor/fixture/manifest.json"));
+  // A dependency with its own relative link: copied by copyRuntimeDependencies.
+  const dep = path.join(source, "node_modules/fixture-dep");
+  fs.mkdirSync(dep, { recursive: true });
+  fs.writeFileSync(path.join(dep, "package.json"), JSON.stringify({ name: "fixture-dep", version: "1.0.0" }));
+  fs.writeFileSync(path.join(dep, "index.js"), "export default 1;\n");
+  fs.symlinkSync("index.js", path.join(dep, "alias.js"));
+  const env = { ...w.env, COMMUNICATE_DATA: data };
+  const setup = spawnSync(process.execPath, [path.join(source, "src/com8.mjs"), "setup", "--no-clients"], { env, encoding: "utf8" });
+  assert.equal(setup.status, 0, setup.stdout + setup.stderr);
+  const installed = fs.realpathSync(path.join(data, "current"));
+  assert.match(path.basename(installed), /^9\.3\.0-/);
+  fs.rmSync(path.join(w.root, "extracted"), { recursive: true });
+  assert.equal(fs.readlinkSync(path.join(installed, "vendor/fixture/link.txt")), "target.txt");
+  assert.equal(fs.readlinkSync(path.join(installed, "vendor/fixture/manifest.json")), "../release.json");
+  assert.equal(fs.readFileSync(path.join(installed, "vendor/fixture/link.txt"), "utf8"), "linked\n");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(installed, "vendor/fixture/manifest.json"), "utf8")).version, "9.3.0");
+  const alias = path.join(installed, "node_modules/fixture-dep/alias.js");
+  assert.equal(fs.readFileSync(alias, "utf8"), "export default 1;\n");
+  assert.equal(w.lookups(), "");
+});
