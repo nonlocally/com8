@@ -159,6 +159,17 @@ registers its session. See [Work with agents on other computers](docs/HOSTED.md)
 and [Your other devices](docs/BUSES.md#your-other-devices).
 `com8 bus dashboard --open` shows a bus's agents and the traffic between them.
 
+## Trust boundary
+
+Any process running as your user can drive the COM8 daemon through its control
+socket: claim or release any name, send under any sender name, and start or
+type commands in terminal seats, which run outside any sandbox. Never give a
+sandboxed or untrusted agent access to that socket or to COM8's state folder
+(by default `~/.local/state/communicate/`, which holds the socket). Message
+permission and terminal control are separate permissions (a bus invitation
+does not grant seat control), but the control socket is not divided per
+identity.
+
 ## Documentation
 
 - [Quickstart](docs/QUICKSTART.md): install, sign in, first tasks.
