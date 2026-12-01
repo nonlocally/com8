@@ -119,7 +119,12 @@ async function withFixture(domains, body) {
       const log = console.log; console.log = () => {};
       try { return await fn(); } finally { console.log = log; }
     };
-    await body({ temp, home, data, state, one, two, point, read, write, label, callLog, mutations, quiet,
+    // What a step prints, and its result.
+    const said = async (fn) => {
+      const log = console.log, lines = []; console.log = (...args) => lines.push(args.join(" "));
+      try { return { value: await fn(), text: lines.join("\n") }; } finally { console.log = log; }
+    };
+    await body({ temp, home, data, state, one, two, point, read, write, label, callLog, mutations, quiet, said,
       launchctl: (...args) => spawnSync(path.join(bin, "launchctl"), args, { encoding: "utf8", env: process.env }) });
   } finally {
     if (server) await new Promise((resolve) => server.close(resolve));
@@ -285,5 +290,52 @@ test("com8 setup --service with no launchd domain: a plain error naming com8 sta
     assert.doesNotMatch(r.stderr, /Activation failed|previous payload restored/, "nothing was activated, so nothing was restored");
     assert.deepEqual(fs.readdirSync(f.data).filter((name) => name !== "install.lock"), [], "setup staged a release it could not serve");
     assert.deepEqual(f.mutations(), []);
+  });
+});
+
+test("a saved service PATH is checked again every time: setup and doctor name another account's folder, and --service-new-path replaces it", async () => {
+  await withFixture({ gui: true, user: true }, async (f) => {
+    const installed = await f.quiet(() => installService());
+    // A folder other accounts can write, in the saved PATH (an earlier release's, or one saved before it changed hands).
+    const open = path.join(f.temp, "open"); fs.mkdirSync(open); fs.chmodSync(open, 0o777);
+    const tainted = { ...installed, environment: { ...installed.environment, PATH: open + path.delimiter + installed.environment.PATH } };
+    const replaced = await f.said(() => installService(false, () => {}, tainted));
+    assert.match(replaced.text, new RegExp(`saved for this service names ${open}: .*other accounts can change it.*--service-new-path`));
+    assert.equal(replaced.value.environment.PATH, tainted.environment.PATH, "the saved PATH was not kept as it was");
+    // Unchanged: nothing restarts, and it is still named.
+    const unchanged = await f.said(() => installService(false, () => {}, replaced.value));
+    assert.equal(unchanged.value, replaced.value);
+    assert.match(unchanged.text, new RegExp(`names ${open}`));
+    assert.match(lifecycle.servicePathReport(replaced.value), new RegExp(`^names ${open} .*--service-new-path`));
+    // The supported way to take the newly composed PATH, without uninstalling.
+    const renewed = await f.said(() => installService(false, () => {}, replaced.value, { newPath: true }));
+    assert(!renewed.value.environment.PATH.split(path.delimiter).includes(open));
+    assert.doesNotMatch(renewed.text, /saved for this service names/);
+    assert.equal(lifecycle.servicePathReport(renewed.value), "no folder that another account could change");
+  });
+});
+
+test("com8 setup --service-new-path is accepted and composes a new PATH; without it the dry run names the saved folder", {
+  skip: !fs.existsSync(new URL("../vendor/release.json", import.meta.url)) && "needs the built package (npm run vendor), as CI builds it",
+}, async () => {
+  const cli = new URL("../src/com8.mjs", import.meta.url).pathname;
+  await withFixture({ gui: true, user: true }, async (f) => {
+    const installed = await f.quiet(() => installService());
+    const open = path.join(f.temp, "open"); fs.mkdirSync(open); fs.chmodSync(open, 0o777);
+    const record = { ...installed, environment: { ...installed.environment, PATH: open + path.delimiter + installed.environment.PATH } };
+    fs.writeFileSync(path.join(f.data, "install.json"), JSON.stringify({ schema: 1, releases: [], clients: {}, links: {}, service: record }));
+    const before = f.mutations().length;
+    const env = { ...process.env, CLAUDE_CONFIG_DIR: path.join(f.home, ".claude"), CODEX_HOME: path.join(f.home, ".codex"), XDG_CONFIG_HOME: path.join(f.home, ".config") };
+    for (const key of ["CLAUDE_CODE_MESSAGING_SOCKET", "CODEX_THREAD_ID", "COM8_SOCK", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR"]) delete env[key];
+    const dry = (...flags) => spawnSync(process.execPath, [cli, "setup", "--dry-run", "--no-clients", ...flags], { env, encoding: "utf8", timeout: 60000 });
+    const kept = dry();
+    assert.equal(kept.status, 0, kept.stderr);
+    assert.match(kept.stdout, new RegExp(`saved for this service names ${open}`));
+    const renewed = dry("--service-new-path");
+    assert.equal(renewed.status, 0, renewed.stderr);
+    const receipt = JSON.parse(renewed.stdout.match(/would verify\/update service (\{.*\})/)[1]);
+    assert(!receipt.environment.PATH.split(path.delimiter).includes(open));
+    assert.notEqual(dry("--service-new-path", "--no-service").status, 0);
+    assert.equal(f.mutations().length, before, "a dry run changed launchd");
   });
 });

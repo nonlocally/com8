@@ -116,6 +116,7 @@ downloads. `update` remains the explicit release activation command.
 | `--service` | Also install the per-user daemon service (launchd or systemd `--user`). |
 | `--no-service` | Leave an existing managed service untouched during an update. |
 | `--service-inherit=NAME` | Add an allowed variable to the service environment, such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Repeat for each variable. |
+| `--service-new-path` | Compose the service PATH again from where setup finds the programs now, instead of reusing the saved one. Implies `--service`. |
 | `--dry-run` | Print the selected setup/dependency plan and change nothing. Use `com8 profile preview` for the exact profile paths and conflicts. |
 
 ### Choosing a model
@@ -365,8 +366,8 @@ manager's shims or wrappers. They keep the order they have on your PATH, so the
 service finds each program where setup found it. A Python named by
 `COM8_PYTHON` outside your PATH comes after them. Then come the shared package
 folders (`/opt/homebrew/bin` and `/usr/local/bin` on macOS, `/usr/local/bin` on
-Linux), and last whichever of `/usr/bin:/bin:/usr/sbin:/sbin` are not already
-named.
+Linux) that exist when setup runs, and last whichever of
+`/usr/bin:/bin:/usr/sbin:/sbin` are not already named.
 
 Setup leaves out, and names, any folder or program that another account could
 change. That is one that belongs to another account, sits inside a folder that
@@ -383,7 +384,10 @@ folder still stays off the service PATH.
 Use `--service-inherit=PATH` to give the service your current PATH instead. The
 first installation saves the PATH, and later setups reuse it, so an unchanged
 service is not rewritten. A service installed by an earlier release keeps the
-PATH it saved.
+PATH it saved. Every setup and `com8 doctor` check each folder of the saved
+PATH again, including one that did not exist when it was saved, and name any
+folder that another account could change. To replace a saved PATH with a newly
+composed one without uninstalling, run `com8 setup --service --service-new-path`.
 
 An installation in an isolated home gets a scoped service name, so a
 qualification install can never replace your real service. A previous

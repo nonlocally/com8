@@ -218,7 +218,7 @@ function candidates(name, searchPath, check) {
 // each program where setup found it and no folder shadows a later one. A folder
 // that holds a program (of those above) another account could change is left
 // out entirely, so no copy of it can come first.
-export function servicePathEntries(py, { platform = process.platform, searchPath = pathEntries(), check = untrustedPath } = {}) {
+export function servicePathEntries(py, { platform = process.platform, searchPath = pathEntries(), check = untrustedPath, shared = SHARED_BIN[platform] || [] } = {}) {
   const dropped = new Map();
   const drop = (dir, problem, tool) => dropped.set(dir, { dir, problem: dropped.get(dir)?.problem || problem, tools: [...new Set([...(dropped.get(dir)?.tools || []), tool])] });
   const found = Object.fromEntries([...SERVICE_TOOLS, "python3"].map((tool) => [tool, candidates(tool, searchPath, check)]));
@@ -233,20 +233,42 @@ export function servicePathEntries(py, { platform = process.platform, searchPath
   // A Python named outside PATH comes after every folder setup found on it.
   if (!dropped.has(pyDir) && !kept.has(pyDir)) kept.set(pyDir, searchPath.indexOf(pyDir) === -1 ? searchPath.length : searchPath.indexOf(pyDir));
   const entries = [...kept].sort((a, b) => a[1] - b[1]).map(([dir]) => dir);
-  for (const dir of SHARED_BIN[platform] || []) {
-    if (entries.includes(dir) || dropped.has(dir)) continue;
+  // Only shared folders that exist now: a missing one passes the account check
+  // (nothing runs from it) and could later be created by another account.
+  for (const dir of shared) {
+    if (entries.includes(dir) || dropped.has(dir) || !fs.existsSync(dir)) continue;
     const problem = check(dir);
     if (problem) drop(dir, problem, null); else entries.push(dir);
   }
   return { entries: [...new Set([...entries, ...SYSTEM_BIN])], dropped: [...dropped.values()].map((entry) => ({ ...entry, tools: entry.tools.filter(Boolean) })) };
 }
-// What the service PATH left out, for setup to say. Nothing when the PATH came
-// from a saved record or --service-inherit and already names the directory.
-function servicePathNotes(py, definition) {
+// What setup says about the service PATH. A composed PATH names what it left
+// out. A saved or inherited PATH is kept as it is, so its bytes do not change,
+// but every folder in it is checked again each time, including a shared folder
+// that did not exist when it was saved, and each one another account could
+// change is named.
+const NEW_PATH_HINT = "run com8 setup --service --service-new-path to compose a new PATH from where setup finds the programs now";
+function servicePathNotes(py, definition, source = "composed") {
   const named = definition.environment.PATH.split(path.delimiter);
-  return servicePathEntries(py, { platform: definition.platform }).dropped.filter(({ dir }) => !named.includes(dir)).map(({ dir, problem, tools }) =>
+  const notes = servicePathEntries(py, { platform: definition.platform }).dropped.filter(({ dir }) => !named.includes(dir)).map(({ dir, problem, tools }) =>
     `service PATH leaves out ${dir}${tools.length ? ` (${tools.join(", ")} there)` : ""}: ${problem.path} ${problem.why}. ` +
     "Install your own copy, or pass --service-inherit=PATH to give the service this shell's PATH.");
+  for (const { dir, problem } of servicePathProblems(definition.environment.PATH))
+    notes.push(`the service PATH ${source === "inherited" ? "taken from this shell (--service-inherit=PATH)" : "saved for this service"} names ${dir}: ${problem.path} ${problem.why}; ` +
+      (source === "inherited" ? "the daemon may run that account's programs" : NEW_PATH_HINT));
+  return notes;
+}
+const servicePathProblems = (value) => String(value || "").split(path.delimiter).filter((dir) => path.isAbsolute(dir))
+  .map((dir) => ({ dir, problem: untrustedPath(dir) })).filter(({ problem }) => problem);
+// One line for doctor: whether any folder of the recorded service PATH is one
+// another account could change. Read-only; never throws.
+export function servicePathReport(record) {
+  if (!record?.environment?.PATH) return null;
+  try {
+    const problems = servicePathProblems(record.environment.PATH);
+    return problems.length ? problems.map(({ dir, problem }) => `names ${dir} (${problem.path} ${problem.why})`).join("; ") + `; ${NEW_PATH_HINT}`
+      : "no folder that another account could change";
+  } catch (error) { return `not verified: ${error.message}`; }
 }
 export function serviceDefinition(platform, py, device, options = {}) {
   const daemon = path.join(currentLink(), "vendor/lib/com8.py");
@@ -496,7 +518,10 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
   assertManagedPath(stateRoot());
   const incumbent = dry ? null : await daemonRequest("status", 3000, true);
   const device = process.env.COM8_SELF || incumbent?.self?.device || os.hostname().split(".")[0].toLowerCase();
-  let definition = serviceDefinition(process.platform, py, device, { ...options, environment: priorRecord?.environment });
+  // --service-new-path composes the PATH again instead of replaying the saved one.
+  const saved = priorRecord?.environment && options.newPath ? { ...priorRecord.environment, PATH: undefined } : priorRecord?.environment;
+  const pathSource = options.inherit?.includes("PATH") ? "inherited" : saved?.PATH !== undefined ? "saved" : "composed";
+  let definition = serviceDefinition(process.platform, py, device, { ...options, environment: saved });
   assertManagedPath(definition.path);
   const receipt = { label: definition.label, scope: definition.scope, path: definition.path, python: py, environment: definition.environment };
   if (dry) {
@@ -504,13 +529,13 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
     if (placement) receipt.domain = launchdTarget(placement.domain);
     console.log(`[dry-run] would verify/update service ${JSON.stringify(receipt)}`);
     if (placement?.note) console.log(`[dry-run] ${placement.note}`);
-    for (const line of servicePathNotes(py, definition)) console.log(`[dry-run] ${line}`);
+    for (const line of servicePathNotes(py, definition, pathSource)) console.log(`[dry-run] ${line}`);
     return null;
   }
   const active = serviceState(definition); // Inspect BEFORE bootout/stop or writes.
   if (process.platform === "darwin") {
     const domain = launchdDomainFor(active, priorRecord?.domain ?? active.domain);
-    definition = serviceDefinition(process.platform, py, device, { ...options, environment: priorRecord?.environment, domain });
+    definition = serviceDefinition(process.platform, py, device, { ...options, environment: saved, domain });
     receipt.domain = launchdTarget(domain);
   }
   if (priorRecord && (priorRecord.path !== definition.path || priorRecord.label !== definition.label))
@@ -524,6 +549,7 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
   const placed = process.platform !== "darwin" || (active.domain === definition.domain && active.loaded.length === 1);
   if (priorRecord && fs.existsSync(definition.path) && active.active && placed && hash(definition.content) === priorRecord.hash && incumbent?.ok && incumbent.self?.source_file === expectedSource) {
     console.log(`daemon unchanged (release and unit unchanged): ${JSON.stringify(receipt)}`);
+    for (const line of servicePathNotes(py, definition, pathSource)) console.log(line);
     return priorRecord;
   }
   fs.mkdirSync(path.join(stateRoot(), "com8"), { recursive: true, mode: 0o700 });
@@ -558,7 +584,7 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
         const record = { ...definition, hash: hash(definition.content), original, backup, previousActive: active.active, previousEnabled: active.enabled, previousUnitFileState: active.unitFileState,
           ...(active.domain ? { previousDomain: active.domain } : {}), previousMode: beforeMode, state: stateRoot() };
         if (definition.domain === "user") console.log(`service domain: ${serviceDomainReport(record)}`);
-        for (const line of servicePathNotes(py, definition)) console.log(line);
+        for (const line of servicePathNotes(py, definition, pathSource)) console.log(line);
         return record;
       }
       await new Promise((r) => setTimeout(r, 200));

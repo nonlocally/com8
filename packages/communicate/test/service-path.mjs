@@ -133,3 +133,13 @@ test("service PATH order: folders keep their place on setup's PATH, so each prog
         `${platform} service PATH is not the composed one`);
   } finally { s.done(); }
 });
+
+test("a shared package folder is added only if it exists now", () => {
+  const s = scratch();
+  try {
+    const present = s.dir("present"), missing = path.join(s.root, "missing");
+    const { entries } = lifecycle.servicePathEntries("/usr/bin/python3", { platform: "darwin", searchPath: [], shared: [missing, present] });
+    assert(entries.includes(present));
+    assert(!entries.includes(missing), "a folder that does not exist yet went into the service PATH");
+  } finally { s.done(); }
+});

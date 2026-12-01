@@ -8,7 +8,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { copyRuntimeDependencies, hasRuntimeDependencies } from "./runtime-deps.mjs";
 import { home, dataRoot, currentLink, ledgerPath, readJson, writeJson, hash, linkTarget, switchCurrent,
-  withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus, serviceDomainReport, launchdPreflight } from "./lifecycle.mjs";
+  withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus, serviceDomainReport, launchdPreflight, servicePathReport } from "./lifecycle.mjs";
 import { communicateCli } from "./paths.mjs";
 import { buildIntegration, removeIntegration } from "./integration.mjs";
 import { readCodexSettings, writeCodexSettings } from "./codex-settings.mjs";
@@ -28,7 +28,7 @@ const clientExec = (command, args) => spawnSync(command, args, { encoding: "utf8
 const hasCodex = () => clientExec("codex", ["--version"]).status === 0;
 
 function parseFlags(argv) {
-  const f = { claude: false, codex: false, antigravity: false, dryRun: false, uninstall: false, purge: false, yes: false, service: false, noClients: false, serviceInherit: [] };
+  const f = { claude: false, codex: false, antigravity: false, dryRun: false, uninstall: false, purge: false, yes: false, service: false, noClients: false, serviceInherit: [], serviceNewPath: false };
   for (const a of argv) {
     if (a === "--claude") f.claude = true;
     else if (a === "--codex") f.codex = true;
@@ -39,6 +39,8 @@ function parseFlags(argv) {
     else if (a === "--service") f.service = true;
     else if (a === "--no-service") { f.service = false; f.noService = true; }
     else if (a === "--no-clients") f.noClients = true;
+    // Compose the service PATH again rather than replay the saved one; implies --service.
+    else if (a === "--service-new-path") { f.serviceNewPath = true; f.service = true; }
     else if (a.startsWith("--service-inherit=")) {
       const name = a.slice("--service-inherit=".length);
       if (!["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET"].includes(name))
@@ -49,6 +51,7 @@ function parseFlags(argv) {
     else throw new Error(`unknown flag: ${a}`);
   }
   if (f.noClients && (f.claude || f.codex || f.antigravity)) throw new Error("--no-clients cannot be combined with --claude, --codex or --antigravity");
+  if (f.serviceNewPath && f.noService) throw new Error("--service-new-path and --no-service cannot be combined");
   if (f.service && f.noService) throw new Error("--service and --no-service cannot be combined");
   f.selective = f.claude || f.codex || f.antigravity;
   if (f.purge && f.selective) throw new Error("--purge requires full uninstall; do not combine it with --claude, --codex or --antigravity");
@@ -489,7 +492,7 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       if (f.claude) claudeInstall(true, integration);
       if (f.codex) await codexInstall(true, integration);
       if (antigravity) antigravityPlan(integration, saved.clients?.antigravity, { named: f.antigravity, log });
-      if (!f.noService && (f.service || saved.service)) await installService(true, undefined, saved.service, { inherit: f.serviceInherit });
+      if (!f.noService && (f.service || saved.service)) await installService(true, undefined, saved.service, { inherit: f.serviceInherit, newPath: f.serviceNewPath });
     }
     return;
   }
@@ -649,7 +652,7 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
         symlinkSync(next.links[file], file);
       }
       if (!f.noService && (f.service || saved.service)) {
-        next.service = await installService(false, () => switchCurrent(previous), saved.service, { inherit: f.serviceInherit });
+        next.service = await installService(false, () => switchCurrent(previous), saved.service, { inherit: f.serviceInherit, newPath: f.serviceNewPath });
         serviceChanged = next.service !== saved.service;
       }
       next.current = dest;
@@ -868,6 +871,8 @@ export async function runDoctor() {
   rows.push(["managed service", ledger.service?.path || "none installed by this setup"]);
   const serviceDomain = serviceDomainReport(ledger.service);
   if (serviceDomain) rows.push(["service domain", serviceDomain]);
+  const servicePath = servicePathReport(ledger.service);
+  if (servicePath) rows.push(["service PATH", servicePath]);
   for (const bin of ["bash", "python3", "node", "tmux", "ssh", "gh", "tailscale"]) rows.push([bin, executable(bin) || "unavailable (capability requires it)"]);
   rows.push(["client activation", "start fresh client sessions to load refreshed integrations; cached files do not prove a running client loaded them"]);
   for (const [k, v] of rows) console.log(`  ${k.padEnd(24)} ${v}`);
