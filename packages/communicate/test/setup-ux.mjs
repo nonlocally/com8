@@ -697,7 +697,7 @@ test("a macOS access control entry that lets another account write the dotfiles 
     const acl = spawnSync("/bin/chmod", ["+a", "group:everyone allow add_file,add_subdirectory,delete_child", folder], { encoding: "utf8" });
     assert.equal(acl.status, 0, acl.stderr);
     const { stderr } = box.run(["setup", "--claude"], { ok: false });
-    assert.match(stderr, /an access control entry lets another account write .*dotfiles.claude \(\d+: group:everyone allow add_file/, stderr);
+    assert.match(stderr, /an access control entry on .*dotfiles.claude lets another account write it, or setup cannot read it \(\d+: group:everyone allow add_file/, stderr);
     assert.equal(fs.readFileSync(target, "utf8"), canonicalJson(ORIGINAL), "setup wrote through the folder others can write");
     // A deny entry, like the one macOS puts on every home folder, is fine.
     spawnSync("/bin/chmod", ["-N", folder]);
@@ -841,4 +841,16 @@ test("on Linux, a private group's write is excused only when the path has no ACL
   assert.equal(groupWriteExcused("/home/alice/dotfiles", folder, { ...linux, acl: () => null }), false, "a folder whose ACL cannot be read was excused");
   assert.equal(groupWriteExcused("/home/alice/dotfiles", folder, { ...linux, acl: () => false }), true, "a plain private-group folder was refused");
   assert.equal(groupWriteExcused("/home/alice/dotfiles", { gid: 1000, mode: 0o40755 }, { ...linux, acl: () => true }), true, "no group write needs no excuse");
+});
+
+test("an access control entry with spaces in its name, or one setup cannot read, counts against the path", async () => {
+  const { aclEntryUnsafe } = await import(path.join(pkg, "src/client-config.mjs"));
+  const me = "user:alice";
+  for (const entry of ["0: group:EXAMPLE\\Domain Users allow add_file,delete_child", "0: group:Domain Users inherited allow write",
+    "0: user:Jane Doe allow write", "1: group:everyone allow add_file,file_inherit,directory_inherit", "0: user:bob allow writesecurity",
+    "0: something setup cannot read", "0: group:staff allow"])
+    assert.equal(aclEntryUnsafe(entry, me), true, `not refused: ${entry}`);
+  for (const entry of ["0: group:everyone deny delete", "0: group:Domain Users deny add_file", "0: user:alice allow write,delete_child",
+    "0: group:staff allow list,search,readattr", "2: group:Domain Users inherited allow read"])
+    assert.equal(aclEntryUnsafe(entry, me), false, `refused: ${entry}`);
 });

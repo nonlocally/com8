@@ -108,6 +108,14 @@ function writableByOthers(dir) {
 // groupWriteExcused checks. The
 // first of `paths` with an entry that allows anyone but this user to change it, and that entry; null when none does.
 const ACL_WRITE = new Set(["write", "append", "add_file", "add_subdirectory", "delete_child", "delete", "writeattr", "writeextattr", "writesecurity", "chown"]);
+// One entry as `ls -le` prints it ("0: group:Domain Users inherited allow write,append"): whether it lets anyone but
+// `me` change the folder or file. A name may hold spaces (directory groups such as "EXAMPLE\Domain Users"). An entry
+// this cannot read counts as one that does: it is refused, never passed over.
+export function aclEntryUnsafe(entry, me = `user:${os.userInfo().username}`) {
+  const match = entry.trim().match(/^\d+: (.+?)(?: inherited)? (allow|deny) ([\w,]+)$/);
+  if (!match) return true;
+  return match[2] === "allow" && match[1] !== me && match[3].split(",").some((right) => ACL_WRITE.has(right));
+}
 function aclWritable(paths) {
   if (process.platform !== "darwin" || !paths.length) return null;
   const me = `user:${os.userInfo().username}`;
@@ -125,11 +133,8 @@ function aclWritable(paths) {
   let entries = list(paths);
   // A name with a line break would shift the entries: then each path is listed on its own.
   if (entries.length !== paths.length) entries = paths.map((file) => list([file])[0] || []);
-  for (const [index, acl] of entries.entries()) for (const entry of acl) {
-    const match = entry.match(/^\d+: (\S+)(?: inherited)? (allow|deny) (\S+)/);
-    if (match && match[2] === "allow" && match[1] !== me && match[3].split(",").some((right) => ACL_WRITE.has(right)))
-      return { path: paths[index], entry };
-  }
+  for (const [index, acl] of entries.entries()) for (const entry of acl)
+    if (aclEntryUnsafe(entry, me)) return { path: paths[index], entry };
   return null;
 }
 
@@ -176,7 +181,7 @@ function judgeLink(client, file, info, text, target) {
   const openTargetFolder = writableByOthers(path.dirname(write));
   if (openTargetFolder) refuse(`another account can write ${openTargetFolder}, so it could replace the file${fix(openTargetFolder)}`);
   const granted = aclWritable([...new Set([...folders(path.dirname(file)), ...folders(path.dirname(write))]), write]);
-  if (granted) refuse(`an access control entry lets another account write ${granted.path} (${granted.entry}); see ls -led '${granted.path}'`);
+  if (granted) refuse(`an access control entry on ${granted.path} lets another account write it, or setup cannot read it (${granted.entry}); see ls -led '${granted.path}'`);
   return { file, write, link: { text, target: write } };
 }
 
