@@ -150,7 +150,7 @@ function nextArtifact() {
   const next = path.join(temp, "next-artifact"); fs.mkdirSync(next);
   for (const name of ["src", "vendor", "package.json", "LICENSE"]) fs.cpSync(path.join(pkg, name), path.join(next, name), { recursive: true });
   fs.symlinkSync(path.join(pkg, "node_modules"), path.join(next, "node_modules"));
-  const metadata = JSON.parse(fs.readFileSync(path.join(next, "package.json"))); metadata.version = "0.3.1-fixture";
+  const metadata = JSON.parse(fs.readFileSync(path.join(next, "package.json"))); metadata.version = "99.0.0-fixture";
   fs.writeFileSync(path.join(next, "package.json"), JSON.stringify(metadata));
   for (const kind of [".claude-plugin", ".codex-plugin", ".antigravity-plugin"]) {
     const file = path.join(next, "vendor/plugins/communicate", kind, "plugin.json"), plugin = JSON.parse(fs.readFileSync(file));
@@ -230,7 +230,7 @@ try {
   run(next, ["update", "--no-service"]);
   assert.equal(state().version, ledger(owned).integration.pluginVersion, "an update left the owned copy behind");
   assert.deepEqual(Object.keys(ledger(owned).clients), ["antigravity"], "an update registered a client nobody asked for");
-  const stale = state().version; run(cli, ["setup", "--no-clients", "--no-service"]);
+  const stale = state().version; run(next, ["setup", "--no-clients", "--no-service"]);
   assert.equal(state().version, stale, "--no-clients touched a client");
   run(next, ["uninstall"]); assert.equal(state().installed, false, "a full uninstall left the plugin"); assert(!ledger(owned).clients.antigravity);
   // A rollback to a release that has no plugin for this client removes the registration and puts the original back.

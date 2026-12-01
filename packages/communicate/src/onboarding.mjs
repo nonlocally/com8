@@ -323,6 +323,8 @@ export async function executeOnboarding(plan, io) {
 
 export async function runOnboarding(argv, injected = {}) {
   const stdinTTY = injected.stdinTTY ?? !!process.stdin.isTTY;
+  // Setup and doctor report the com8 on the shell's PATH, not the one this guide puts the selected tools first on.
+  const shellPath = process.env.PATH;
   const stdoutTTY = injected.stdoutTTY ?? !!process.stdout.isTTY;
   const options = parseOnboardingArgs(argv);
   if (!argv.length && stdinTTY && stdoutTTY) options.guided = true;
@@ -392,7 +394,7 @@ export async function runOnboarding(argv, injected = {}) {
       setup: async (args) => {
         // Make newly installed per-user/Homebrew commands visible to the
         // existing installer without changing the user's shell configuration.
-        await withSelectedPath(async () => (await import("./setup.mjs")).runSetup(args));
+        await withSelectedPath(async () => (await import("./setup.mjs")).runSetup(args, { shellPath }));
       },
       profile,
       prepareModel: () => prepareModelChoice({ ask, secret, add: async (args, key) => {
@@ -409,7 +411,7 @@ export async function runOnboarding(argv, injected = {}) {
         if (stdinTTY && !await confirm(`Enroll this installation at ${hub} using this invitation?`)) return null;
         return { description: `invited enrollment at ${hub}`, apply: () => applySelectedBus({ mode: "invite", code }) };
       },
-      doctor: async () => { await withSelectedPath(async () => (await import("./setup.mjs")).runDoctor()); },
+      doctor: async () => { await withSelectedPath(async () => (await import("./setup.mjs")).runDoctor({ shellPath })); },
       installScript: (step, options) => installScript(step, options, injected.run || runOnboardingCommand),
       inspectLogin: async (provider) => {
         const r = spawnSync(find(provider) || provider, provider === "claude" ? ["auth", "status"] : ["login", "status"], { env: environment(), stdio: "ignore", timeout: 10000 });

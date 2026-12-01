@@ -117,6 +117,7 @@ downloads. `update` remains the explicit release activation command.
 | `--no-service` | Leave an existing managed service untouched during an update. |
 | `--service-inherit=NAME` | Add an allowed variable to the service environment, such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Repeat for each variable. |
 | `--dry-run` | Print the selected setup/dependency plan and change nothing. Use `com8 profile preview` for the exact profile paths and conflicts. |
+| `--allow-downgrade` | Install this package although the active release is newer. Without it, `setup` and `update` from an older package refuse and print the command to run with the active release's launcher. `com8 rollback` is the supported way back. |
 
 ### Choosing a model
 
@@ -390,6 +391,14 @@ Rules that hold throughout:
 - Uninstall preserves identities, saved messages, credentials, and configuration
   under `~/.local/state/communicate/`. `--purge` removes release payloads only,
   and refuses while any owned integration remains.
+- A launcher older than the active release never acts on it. From 0.7.1, its
+  `setup` and `update` refuse, name both versions and print the same command for
+  the active release's launcher (`--allow-downgrade` overrides), and its
+  `doctor`, `uninstall` and `rollback` are run by the active release, which wrote
+  the state they act on. Launchers from before 0.7.1 have no such check: an older
+  Homebrew or archive `com8` that comes first on PATH runs its own setup and can
+  put its release back. `com8 doctor` and `com8 setup` report such a launcher;
+  see [An older com8 first on PATH](#an-older-com8-first-on-path).
 - An interrupted run leaves `~/.local/share/communicate/install.lock` with the
   owner's PID and start time. `doctor` shows it. After confirming that process is
   gone, rename that exact directory out of the way and retry; COM8 never removes
@@ -410,7 +419,8 @@ the signed-card kind and `com8v1.` invite-code prefix, the `com8-fleet:` marker
 in `~/.ssh/authorized_keys` and the `~/.ssh/id_com8` fabric key. The release
 does not migrate identities, saved messages, device links, profile ownership
 ledgers, recorded service environment overrides or a previously installed
-service, and `doctor` does not report the previous release's directories.
+service. `doctor` lists the commands, login service, state and payload that
+those releases left; see [Leftovers from HOMI](#leftovers-from-homi).
 The [0.6.0 release notes](https://github.com/nonlocally/com8/releases/tag/v0.6.0)
 name each previous identifier. To find what the previous release left behind,
 list services with `launchctl list | grep com.communicate.` on macOS or
@@ -430,6 +440,27 @@ and `~/.config/`. Before running `com8 setup --service`:
   you install the new service.
 - Delete planted session files that the stopped daemon left in
   `~/.claude/sessions`; 0.6.0 would otherwise treat them as real sessions.
+
+### Leftovers from HOMI
+
+`com8 doctor` lists what the HOMI-named releases may have left, each with the
+step that removes it, and `setup` says how many it found. COM8 never removes
+them itself:
+
+- `HOMI command`: a `homi` command, or a `communicate` or `com8` shim that runs
+  HOMI, in a PATH directory, `~/.local/bin` or COM8's `bin`. A HOMI shim in a
+  directory that comes first on PATH, such as `~/.local/bin`, runs instead of
+  COM8's `communicate`. Remove it with `rm` once nothing uses it.
+- `HOMI service`: `~/Library/LaunchAgents/com.communicate.homi*.plist` or
+  `~/.config/systemd/user/communicate-homi*.service`. One with `RunAtLoad` or
+  `KeepAlive` starts the HOMI daemon at the next login. Stop and remove it with
+  `launchctl bootout gui/$(id -u)/LABEL` and `rm`, or with `systemctl --user
+  disable --now UNIT`, `rm` and `systemctl --user daemon-reload`.
+- `HOMI state`: `~/.local/state/communicate/homi` holds HOMI identities and
+  saved messages, which COM8 does not read. Keep it while you need them, then
+  move it out of the way.
+- `HOMI payload`: `~/.local/share/homi`, an early HOMI daemon's code. Remove it
+  after its service and commands are gone.
 - Re-create saved model connections with `com8 model add` (or
   `com8 setup --model`). They now live in `~/.config/com8/models` with the
   ownership marker `com8-model-connection-v1`, so connections saved by the
@@ -503,6 +534,33 @@ removes only what is still exactly what it wrote. See [PROFILES.md](PROFILES.md)
   preserved.
 - **Setup refuses a file or registration** — it is no longer what COM8 wrote.
   The message names it; move it aside or reconcile the change, then retry.
+- **`refusing to setup with COM8 X`** — this launcher's package is older than
+  the active release. Run the command the message prints, which uses the active
+  release's launcher, or `rollback` to return to the previous release.
+
+### An older com8 first on PATH
+
+`doctor` shows `com8 on PATH release` and `com8 on PATH warning` when the first
+`com8` on PATH is another copy, such as a Homebrew keg or an archive. It reads
+that copy's version from the package files beside it and never runs it. When the
+copy is older than the active release, until it is upgraded or removed from
+PATH, run `setup`, `update`, `uninstall`, `rollback` and `doctor` by the full
+path of the active release's launcher, which the warning prints (normally
+`~/.local/share/communicate/bin/com8`). A copy that belongs to another account,
+such as that account's Homebrew, can only be upgraded or removed by that account.
+To make COM8's own launcher the first, add the line that `com8 on PATH fix`
+prints to your shell startup file, or create the link that `com8 on PATH link`
+offers in a directory of your own that comes earlier on PATH. COM8 makes neither
+change itself: setup does not change your shell or its PATH. `setup` prints the
+same findings when it finishes, and `communicate` gets the same check.
+
+`com8 version` prints the active release first, since everyday commands run it.
+When the launcher you ran belongs to another copy (an archive before its setup,
+a Homebrew keg, or an older launcher that handed `version` to the active
+release), the same line adds that copy's version and place, for example
+`COM8 0.7.1 (<commit>) (active) - this launcher is COM8 0.6.0 at
+/opt/homebrew/Cellar/com8/0.6.0/libexec`, and a note on stderr says what the
+difference means.
 
 ## Homebrew
 
