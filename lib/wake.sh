@@ -123,7 +123,8 @@ _wake_loop() {
         grep -qx "$num" "$sd/seen" 2>/dev/null && continue
         local m="New PR #$num in $repo: $title — by $author"$'\n'"$url"
         [ -n "$message" ] && m="$message"$'\n'"$m"
-        if router_route "$name" -- "$m" >/dev/null 2>&1; then
+        # In a subshell: a failed delivery dies there, and this loop counts it and retries.
+        if (router_route "$name" -- "$m") >/dev/null 2>&1; then
           echo "$num" >> "$sd/seen"; n=$((n+1)); echo "$n" > "$sd/count"
         else
           warn "wake '$name': could not deliver PR #$num (will retry next poll)"
@@ -133,7 +134,8 @@ _wake_loop() {
   else
     while :; do
       _nap "$sd" "$every" || break
-      if router_route "$name" -- "$message" >/dev/null 2>&1; then
+      # In a subshell: a failed delivery dies there, and this loop counts it and retries.
+      if (router_route "$name" -- "$message") >/dev/null 2>&1; then
         n=$((n+1)); echo "$n" > "$sd/count"; fails=0
       else
         fails=$((fails+1)); warn "wake '$name': target unreachable ($fails/$MAXFAIL)"

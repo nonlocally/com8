@@ -957,3 +957,22 @@ test("wake refuses an interval or count that is not a positive whole number, and
     assert.equal(f.frames.length, 2, "the valid wake did not fire twice");
   } finally { await f.close(); }
 });
+
+test("a wake whose deliveries fail retries, says so, then gives up and removes its pid file", async () => {
+  const f = await wakeFixture();
+  try {
+    // A session whose socket is gone: each delivery fails.
+    fs.writeFileSync(path.join(f.box.env.COM8_SESSIONS_DIR, "2.json"), JSON.stringify({ pid: process.pid, sessionId: "s-stale",
+      name: "stale", messagingSocketPath: path.join(f.box.env.COMM_STATE, "gone.sock"), startedAt: Date.now() }));
+    assert.equal((await f.run(["wake", "stale", "--every", "1"])).status, 0);
+    const dir = path.join(f.box.env.COMM_STATE, "wakes/stale"), log = () => { try { return fs.readFileSync(path.join(dir, "wake.log"), "utf8"); } catch { return ""; } };
+    const pid = Number(fs.readFileSync(path.join(dir, "loop.pid"), "utf8").trim());
+    for (let i = 0; i < 60 && !log().includes("(2/10)"); i++) await f.sleep(100);
+    assert(log().includes("target unreachable (1/10)") && log().includes("(2/10)"), `the loop did not retry after a failed delivery\n${log()}`);
+    assert(f.alive(pid), "the loop ended at its first failed delivery");
+    for (let i = 0; i < 200 && !log().includes("target gone, exiting"); i++) await f.sleep(100);
+    assert(log().includes("target unreachable (10/10)") && log().includes("target gone, exiting"), `the loop did not give up after 10 failures\n${log()}`);
+    for (let i = 0; i < 30 && f.alive(pid); i++) await f.sleep(100);
+    assert(!f.alive(pid) && !fs.existsSync(path.join(dir, "loop.pid")), "the loop that gave up left its pid file");
+  } finally { await f.close(); }
+});
