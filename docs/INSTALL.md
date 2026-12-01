@@ -440,12 +440,13 @@ stopped or the Mac restarts.
 What is shown, and what is not, for a service in `user/<uid>`: setup checks that
 the daemon answers from the installed release after launchd starts it there. Its
 plist asks launchd to restart it if it exits (`KeepAlive`, `man launchd.plist`).
-On a test Mac without a GUI login, the service kept running after the ssh session
-that loaded it ended (80 s observed, other user processes present), and launchd
-restarted it after a kill; a GUI domain refused a Background-only plist. Two
-things are not established. One is whether it keeps running for longer, or when
-no other process of yours is left. The other is whether macOS loads it again
-after a restart.
+On a test Mac without a GUI login, a test job (not COM8) whose plist sets
+`LimitLoadToSessionType` to `Background` loaded into `user/<uid>`, kept running
+after the ssh session that loaded it ended (80 s observed, other user processes
+present), and was restarted by launchd after a kill. On a Mac with a GUI login,
+`gui/<uid>` refused the same plist. COM8's own service has not been run that way
+yet. Not established: whether it keeps running for longer, or when no other
+process of yours is left, and whether macOS loads it again after a restart.
 `man launchctl` says that a user domain "may exist independently of a logged-in
 user" and that "Background agents may be loaded independently of a GUI login".
 It does not say when launchd creates `user/<uid>`, or which agents from

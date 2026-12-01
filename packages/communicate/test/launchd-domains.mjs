@@ -515,7 +515,9 @@ test("the service flags: listed in help, passed on by guided setup, and --servic
 
 test("INSTALL.md gives the device result with its limits, com8 start after a restart, and the cost of trusting admin-writable folders", () => {
   const docs = fs.readFileSync(new URL("../../../docs/INSTALL.md", import.meta.url), "utf8").replace(/\s+/g, " ");
-  assert.match(docs, /On a test Mac without a GUI login, the service kept running after the ssh session that loaded it ended \(80 s observed, other user processes present\), and launchd restarted it after a kill; a GUI domain refused a Background-only plist/);
+  // A test job (not COM8) ran on the Mac without a GUI login; the gui refusal was on another Mac, with a GUI login.
+  assert.match(docs, /On a test Mac without a GUI login, a test job \(not COM8\) whose plist sets `LimitLoadToSessionType` to `Background` loaded into `user\/<uid>`, kept running after the ssh session that loaded it ended \(80 s observed, other user processes present\), and was restarted by launchd after a kill\. On a Mac with a GUI login, `gui\/<uid>` refused the same plist\./);
+  assert.doesNotMatch(docs, /the service kept running after the ssh session/, "the device result is attributed to COM8's service");
   assert.match(docs, /If it says `not loaded`, run `com8 setup --service` from an ssh login, or `com8 start`/);
   assert.match(docs, /another admin account can write to your own Homebrew `bin` folder/);
   assert.doesNotMatch(docs, /no longer starts it/);
