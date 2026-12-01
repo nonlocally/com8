@@ -660,3 +660,24 @@ test("native commands answer -h and --help and act on nothing", () => {
   // bus parses its own help.
   assert.match(box.run(["bus", "--help"], { entry: communicate }).stdout, /usage:/i);
 });
+
+// ---- Review: the link is judged by where the system follows it, not by its text ----
+
+test("a link whose text passes through a linked folder is refused, and no other file is written", () => {
+  const box = sandbox();
+  // The system follows sub first: sub/../real.json is open/a/real.json, a file anyone can write in a folder anyone can
+  // write. Read as text, it is ~/.claude/real.json, a private file of the user's.
+  const open = path.join(box.home, "open");
+  fs.mkdirSync(path.join(open, "a/b"), { recursive: true });
+  fs.chmodSync(open, 0o777); fs.chmodSync(path.join(open, "a"), 0o777);
+  fs.writeFileSync(path.join(open, "a/real.json"), JSON.stringify({ kernel: true }), { mode: 0o666 });
+  fs.chmodSync(path.join(open, "a/real.json"), 0o666);
+  const claude = path.dirname(box.settings), lexical = path.join(claude, "real.json");
+  fs.writeFileSync(lexical, canonicalJson(ORIGINAL), { mode: 0o600 });
+  fs.symlinkSync(path.join(open, "a/b"), path.join(claude, "sub"));
+  fs.symlinkSync("sub/../real.json", box.settings);
+  const { stderr } = box.run(["setup", "--claude"], { ok: false });
+  assert.match(stderr, /passes through another link/, stderr);
+  assert.equal(fs.readFileSync(lexical, "utf8"), canonicalJson(ORIGINAL), "setup wrote a file the link does not lead to");
+  assert.deepEqual(json(path.join(open, "a/real.json")), { kernel: true }, "setup wrote the file anyone can write");
+});

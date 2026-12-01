@@ -10,7 +10,8 @@ import { clientConfig } from "./client-config.mjs";
 
 const ID = "communicate@communicate";
 const settingsPath = () => path.resolve(process.env.CODEX_HOME || path.join(home(), ".codex"), "config.toml");
-const canonical = (file) => existsSync(file) ? realpathSync(file) : path.join(realpathSync(path.dirname(file)), path.basename(file));
+// The system's own resolution (realpath(3)), which follows each link before a `..`, as opening the file does.
+const canonical = (file) => existsSync(file) ? realpathSync.native(file) : path.join(realpathSync.native(path.dirname(file)), path.basename(file));
 const samePath = (a, b) => canonical(a) === canonical(b);
 
 async function withConfig(operation) {

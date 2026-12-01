@@ -61,6 +61,11 @@ export function clientConfig(client, file) {
   if (!leadsTo.isFile()) refuse("it does not lead to a regular file");
   if (leadsTo.uid !== process.getuid()) refuse(`the file belongs to another account (${accountName(leadsTo.uid)})`);
   if (leadsTo.mode & 0o022) refuse("another account can write the file");
+  // The checks above judged the link's text. The system follows it component by component, so `sub/../file` through
+  // a linked folder reaches another file: it must be the very file checked.
+  const reached = fs.statSync(file);
+  if (reached.dev !== leadsTo.dev || reached.ino !== leadsTo.ino)
+    refuse("its text passes through another link, so it reaches a different file than it names; point the link straight at the file");
   let write;
   try { write = assertManagedPath(target); }
   catch (error) { refuse(/symlinked/i.test(error.message) ? `the path to the file passes through another link (${error.message})` : error.message); }
