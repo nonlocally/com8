@@ -33,23 +33,27 @@ export class ClientConfigRefusal extends Error {
 // write them. It is vouched for only where the local files are the whole account database, since a directory (LDAP,
 // SSSD, NIS, Directory Services) can add members or a group with the same gid that these files do not show:
 //   - on Linux only (macOS answers from Directory Services, and gives no user a private group);
-//   - /etc/nsswitch.conf names `files` alone for both passwd and group;
+//   - /etc/nsswitch.conf names `files` alone on every line for passwd and for group, and initgroups is absent or
+//     `files` alone;
 //   - neither file has an NIS line (+ or -);
 //   - exactly one group in /etc/group has this gid: the user's, with no other member listed, and no other account
 //     in /etc/passwd has it as its primary group.
 const localFile = (file) => { try { return fs.readFileSync(file, "utf8"); } catch { return ""; } };
 let accountFiles;
 const entries = (text) => text.split("\n").filter((line) => line.trim() && !line.trimStart().startsWith("#"));
-const filesAlone = (nsswitch, database) => {
-  const line = entries(nsswitch).map((entry) => entry.replace(/#.*/, "")).filter((entry) => entry.trim().startsWith(`${database}:`)).at(-1);
-  return !!line && line.slice(line.indexOf(":") + 1).trim().split(/\s+/).join(" ") === "files";
-};
+// The sources /etc/nsswitch.conf names for a database, one list per line that names it. glibc versions differ on which
+// of two lines they read, so a check needs every one.
+const sources = (nsswitch, database) => entries(nsswitch).map((entry) => entry.replace(/#.*/, "").trim())
+  .filter((entry) => entry.startsWith(`${database}:`)).map((entry) => entry.slice(entry.indexOf(":") + 1).trim().split(/\s+/).join(" "));
+const filesAlone = (nsswitch, database) => { const lines = sources(nsswitch, database); return lines.length > 0 && lines.every((line) => line === "files"); };
 export function isUserPrivateGroup(gid, options = {}) {
   accountFiles ??= { group: localFile("/etc/group"), passwd: localFile("/etc/passwd"), nsswitch: localFile("/etc/nsswitch.conf") };
   const { platform = process.platform, nsswitch = accountFiles.nsswitch, group = accountFiles.group, passwd = accountFiles.passwd,
     user = os.userInfo().username, uid = process.getuid(), primary = process.getgid() } = options;
   if (platform !== "linux" || gid !== primary) return false;
   if (!filesAlone(nsswitch, "passwd") || !filesAlone(nsswitch, "group")) return false;
+  // initgroups, when set, gives a user's supplementary groups: absent, or the files alone.
+  if (sources(nsswitch, "initgroups").some((line) => line !== "files")) return false;
   if ([...entries(group), ...entries(passwd)].some((line) => /^[+-]/.test(line))) return false;
   const sameGid = entries(group).map((line) => line.split(":")).filter((fields) => /^\d+$/.test(fields[2] || "") && Number(fields[2]) === gid);
   if (sameGid.length !== 1 || sameGid[0][0] !== user) return false;
@@ -57,24 +61,30 @@ export function isUserPrivateGroup(gid, options = {}) {
   return !entries(passwd).map((line) => line.split(":"))
     .some(([name, , id, primaryGid]) => name && name !== user && Number(id) !== uid && /^\d+$/.test(primaryGid || "") && Number(primaryGid) === gid);
 }
-// Whether a path has a POSIX ACL beyond its mode bits (Linux): true, false, or null when this system cannot tell. An
-// ACL's mask shows in the group bits, so a group-write bit may admit a named account the group does not include.
-function posixAcl(file) {
+// Whether a path has an ACL beyond its mode bits (Linux): true, false, or null when this system cannot tell. A POSIX
+// ACL's mask shows in the group bits, so a group-write bit may admit a named account the group does not include. The
+// ACL attributes are listed with python3 (which COM8 needs): a POSIX access or default ACL, or an NFSv4 ACL, which
+// getfacl and ls do not show. When they cannot be listed (python3 missing, or the filesystem or call refuses), it
+// cannot tell. getfacl, when present, is asked as well.
+const ACL_PROBE = `import os, sys
+try:
+    names = os.listxattr(sys.argv[1], follow_symlinks=False)
+except OSError:
+    sys.exit(2)
+print(1 if any(name in names for name in ("system.posix_acl_access", "system.posix_acl_default", "system.nfs4_acl")) else 0)`;
+const runQuiet = (command, args) => spawnSync(command, args, { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] });
+export function posixAcl(file, { run = runQuiet, python = process.env.COM8_PYTHON || "python3" } = {}) {
+  const listed = run(python, ["-I", "-B", "-c", ACL_PROBE, file]);
+  const answer = listed.error || listed.status !== 0 ? null : listed.stdout.trim();
+  if (answer !== "0" && answer !== "1") return null;
+  if (answer === "1") return true;
   for (const getfacl of ["/usr/bin/getfacl", "/bin/getfacl"]) {
-    if (!fs.existsSync(getfacl)) continue;
     // --skip-base prints nothing for a file whose ACL is its mode bits.
-    const result = spawnSync(getfacl, ["--absolute-names", "--skip-base", "--", file], { encoding: "utf8", timeout: 5000 });
-    return result.status === 0 ? result.stdout.trim() !== "" : null;
+    const shown = run(getfacl, ["--absolute-names", "--skip-base", "--", file]);
+    if (shown.error?.code === "ENOENT") continue;
+    return shown.status === 0 ? shown.stdout.trim() !== "" : null;
   }
-  for (const ls of ["/bin/ls", "/usr/bin/ls"]) {
-    if (!fs.existsSync(ls)) continue;
-    const version = spawnSync(ls, ["--version"], { encoding: "utf8", timeout: 5000 });
-    if (version.status !== 0 || !/GNU coreutils/.test(version.stdout)) return null;
-    // GNU ls marks a file with an extended ACL with a + after its mode.
-    const listed = spawnSync(ls, ["-ld", "--", file], { encoding: "utf8", timeout: 5000, env: { ...process.env, LC_ALL: "C" } });
-    return listed.status === 0 ? /^\S{10}\+/.test(listed.stdout) : null;
-  }
-  return null;
+  return false;
 }
 // Group write is excused only for this user's private group, and only when the path has no ACL: one that cannot be
 // read counts as one.

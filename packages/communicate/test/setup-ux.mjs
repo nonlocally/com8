@@ -749,6 +749,12 @@ test("group write is accepted only for this user's private group", async () => {
     "passwd: compat\ngroup: compat\n", "hosts: files\n", ""])
     assert.equal(isUserPrivateGroup(1000, { ...alice, nsswitch }), false, `account data from more than the local files: ${JSON.stringify(nsswitch)}`);
   assert.equal(isUserPrivateGroup(1000, { ...alice, nsswitch: "# comment\npasswd:   files   # local\ngroup: files\n" }), true, "files alone, with comments");
+  // glibc versions differ on which of two lines for a database they read: every one must say files alone.
+  assert.equal(isUserPrivateGroup(1000, { ...alice, nsswitch: "passwd: files\ngroup: files sss\ngroup: files\n" }), false, "a second group line naming a directory");
+  assert.equal(isUserPrivateGroup(1000, { ...alice, nsswitch: "passwd: files sss\npasswd: files\ngroup: files\n" }), false, "a second passwd line naming a directory");
+  // initgroups gives a user's supplementary groups when it is set.
+  assert.equal(isUserPrivateGroup(1000, { ...alice, nsswitch: alice.nsswitch + "initgroups: files sss\n" }), false, "initgroups from a directory");
+  assert.equal(isUserPrivateGroup(1000, { ...alice, nsswitch: alice.nsswitch + "initgroups: files\n" }), true, "initgroups from the files alone");
   assert.equal(isUserPrivateGroup(1000, { ...alice, platform: "darwin" }), false, "macOS keeps its groups in Directory Services");
   // Here (a macOS staff group, or a Linux primary group with other members), group write is refused, with the fix.
   if (!isUserPrivateGroup(process.getgid())) {
@@ -860,4 +866,23 @@ test("the chmod advice is given only for this user's own folders and files", asy
   const own = fs.mkdtempSync(path.join(temp, "own-"));
   assert.equal(writeAdvice(own), ` (chmod g-w,o-w '${own}' fixes that)`);
   assert.equal(writeAdvice("/tmp"), " (it belongs to root: keep the file in a folder only you can write)");
+});
+
+test("the Linux ACL probe reads the ACL attributes, and cannot-tell means no excuse", async () => {
+  const { posixAcl } = await import(path.join(pkg, "src/client-config.mjs"));
+  // A stand-in for the commands the probe runs: python3 reading the path's attribute names, then getfacl.
+  const runner = (python, getfacl = null) => (command, args) => command.endsWith("getfacl")
+    ? (getfacl === null ? { error: Object.assign(new Error("absent"), { code: "ENOENT" }) } : { status: 0, stdout: getfacl })
+    : python;
+  assert.equal(posixAcl("/x", { run: runner({ status: 0, stdout: "1\n" }) }), true, "an ACL attribute");
+  assert.equal(posixAcl("/x", { run: runner({ status: 0, stdout: "0\n" }) }), false, "no ACL attribute, no getfacl");
+  assert.equal(posixAcl("/x", { run: runner({ status: 0, stdout: "0\n" }, "user:bob:rwx\n") }), true, "getfacl still shows one");
+  assert.equal(posixAcl("/x", { run: runner({ status: 0, stdout: "0\n" }, "") }), false, "getfacl shows none either");
+  assert.equal(posixAcl("/x", { run: runner({ status: 2, stdout: "" }) }), null, "the attributes cannot be listed");
+  assert.equal(posixAcl("/x", { run: runner({ error: Object.assign(new Error("absent"), { code: "ENOENT" }) }) }), null, "no python3");
+  // The real probe runs here too. On Linux a plain file of this test has no ACL attribute; elsewhere Python has no
+  // os.listxattr, so it cannot tell (the excuse is Linux-only in any case).
+  const plain = path.join(temp, "acl-probe-file");
+  fs.writeFileSync(plain, "x");
+  assert.equal(posixAcl(plain), process.platform === "linux" ? false : null);
 });
