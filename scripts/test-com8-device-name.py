@@ -142,6 +142,7 @@ class DeviceNameTest(unittest.TestCase):
         old = "dhcp-pool-10-0-0-7"
         self.write_state("identities.json", {"kept": {"claimed_at": 1, "kind": "local"}})
         self.write_state("routes.json", {"self": {"device": old, "sock_dir": str(self.temp / "socks")}})
+        self.assertEqual(self.selfname()["device"], old)
         self.assertEqual(self.selfname(), {"device": old, "source": "recorded"})
         status = self.start()
         self.assertEqual(status["self"]["device"], old)
@@ -150,15 +151,41 @@ class DeviceNameTest(unittest.TestCase):
         (self.state / "com8" / "routes.json").unlink()
         self.assertEqual(self.selfname(), {"device": old, "source": "saved"})
 
+    def write_ledger(self, state, name):
+        """The installer's ledger with a managed service that pins COM8_SELF=name for `state`."""
+        data = self.temp / "data"
+        data.mkdir(exist_ok=True)
+        (data / "install.json").write_text(json.dumps({"schema": 1, "service": {
+            "environment": {"COM8_SELF": name, "COMM_STATE": str(state), "PATH": "/usr/bin:/bin"},
+            "state": str(state)}}))
+
+    def test_the_installed_services_name_is_the_same_for_start_and_setup(self):
+        # 0.7.0 pinned the service to the hostname; a later unmanaged start ran under another name.
+        self.write_state("routes.json", {"self": {"device": "tailnet-label"}})
+        self.write_state("device.json", {"device": "mac-0a1b2c3d4e", "source": "default"})
+        self.write_ledger(self.state, "dhcp-pool-10-0-0-7")
+        self.assertEqual(self.selfname()["device"], "dhcp-pool-10-0-0-7")
+        self.assertEqual(self.selfname()["source"], "service")
+        self.assertEqual(self.start()["self"]["device"], "dhcp-pool-10-0-0-7", "com8 start took another name")
+        self.assertEqual(self.saved(), "dhcp-pool-10-0-0-7")
+        self.stop()
+        # A service that runs another state root says nothing about this one.
+        self.write_ledger(self.temp / "other-state", "someone-else")
+        self.assertEqual(self.selfname()["device"], "dhcp-pool-10-0-0-7")
+        self.assertEqual(self.selfname()["source"], "saved")
+
     def test_an_explicit_name_wins_and_is_kept(self):
         self.write_state("device.json", {"device": "mac-0a1b2c", "source": "default"})
         self.write_state("routes.json", {"self": {"device": "dhcp-pool-1-2-3-4"}})
+        self.write_ledger(self.state, "service-name")
         explicit = dict(self.env, COM8_SELF="studio")
+        self.assertEqual(self.selfname(explicit)["device"], "studio")
         self.assertEqual(self.selfname(explicit), {"device": "studio", "source": "explicit"})
         self.assertEqual(self.start(explicit)["self"]["device"], "studio")
         self.assertEqual(self.saved(), "studio")
         self.stop()
-        # Set once, it stays: a later start without COM8_SELF keeps it.
+        # Set once, it stays: a later start without COM8_SELF keeps it (no service pins another name).
+        (self.temp / "data" / "install.json").unlink()
         self.assertEqual(self.start()["self"]["device"], "studio")
 
 

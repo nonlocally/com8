@@ -172,14 +172,18 @@ def ensure_dir_0700(d):
 # must not carry a person's name. So it is chosen once and saved:
 #
 #   1. COM8_SELF, when set (an explicit name always wins);
-#   2. the name saved in <state>/device.json at an earlier start;
-#   3. the name an earlier daemon of this state root ran under, from its
+#   2. the name the installed managed service pins for this state root (its
+#      COM8_SELF in the installer's ledger, install.json);
+#   3. the name saved in <state>/device.json at an earlier start;
+#   4. the name an earlier daemon of this state root ran under, from its
 #      routes.json (an upgrade from a release that did not save the name keeps
-#      it, even a DHCP-looking hostname);
-#   4. otherwise the neutral default, default_device_name().
+#      it, even a DHCP-looking hostname; a running daemon writes it every tick);
+#   5. otherwise the neutral default, default_device_name().
 #
-# The daemon saves the name it runs under at start. `com8.py selfname` only
-# reads, so a setup preview and doctor show the same answer without saving it.
+# This is the one order: `com8 start`, the installer (which asks
+# `com8.py selfname --json`), the setup plan and doctor all use it. The daemon
+# saves the name it runs under at start; selfname only reads, so a preview
+# saves nothing.
 
 DEVICE_FILE = "device.json"
 _DEVICE_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
@@ -235,13 +239,34 @@ def _recorded_device(root):
     return name if isinstance(name, str) and _DEVICE_RE.match(name) else None
 
 
+def _service_device(root):
+    """The name the installed managed service pins (COM8_SELF in the
+    installer's ledger), when that service runs this same state root."""
+    data = os.environ.get("COMMUNICATE_DATA") or os.path.join(
+        os.path.expanduser("~"), ".local", "share", "communicate")
+    ledger = _read_json(os.path.join(data, "install.json"), None)
+    service = ledger.get("service") if isinstance(ledger, dict) else None
+    env = service.get("environment") if isinstance(service, dict) else None
+    if not isinstance(env, dict):
+        return None
+    state = env.get("COMM_STATE") or service.get("state")
+    if (not isinstance(state, str) or not state
+            or os.path.realpath(os.path.join(state, "com8")) != os.path.realpath(root)):
+        return None
+    name = env.get("COM8_SELF")
+    return name.strip() if isinstance(name, str) and name.strip() else None
+
+
 def resolve_device(root=None):
     """The device name and where it came from: (name, source), source one of
-    "explicit", "saved", "recorded", "default". Reads only."""
+    "explicit", "service", "saved", "recorded", "default". Reads only."""
     explicit = os.environ.get("COM8_SELF")
     if explicit:
         return explicit, "explicit"
     root = root or state_root()
+    service = _service_device(root)
+    if service:
+        return service, "service"
     saved = _read_json(os.path.join(root, DEVICE_FILE), None)
     name = saved.get("device") if isinstance(saved, dict) else None
     if isinstance(name, str) and _DEVICE_RE.match(name):

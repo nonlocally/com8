@@ -44,9 +44,15 @@ try {
   assert.notEqual(fresh, os.hostname().split(".")[0].toLowerCase());
   assert.deepEqual(kernelName(), { device: fresh, source: "default" }, "the service and com8 start disagree");
 
-  // An upgrade keeps the name the installed service already records, even a DHCP-assigned hostname.
-  const recorded = { environment: { COM8_SELF: "dhcp-pool-10-0-0-7", PATH: "/usr/bin:/bin" } };
+  // An upgrade keeps the name the installed service already records (in the ledger), even a DHCP-assigned
+  // hostname, and `com8 start` (the kernel) reads the same record, so both give one name.
+  const recorded = { environment: { COM8_SELF: "dhcp-pool-10-0-0-7", COMM_STATE: process.env.COMM_STATE, PATH: "/usr/bin:/bin" },
+    state: process.env.COMM_STATE };
+  fs.mkdirSync(process.env.COMMUNICATE_DATA, { recursive: true });
+  fs.writeFileSync(path.join(process.env.COMMUNICATE_DATA, "install.json"), JSON.stringify({ schema: 1, service: recorded }));
   assert.equal(await preview(recorded), "dhcp-pool-10-0-0-7");
+  assert.deepEqual(kernelName(), { device: "dhcp-pool-10-0-0-7", source: "service" });
+  fs.rmSync(path.join(process.env.COMMUNICATE_DATA, "install.json"));
 
   // An earlier daemon's name (no service): the kernel resolver keeps it for the service too.
   fs.mkdirSync(path.join(temp, "state/com8"), { recursive: true });
@@ -54,6 +60,7 @@ try {
   assert.equal(await preview(null), "dhcp-pool-9-9-9-9");
 
   // An explicit name wins over both.
+  fs.writeFileSync(path.join(process.env.COMMUNICATE_DATA, "install.json"), JSON.stringify({ schema: 1, service: recorded }));
   process.env.COM8_SELF = "studio";
   assert.equal(await preview(recorded), "studio");
   delete process.env.COM8_SELF;

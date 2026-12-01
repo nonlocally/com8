@@ -40,8 +40,8 @@ const socketLine = (daemon) => {
   } catch (error) { return `unknown (${error.message})`; }
 };
 // The name this device's daemon runs (or will run) under, from the one shared resolver. Never fatal to a plan.
-const deviceLine = (priorEnvironment) => {
-  try { return describeDevice(resolveDevice({ priorEnvironment })); }
+const deviceLine = () => {
+  try { return describeDevice(resolveDevice()); }
   catch (error) { return `unknown (${error.message})`; }
 };
 
@@ -483,7 +483,7 @@ function showDefaultPlan(f) {
   if (f.codex) log(executable("codex") ? `  - register COM8 with Codex (${codexHome()})` : "  - skip Codex: its CLI is not on PATH");
   if (f.antigravity || saved.clients?.antigravity) log(executable("agy") ? `  - install the COM8 plugin in Antigravity CLI (${antigravityStore()})` : "  - skip Antigravity CLI: agy is not on PATH");
   log(!f.noService && (f.service || saved.service) ? "  - refresh the installed daemon service" : "  - leave the daemon service unchanged");
-  log(`  - this device's COM8 name: ${deviceLine(saved.service?.environment)}`);
+  log(`  - this device's COM8 name: ${deviceLine()}`);
   log("Preview without changes: com8 setup --dry-run. Choose clients with --claude, --codex, --antigravity or --no-clients, or run com8 setup in a terminal for guided setup.");
 }
 
@@ -509,7 +509,7 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       if (f.codex) await codexInstall(true, integration);
       if (antigravity) antigravityPlan(integration, saved.clients?.antigravity, { named: f.antigravity, log });
       if (!f.noService && (f.service || saved.service)) await installService(true, undefined, saved.service, { inherit: f.serviceInherit });
-      log(`[dry-run] this device's COM8 name: ${deviceLine(saved.service?.environment)}`);
+      log(`[dry-run] this device's COM8 name: ${deviceLine()}`);
     }
     return;
   }
@@ -680,7 +680,7 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       log(`current -> ${dest}`);
       log(`CLI: ${path.join(bins, "com8")} (add ${bins} to PATH if needed)`);
       log(serviceChanged ? "durable daemon service installed" : "daemon service unchanged; use com8 start or com8 setup --service when needed");
-      log(`this device's COM8 name: ${deviceLine(next.service?.environment)}`);
+      log(`this device's COM8 name: ${deviceLine()}`);
       log("done — run the installed com8 doctor; local operation needs no hosted invitation.");
     } catch (error) {
       switchCurrent(previous);
@@ -856,10 +856,9 @@ export async function runDoctor() {
   }
   const daemon = await daemonRequest();
   rows.push(["running daemon", daemon?.ok ? `pid=${daemon.self?.pid} kernel=${daemon.self?.version} release=${daemon.self?.release || "unreported"} state=${daemon.self?.state_root}` : "not running (not started by doctor)"]);
-  const ledgerService = readJson(ledgerPath()).service;
   rows.push(["device name", daemon?.ok && daemon.self?.device
     ? describeDevice({ device: daemon.self.device, source: daemon.self.device_source || "running" })
-    : `${deviceLine(ledgerService?.environment)}; the daemon is not running`]);
+    : `${deviceLine()}; the daemon is not running`]);
   rows.push(["COM8 sockets", socketLine(daemon)]);
   if (daemon?.self?.source_file) rows.push(["daemon loaded source", daemon.self.source_file]);
   if (daemon?.self?.source_commit) rows.push(["daemon loaded commit", daemon.self.source_commit]);

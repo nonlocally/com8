@@ -373,12 +373,14 @@ it once, in this order, and the same rule serves `com8 start`, `com8 setup
 --service`, the setup preview and `com8 doctor`:
 
 1. `COM8_SELF`, when it is set;
-2. the name an existing installation already uses: the installed service's
-   `COM8_SELF`, the running daemon's name, the name saved in
-   `~/.local/state/communicate/com8/device.json`, or the name an earlier
-   release's daemon last ran under (an upgrade keeps it, even a
-   DHCP-assigned hostname);
-3. on a new installation, a neutral name such as `mac-3f9a2c`.
+2. the name the installed managed service pins (its `COM8_SELF`, recorded by
+   setup);
+3. the name saved in `~/.local/state/communicate/com8/device.json` at an
+   earlier start;
+4. the name an earlier release's daemon last ran under (an upgrade keeps it,
+   even a DHCP-assigned hostname; a running daemon records its name as it
+   runs);
+5. on a new installation, a neutral name such as `mac-3f9a2c`.
 
 The daemon saves the name it runs under in `device.json` at start. The neutral
 name is a hash of the machine's hardware or system identifier and your account's
@@ -391,7 +393,9 @@ and hub that addresses this one. To reach this machine over SSH, cards, `pair`
 and `adopt` still use the Tailscale name or the hostname, which a device name
 need not be.
 
-To choose the name yourself, set it where the daemon starts:
+To choose the name yourself, set it where the daemon starts. With a managed
+service, set it through setup, because the service's name comes before a saved
+one:
 
 ```sh
 COM8_SELF=studio com8 start                      # an unmanaged daemon

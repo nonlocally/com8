@@ -117,19 +117,15 @@ export function executable(name) {
   }
   return null;
 }
-// One device-name resolver for the installer and the kernel, so `com8 start`
-// and `com8 setup --service` give one machine one name. An explicit COM8_SELF
-// wins; then a name this installation already records (the installed
-// service's COM8_SELF, then the running daemon's); then the kernel's own
-// resolver (its saved name, an earlier daemon's name, or the neutral default),
-// asked read-only, so a preview saves nothing. Never the hostname.
+// The device name comes from the kernel's one resolver (lib/com8.py
+// resolve_device), the same order `com8 start` uses: COM8_SELF, the installed
+// service's recorded name (from this ledger), the name saved at an earlier
+// start, the name an earlier daemon ran under, or the neutral default. Asked
+// read-only, so a preview saves nothing. Never the hostname.
 export const DEVICE_SOURCES = {
-  explicit: "set by COM8_SELF", service: "kept from the installed service", running: "kept from the running daemon",
+  explicit: "set by COM8_SELF", service: "kept from the installed service", running: "reported by the running daemon",
   saved: "saved at an earlier start", recorded: "kept from an earlier daemon", default: "new neutral default; set COM8_SELF to choose another" };
-export function resolveDevice({ py, priorEnvironment, incumbent, kernel = kernelFile } = {}) {
-  if (process.env.COM8_SELF) return { device: process.env.COM8_SELF, source: "explicit" };
-  if (priorEnvironment?.COM8_SELF) return { device: priorEnvironment.COM8_SELF, source: "service" };
-  if (incumbent?.self?.device) return { device: incumbent.self.device, source: "running" };
+export function resolveDevice({ py, kernel = kernelFile } = {}) {
   const result = spawnSync(py || python(), ["-B", kernel, "selfname", "--json"],
     { encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"] });
   let answer = null;
@@ -317,7 +313,7 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
   const py = python();
   assertManagedPath(stateRoot());
   const incumbent = dry ? null : await daemonRequest("status", 3000, true);
-  const device = resolveDevice({ py, priorEnvironment: priorRecord?.environment, incumbent }).device;
+  const device = resolveDevice({ py }).device;
   const definition = serviceDefinition(process.platform, py, device, { ...options, environment: priorRecord?.environment });
   assertManagedPath(definition.path);
   const receipt = { label: definition.label, scope: definition.scope, path: definition.path, python: py, environment: definition.environment };
