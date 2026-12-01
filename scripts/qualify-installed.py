@@ -452,7 +452,11 @@ class Qualification:
                 require(sha(previous / "vendor/release.json") != sha(runtime / "vendor/release.json"), "upgrade requires two distinct release manifests")
                 old_copy = self.base / "previous artifact"
                 shutil.copytree(previous, old_copy, symlinks=True)
-                self.cli(old_copy, "setup", "--no-clients", "--no-service")
+                # Installing the previous release over the candidate is a deliberate downgrade. Releases from 0.7.1
+                # refuse it without --allow-downgrade; earlier ones reject that flag as unknown.
+                guard = old_copy / "src/runtime-selection.mjs"
+                downgrade = ["--allow-downgrade"] if guard.exists() and "--allow-downgrade" in guard.read_text() else []
+                self.cli(old_copy, "setup", *downgrade, "--no-clients", "--no-service")
                 old = self.installed()
                 # Create state through the old installed CLI, not just through
                 # the candidate before switching payloads.

@@ -83,7 +83,7 @@ function nextArtifact() {
   const next = path.join(temp, "next-artifact"); fs.mkdirSync(next);
   for (const name of ["src", "vendor", "package.json", "LICENSE"]) fs.cpSync(path.join(pkg, name), path.join(next, name), { recursive: true });
   fs.symlinkSync(path.join(pkg, "node_modules"), path.join(next, "node_modules"));
-  const metadata = JSON.parse(fs.readFileSync(path.join(next, "package.json"))); metadata.version = "0.3.1-fixture";
+  const metadata = JSON.parse(fs.readFileSync(path.join(next, "package.json"))); metadata.version = "99.0.0-fixture";
   fs.writeFileSync(path.join(next, "package.json"), JSON.stringify(metadata));
   const file = path.join(next, "vendor/release.json"), manifest = JSON.parse(fs.readFileSync(file)); manifest.version = metadata.version;
   for (const [prefix, rows] of [["vendor", manifest.files], ["", manifest.packageFiles]])

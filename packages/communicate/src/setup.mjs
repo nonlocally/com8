@@ -1,7 +1,7 @@
 // setup/doctor for @aadarwal/communicate — stabilize the payload, register
 // both ecosystems, reversibly. Never touches CLI-owned plugin state files;
 // never hand-edits ~/.codex/config.toml.
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, symlinkSync, renameSync, readlinkSync, realpathSync, chmodSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, symlinkSync, renameSync, readlinkSync, realpathSync, chmodSync, lstatSync, statSync, accessSync, constants } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -10,6 +10,7 @@ import { copyRuntimeDependencies, hasRuntimeDependencies } from "./runtime-deps.
 import { home, dataRoot, currentLink, ledgerPath, readJson, writeJson, hash, linkTarget, switchCurrent,
   withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus, serviceDomainReport, launchdPreflight, servicePathReport, servicePython } from "./lifecycle.mjs";
 import { communicateCli } from "./paths.mjs";
+import { activeRelease, launcherPackage, compareVersions, quote, readRegular, GUARD_SINCE } from "./runtime-selection.mjs";
 import { buildIntegration, removeIntegration } from "./integration.mjs";
 import { readCodexSettings, writeCodexSettings } from "./codex-settings.mjs";
 import { antigravityStore, antigravityRun, antigravityPlan, antigravityUninstall, antigravityLeave, antigravityShipped,
@@ -482,7 +483,7 @@ function showDefaultPlan(f) {
   log("Preview without changes: com8 setup --dry-run. Choose clients with --claude, --codex, --antigravity or --no-clients, or run com8 setup in a terminal for guided setup.");
 }
 
-export async function runSetup(argv, { narratePlan = false } = {}) {
+export async function runSetup(argv, { narratePlan = false, shellPath } = {}) {
   const f = parseFlags(argv);
   if (!f.uninstall && f.claude) assertManagedPath(settingsPath());
   if (!f.uninstall && f.codex) assertManagedPath(path.join(codexHome(), "config.toml"));
@@ -675,7 +676,14 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       // The ledger is saved: this run's copy of what the client held is not needed, unless it is the original's.
       antigravity?.settle(next.clients.antigravity);
       log(`current -> ${dest}`);
-      log(`CLI: ${path.join(bins, "com8")} (add ${bins} to PATH if needed)`);
+      log(`CLI: ${path.join(bins, "com8")}`);
+      // Activation is complete and recorded: a report that cannot be made must not undo it.
+      try {
+        for (const [key, text] of pathFindings("com8", "com8.mjs", shellPath))
+          log(key === "link" ? `     ${text}` : `${key === "release" ? "com8 on PATH" : key}: ${text}`);
+        const leftovers = homiLeftovers(shellPath).length;
+        if (leftovers) log(`HOMI-era leftovers: ${leftovers} found; com8 doctor lists them with the steps to remove them by hand (COM8 never removes them)`);
+      } catch (error) { log(`note: could not inspect com8 on PATH (${error.message}); com8 doctor reports it`); }
       log(serviceChanged ? "durable daemon service installed" : "daemon service unchanged; use com8 start or com8 setup --service when needed");
       log("done — run the installed com8 doctor; local operation needs no hosted invitation.");
     } catch (error) {
@@ -808,7 +816,112 @@ export async function runRollback(argv = []) {
   });
 }
 
-export async function runDoctor() {
+// Reading the launchers on PATH: each is identified from the package files beside it and never run. One older than
+// the active release installs itself over it on setup or update (launchers before GUARD_SINCE without asking), so setup and
+// doctor name the full path to use instead and the line or link that puts the active release's launcher first.
+// Report only: COM8 changes no PATH and no shell file, and removes nothing it did not install.
+const homeRelative = (dir) => dir === home() || dir.startsWith(home() + path.sep) ? "$HOME" + dir.slice(home().length) : dir;
+const pathLine = (dir) => /["$`\\]/.test(dir) ? `export PATH=${quote(dir)}:"$PATH"` : `export PATH="${homeRelative(dir)}:$PATH"`;
+const present = (file) => { try { lstatSync(file); return true; } catch { return false; } };
+// The PATH being reported: the shell's, which guided setup passes on, since it runs setup and doctor with the
+// directories of the tools it selected put first.
+const pathDirs = (shellPath) => (shellPath ?? process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+function firstOnPath(name, shellPath) {
+  for (const dir of pathDirs(shellPath)) {
+    const file = path.join(dir, name);
+    // As a shell does, only an executable regular file (or a link to one) counts; a directory or a FIFO does not.
+    try { accessSync(file, constants.X_OK); if (statSync(file).isFile()) return file; } catch {}
+  }
+  return null;
+}
+// A HOMI-era shim names homi in its link or its (small) text; COM8's launchers never do.
+function homiShaped(file) {
+  try {
+    if (lstatSync(file).isSymbolicLink() && /homi/i.test(readlinkSync(file))) return true;
+    const real = realpathSync(file);
+    const stat = statSync(real);
+    return stat.isFile() && stat.size <= 65536 && /homi/i.test(readFileSync(real, "utf8"));
+  } catch { return false; }
+}
+
+function pathFindings(command, entry, shellPath) {
+  const active = activeRelease(entry);
+  if (!active) return [];
+  const found = firstOnPath(command, shellPath), pkg = found ? launcherPackage(found) : null;
+  if (pkg && pkg.dir === active.dir) return [];
+  const out = [], own = active.launcher;
+  if (pkg) {
+    let owner = null;
+    try { owner = statSync(pkg.real).uid; } catch {}
+    const foreign = owner !== null && owner !== process.getuid(), order = compareVersions(pkg.version, active.version);
+    const what = pkg.version ? `COM8 ${pkg.version} (${pkg.dir})` : homiShaped(found) ? "a HOMI-era shim, not a COM8 launcher" : "not the active release's launcher; no COM8 package files are beside it";
+    out.push(["release", `${found} is ${what}${foreign ? ", owned by another account" : ""}` +
+      (order === -1 ? `: OLDER than the active release COM8 ${active.version}`
+        : order === 1 ? `: newer than the active release COM8 ${active.version}; activate it with ${quote(found)} update`
+        : order === 0 ? ": the same version as the active release, from another copy" : "")]);
+    // A newer copy needs activating, not avoiding; another copy of this version is harmless while it stays the user's.
+    if (order === 1 || (order === 0 && !foreign)) return out;
+    const guarded = compareVersions(pkg.version, GUARD_SINCE) !== -1;
+    out.push(["warning", (order !== -1 ? "While that copy comes first on PATH, "
+      : guarded ? `its setup and update refuse to install COM8 ${pkg.version} over ${active.version}, but launchers before ${GUARD_SINCE} do not. Until that copy is upgraded or removed from PATH, `
+      : `its setup or update installs COM8 ${pkg.version} over ${active.version} without asking. Until that copy is upgraded or removed from PATH, `) +
+      `run setup, update, uninstall, rollback and doctor by the full path of the active release's launcher: ${quote(own)}`]);
+    if (order === -1 || foreign) out.push(["fix", foreign ? `${pkg.real} belongs to another account, so only that account can upgrade or remove it`
+      : `upgrade or remove ${found}${pkg.real.includes(`${path.sep}Cellar${path.sep}`) ? " (a Homebrew copy: brew upgrade nonlocally/tap/com8, or brew uninstall it)" : ""}`]);
+  }
+  if (path.basename(own) !== command) return out;
+  const bin = path.dirname(own), dirs = pathDirs(shellPath).map((dir) => path.resolve(dir));
+  const ahead = found ? dirs.slice(0, Math.max(0, dirs.indexOf(path.resolve(path.dirname(found))))) : dirs;
+  out.push(["fix", `${found ? `put ${command} from the active release first: ` : `${command} is not on PATH: `}add this line to your shell startup file: ${pathLine(bin)}`]);
+  const link = ahead.find((dir) => {
+    if (dir === bin || !(dir === home() || dir.startsWith(home() + path.sep)) || present(path.join(dir, command))) return false;
+    try { const stat = statSync(dir); return stat.isDirectory() && stat.uid === process.getuid(); } catch { return false; }
+  });
+  if (link) out.push(["link", `or link it from ${link}, which ${found ? "comes earlier" : "is"} on PATH: ln -s ${quote(own)} ${quote(path.join(link, command))}`]);
+  return out;
+}
+
+// What the HOMI-named releases (before 0.6.0) may have left: commands, a login service, state and an old payload.
+// Listed with the step to remove each by hand (docs/INSTALL.md, "Leftovers from HOMI"); COM8 never removes them.
+function homiLeftovers(shellPath) {
+  const rows = [], seen = new Set();
+  // A link that an earlier setup recorded in this installation's ledger is removed by com8 uninstall as well.
+  let recorded = [];
+  try { recorded = Object.keys(readJson(ledgerPath()).links || {}).map((link) => path.resolve(link)); } catch {}
+  for (const dir of [...pathDirs(shellPath), path.join(home(), ".local/bin"), path.join(dataRoot(), "bin")])
+    for (const name of ["homi", "communicate", "com8"]) {
+      const file = path.join(path.resolve(dir), name);
+      if (seen.has(file) || !present(file)) continue;
+      // A homi command is a link or a regular file; a shim named communicate or com8 must also be HOMI-shaped.
+      if (name === "homi" ? !(lstatSync(file).isSymbolicLink() || lstatSync(file).isFile()) : launcherPackage(file)?.version || !homiShaped(file)) continue;
+      seen.add(file);
+      let link = null, leads = true;
+      try { if (lstatSync(file).isSymbolicLink()) link = readlinkSync(file); } catch {}
+      try { realpathSync(file); } catch { leads = false; }
+      rows.push(["HOMI command", `${file}${link === null ? "" : ` -> ${link}`}${leads ? "" : " (broken)"}${firstOnPath(name, shellPath) === file ? `, the first ${name} on PATH` : ""}; ` +
+        `${recorded.includes(file) ? "com8 uninstall removes it, or remove it by hand" : "remove it by hand when unused"}: rm ${quote(file)}`]);
+    }
+  const darwin = process.platform === "darwin";
+  const units = darwin ? path.join(home(), "Library/LaunchAgents") : path.join(process.env.XDG_CONFIG_HOME || path.join(home(), ".config"), "systemd/user");
+  let names = [];
+  try { names = readdirSync(units).filter((name) => darwin ? /^com\.communicate\.homi(\..+)?\.plist$/.test(name) : /^communicate-homi(-.+)?\.service$/.test(name)); } catch {}
+  for (const name of names) {
+    const file = path.join(units, name);
+    let text = "";
+    try { text = readRegular(file); } catch {}
+    const starts = darwin ? /<key>RunAtLoad<\/key>\s*<true\/>/.test(text) || /<key>KeepAlive<\/key>\s*<(true\/|dict)>/.test(text) : /WantedBy=/.test(text);
+    rows.push(["HOMI service", `${file}${starts ? " starts the HOMI daemon at login" : ""}; remove it by hand: ` + (darwin
+      ? `launchctl bootout "gui/$(id -u)/"${quote(name.slice(0, -".plist".length))}; rm ${quote(file)}`
+      : `systemctl --user disable --now ${quote(name)}; rm ${quote(file)}; systemctl --user daemon-reload`)]);
+  }
+  const state = path.join(stateRoot(), "homi");
+  if (existsSync(state)) rows.push(["HOMI state", `${state} holds HOMI identities and saved messages, which COM8 does not read; keep it while you need them, then move it out of the way by hand`]);
+  const payload = path.join(home(), ".local/share/homi");
+  if (existsSync(payload)) rows.push(["HOMI payload", `${payload}; once no HOMI service or command uses it, remove it by hand: rm -r ${quote(payload)}`]);
+  return rows;
+}
+
+export async function runDoctor({ shellPath } = {}) {
   const rows = [];
   const cur = currentLink();
   const payloadOk = existsSync(cur) && existsSync(path.join(cur, "vendor", "bin", "communicate"));
@@ -832,9 +945,14 @@ export async function runDoctor() {
   const legacyPointer = path.join(dataRoot(), "repo-path");
   if (existsSync(legacyPointer)) rows.push(["legacy checkout pointer", readFileSync(legacyPointer, "utf8").trim()]);
   for (const command of ["com8", "communicate"]) {
-    const resolved = executable(command);
+    const resolved = firstOnPath(command, shellPath);
     rows.push([`${command} on PATH`, resolved ? `${resolved} -> ${realpathSync(resolved)}` : "not on PATH"]);
   }
+  try {
+    for (const [command, entry] of [["com8", "com8.mjs"], ["communicate", "cli.mjs"]])
+      for (const [key, text] of pathFindings(command, entry, shellPath)) rows.push([`${command} on PATH ${key}`, text]);
+    rows.push(...homiLeftovers(shellPath));
+  } catch (error) { rows.push(["PATH launchers", `could not be inspected: ${error.message}`]); }
   if (payloadOk) {
     const manifest = readJson(path.join(cur, "vendor/release.json"));
     rows.push(["source commit", `${manifest.source?.commit || "unknown"}${manifest.source?.dirty ? " (modified checkout)" : ""}`]);

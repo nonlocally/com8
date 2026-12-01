@@ -4,20 +4,28 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { pkgDir, communicateCli } from "./paths.mjs";
-import { dispatchActive } from "./runtime-selection.mjs";
+import { dispatchActive, lifecycleArgs, versionReport } from "./runtime-selection.mjs";
 
-const [cmd, ...rest] = process.argv.slice(2);
+const [cmd, ...given] = process.argv.slice(2);
+const lifecycle = ["setup", "update", "uninstall", "rollback", "doctor"].includes(cmd);
+// version names the active release and, when it differs, this launcher, so it is answered here.
+const local = lifecycle || cmd === "version" || cmd === "--version";
 
-const version = () => {
-  const v = JSON.parse(readFileSync(path.join(pkgDir, "package.json"), "utf8")).version;
-  const vp = path.join(pkgDir, "vendor", "VERSION");
+const describe = (dir) => {
+  const v = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8")).version;
+  const vp = path.join(dir, "vendor", "VERSION");
   const stamp = existsSync(vp) ? readFileSync(vp, "utf8").trim() : "unvendored";
-  console.log(`@aadarwal/communicate ${v} (payload ${stamp})`);
+  return `@aadarwal/communicate ${v} (payload ${stamp})`;
+};
+const version = () => {
+  const { line, note } = versionReport("cli.mjs", "@aadarwal/communicate", describe);
+  console.log(line);
+  if (note) console.error(`note: ${note}`);
 };
 
 try {
-if (!["setup", "update", "uninstall", "rollback", "doctor"].includes(cmd) &&
-    dispatchActive("cli.mjs", process.argv.slice(2))) {
+const rest = lifecycle ? lifecycleArgs("cli.mjs", cmd, given) : given;
+if (rest === null || (!local && dispatchActive("cli.mjs", process.argv.slice(2)))) {
   // The selected release supplied the result and exit status.
 } else switch (cmd) {
   case undefined:
