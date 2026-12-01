@@ -12,9 +12,28 @@
 
 _codex_state_dir() { printf '%s/codex\n' "$COMM_STATE"; }
 
+# A thread name becomes part of a file name in the codex state folder, and it
+# can come from an agent (the MCP codex_ask tool): letters, digits and . _ -
+# only (spelled out, not as ranges, so no locale widens them). Refused before
+# any path is built, and shown only through printf %q.
+_codex_check_thread() {
+  case "$1" in
+    ""|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*)
+      die "invalid codex thread $(printf %q "$1"): use letters, digits and . _ - only";;
+  esac
+}
+
+# The thread-id file for <device, thread>, always directly inside the codex
+# state folder: the thread is checked here, where the path is built, so every
+# entry (MCP, `codex ask --thread`, any script) is covered, and the result
+# must sit in that folder. Called as $(...): callers must stop on failure.
 _codex_thread_file() {
-  local dev="$1" thread="$2"
-  printf '%s/%s.%s.id\n' "$(_codex_state_dir)" "$(printf '%s' "$dev" | tr '/@: ' '____')" "$thread"
+  local dev="$1" thread="$2" dir file
+  _codex_check_thread "$thread"
+  dir="$(_codex_state_dir)"
+  file="$dir/$(printf '%s' "$dev" | tr '/@: ' '____').$thread.id"
+  [ "${file%/*}" = "$dir" ] || die "refusing codex thread file outside $dir"
+  printf '%s\n' "$file"
 }
 
 # Parse codex --json JSONL on stdin -> "<thread_id>\t<final agent text>".
@@ -135,12 +154,13 @@ codex_ask() {
     esac
   done
   [ "${#msg[@]}" -gt 0 ] || die "empty message"
+  _codex_check_thread "$thread"
   device_reachable "$dev" || die "device '$dev' not reachable over ssh"
   [ -n "$(codex_probe "$dev")" ] || die "codex is not installed on '$dev'"
 
   local text; text="$(printf '%s ' "${msg[@]}")"; text="${text% }"
   local sandbox="read-only"; [ "$auto" -eq 1 ] && sandbox="workspace-write"
-  local tf; tf="$(_codex_thread_file "$dev" "$thread")"; mkdir -p "$(dirname "$tf")"
+  local tf; tf="$(_codex_thread_file "$dev" "$thread")" || exit 1; mkdir -p "$(dirname "$tf")"
   local tid=""; [ "$fresh" -eq 0 ] && [ -f "$tf" ] && tid="$(cat "$tf")"
 
   local mopt=""; [ -n "$model" ] && mopt="-m $(comm_shq "$model")"

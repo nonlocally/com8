@@ -36,7 +36,9 @@ for suite in com8-seat-menu com8-core com8-seat com8-spawn com8-ask com8-link co
 done
 bash "$ROOT/scripts/test-com8-move.sh"
 bash "$ROOT/scripts/test-ask.sh"
+bash "$ROOT/scripts/test-codex-thread.sh"
 bash "$ROOT/scripts/test-bus.sh"
 node "$ROOT/scripts/test-com8-mcp-interface.mjs"
+node "$ROOT/scripts/test-com8-mcp-codex-thread.mjs"
 npm --prefix "$ROOT/packages/communicate" test
 printf 'PASS: retained core, namespace, seat, bus and package regressions\n'
