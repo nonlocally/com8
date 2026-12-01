@@ -472,6 +472,79 @@ class TrailingNewline(Checks):
             self.assertNotEqual(r.returncode, 0, (bash, r.stdout))
 
 
+RAW = "\x1b]0;owned\x07\x1b[2J\x1b[31m\nFAKE: paired ok\x9b0m"
+
+
+def assert_no_raw(test, out):
+    """No raw control byte (C0 but newline, DEL, C1) and no forged line."""
+    for line in out.split("\n"):
+        for c in line:
+            test.assertFalse(ord(c) < 32 and c != "\t" or 127 <= ord(c) < 160,
+                             "raw control %r reached the screen: %r" % (c, out))
+        test.assertFalse(line.startswith("FAKE:"), "a far text broke the line: %r" % out)
+
+
+class FarTextIsShownEscaped(Checks):
+    """Text a far daemon or a far host wrote (errors as well as successes)
+    reaches the screen only through _shown."""
+
+    def test_pair_shows_far_texts_escaped(self):
+        def far_side(addr, cmd, timeout=25):
+            if cmd == "true":
+                return 0, ""
+            if "current/vendor/bin/com8;" in cmd:
+                return 0, "/far/share/communicate/current/vendor/bin/com8"
+            if "status --json" in cmd:
+                return 0, json.dumps({"self": {"device": "far" + RAW, "version": com8.COM8_VERSION}})
+            if " --check --json" in cmd:
+                return 0, json.dumps({"ok": False, "err": RAW})
+            if " link " in cmd:
+                return 1, RAW
+            if " init " in cmd:
+                return 1, RAW
+            return 0, ""
+
+        def near_daemon(req, timeout=10.0):
+            op = req.get("op")
+            if op == "user":
+                return {"ok": True, "device": "mydev", "user": {"handle": "me"}}
+            if op == "link":
+                return {"ok": True}
+            if op == "link-check":
+                return {"ok": False, "transport": "up", "err": RAW}
+            return {"ok": False, "err": "fixture"}
+        with mock.patch.object(com8, "_pair_ssh", far_side), \
+                mock.patch.object(com8, "_call", near_daemon), \
+                mock.patch.dict(os.environ, {"COMM_STATE": str(T / "pair-state")}):
+            rc, out = quiet(com8._cli_pair, ["user@host", "--addr-me", "me@hub"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("here->there FAILED", out)
+        self.assertIn("there->here FAILED", out)
+        self.assertIn("FAILED to create", out)
+        assert_no_raw(self, out)
+
+    def test_remote_seat_results_and_errors_are_shown_escaped(self):
+        for argv, reply in ((["seat", "state", "beta:%1"], {"ok": True, "state": RAW}),
+                            (["seat", "state", "beta:%1"], {"ok": False, "err": RAW}),
+                            (["seat", "read", "beta:%1"], {"ok": False, "err": RAW}),
+                            (["seat", "send", "beta:%1", "hi"], {"ok": False, "err": RAW}),
+                            (["seat", "spawn", "--device", "beta", "--", "bash"], {"ok": True, "seat": RAW}),
+                            (["seat", "respond", "beta:%1"], {"ok": True, "responded": RAW}),
+                            (["seat", "kill", "beta:%1"], {"ok": False, "err": RAW})):
+            with mock.patch.object(com8, "_call", lambda req, timeout=10.0, reply=reply: reply):
+                _rc, out = quiet(com8.cli_call, argv)
+            assert_no_raw(self, out)
+            self.assertIn("[non-printable characters shown escaped]", out, argv)
+
+    def test_move_shows_the_far_hosts_errors_escaped(self):
+        caller = MoveEntry.caller_for("user@host")
+        with mock.patch.object(com8, "_ssh_run", lambda *a, **k: (255, "", RAW)):
+            r = com8._move_run(caller, "agent", "dev")
+        self.assertFalse(r.get("ok"), r)
+        assert_no_raw(self, r["err"])
+        self.assertIn("[non-printable characters shown escaped]", r["err"])
+
+
 class PairEntry(Checks):
     """pair: the typed address and --addr-me, and the far-side reverse dial."""
 

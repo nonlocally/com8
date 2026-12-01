@@ -3029,7 +3029,7 @@ class Com8:
                 try:
                     resp = self._recv_envelope(device, env)
                 except Exception as e:
-                    self.log("recv envelope failed:", device, e)
+                    self.log("recv envelope failed:", device, _shown(str(e), 500))
                     resp = {"ok": False, "err": str(e)}
         if resp is not None:
             try:
@@ -3408,7 +3408,7 @@ class Com8:
                             os.replace(fp, os.path.join(dead, fn))
                         except OSError:
                             pass
-                        self.log("link", dev, "dead-lettered", fn, "—", e)
+                        self.log("link", dev, "dead-lettered", fn, "—", _shown(str(e), 500))
                         continue
                     except (OSError, ValueError) as e:
                         st["backoff_s"] = (1 if not st.get("backoff_s")
@@ -4311,7 +4311,7 @@ def _cli_adopt(args):
     rc, out = ha._run_ssh(addr, ha.probe_script(my_addr, hub_material),
                           timeout=45)
     if rc != 0 and "=" not in out:
-        print("  probe                    FAILED (%s)" % out.strip()[:120])
+        print("  probe                    FAILED (%s)" % _shown(out.strip(), 120))
         print("  fix: make `ssh %s true` work, then re-run." % addr)
         if rc == 124 or "tailscale" in out.lower():
             # A HANG (rather than a refusal) on a tailnet device is almost
@@ -4649,7 +4649,8 @@ def _cli_pair(args):
             unit_state, foreign = far_unit_state()
             if unit_state == "foreign":
                 print("  [2/7] far daemon            REFUSED — %s is a service definition "
-                      "pair did not write; it is left untouched" % ", ".join(foreign))
+                      "pair did not write; it is left untouched"
+                      % ", ".join(_shown(u, 300) for u in foreign))
                 print("        fix, on %s:  com8 setup --service   (an installed release "
                       "manages its own daemon) — or re-run pair with --no-persist to "
                       "leave the service alone" % addr)
@@ -4681,7 +4682,7 @@ def _cli_pair(args):
             if sock_d:
                 far_prod_env[0] = "COM8_SOCK_DIR=%s " % shlex.quote(sock_d)
                 print("        (far /tmp/cc-socks belongs to another user — "
-                      "using %s)" % sock_d)
+                      "using %s)" % _shown(sock_d, 300))
         if no_persist or far_home:
             far_start_nohup()
         else:
@@ -4755,7 +4756,7 @@ def _cli_pair(args):
             # An installed release runs its immutable payload; the staged
             # kernel under ~/.local/share/com8 is a path it never reads.
             print("  [2/7] far daemon            %s (stale) — an INSTALLED release; "
-                  "staging cannot upgrade it" % (far_ver or "unversioned"))
+                  "staging cannot upgrade it" % _shown(far_ver or "unversioned"))
             print("        fix, on %s:  com8 update   (its own release channel; a "
                   "managed service restarts on the new payload)" % addr)
             fail = 1
@@ -4764,7 +4765,7 @@ def _cli_pair(args):
             # kernel under ~/.local/share is a path it never reads, so pushing
             # files would be theater. Say exactly what updates it.
             print("  [2/7] far daemon            %s (stale) — a REPO install; "
-                  "staging cannot upgrade it" % (far_ver or "unversioned"))
+                  "staging cannot upgrade it" % _shown(far_ver or "unversioned"))
             print("        fix, on %s:  git -C <communicate checkout> pull && "
                   "communicate com8 stop   (KeepAlive respawns the new kernel)"
                   % addr)
@@ -4792,16 +4793,16 @@ def _cli_pair(args):
             new_ver = _ver_of(far_status_raw)
             if new_ver == COM8_VERSION:
                 print("  [2/7] far daemon            %s (stale) -> pushed kernel "
-                      "v%s, restarted, VERIFIED" % (far_ver or "unversioned",
+                      "v%s, restarted, VERIFIED" % (_shown(far_ver or "unversioned"),
                                                     COM8_VERSION))
             else:
                 print("  [2/7] far daemon            upgrade did NOT take "
                       "(still %s) — its unit points at another kernel"
-                      % (new_ver or "unversioned"))
+                      % _shown(new_ver or "unversioned"))
                 fail = 1
         else:
             print("  [2/7] far daemon            v%s (%s)"
-                  % (far_ver, "installed release, current"
+                  % (_shown(far_ver), "installed release, current"
                      if far_prefix[0] == "installed" else "current"))
     # One truth for step 7: is the far kernel current ENOUGH to be asked for a
     # measured check (an old cli_call silently treats `link --check` as a
@@ -4821,12 +4822,12 @@ def _cli_pair(args):
         fardev = None
     if not mydev or not fardev:
         print("  [3/7] device names          FAILED to read (here: %s, there: %s)"
-              % (mydev, fardev))
+              % (mydev, _shown(fardev)))
         return 1
     if name_override and name_override != fardev and not far_home:
         print("  [3/7] device names          note: --name %s ignored — the far daemon "
-              "calls itself %s (the wire wins)" % (name_override, fardev))
-    print("  [3/7] device names          here: %s   there: %s" % (mydev, fardev))
+              "calls itself %s (the wire wins)" % (name_override, _shown(fardev)))
+    print("  [3/7] device names          here: %s   there: %s" % (mydev, _shown(fardev)))
     if mydev == fardev:
         print("        FAILED: both daemons claim the same device name — set COM8_SELF "
               "on one and retry")
@@ -4877,7 +4878,7 @@ def _cli_pair(args):
         back = ("--addr %s" % shlex.quote(my_addr)) if reverse_ok else ""
     rc2, out2 = far_cli(("link %s %s" % (shlex.quote(mydev), back)).strip())
     if rc2 != 0:
-        print("  [5/7] link there -> here    FAILED to create: %s" % out2)
+        print("  [5/7] link there -> here    FAILED to create: %s" % _shown(out2, 500))
         fail = 1
     elif reverse_ok:
         print("  [5/7] link there -> here    created (%s)" % my_addr)
@@ -4900,11 +4901,11 @@ def _cli_pair(args):
         if rc3 == 0:
             print("  [6/7] user sync             @%s written to the far user.json" % handle)
         elif "already claimed" in out3:
-            print("  [6/7] user sync             REFUSED — far device is %s" % out3.strip())
+            print("  [6/7] user sync             REFUSED — far device is %s" % _shown(out3.strip(), 500))
             print("        re-run with --force-handle to overwrite it.")
             fail = 1
         else:
-            print("  [6/7] user sync             FAILED: %s" % out3.strip())
+            print("  [6/7] user sync             FAILED: %s" % _shown(out3.strip(), 500))
             fail = 1
 
     # [7/7] round trips — the verdict. The word MEASURED prints only when BOTH
@@ -4919,7 +4920,7 @@ def _cli_pair(args):
         fwd_ms = None
         fail = 1
     else:
-        fwd_line = "here->there FAILED (%s)" % fwd.get("err")
+        fwd_line = "here->there FAILED (%s)" % _shown(fwd.get("err"), 500)
         fail = 1
     rev_ms = None
     if not far_current:
@@ -4938,7 +4939,7 @@ def _cli_pair(args):
                     rev_ms = rev["rtt_ms"]
                     rev_line = "there->here %d ms" % rev_ms
                 elif not rev.get("ok"):
-                    rev_line = "there->here FAILED (%s)" % rev.get("err")
+                    rev_line = "there->here FAILED (%s)" % _shown(rev.get("err"), 500)
             except ValueError:
                 pass
         if rev_ms is None:
@@ -4948,7 +4949,7 @@ def _cli_pair(args):
     print("  [7/7] %s %s    %s" % (header, fwd_line, rev_line))
 
     if not fail:
-        print("paired. Address its agents as <name>@%s; seats/move work once granted." % fardev)
+        print("paired. Address its agents as <name>@%s; seats/move work once granted." % _shown(fardev))
     else:
         print("pair INCOMPLETE — fix the lines above and re-run (pair is idempotent).")
     return fail
@@ -5555,7 +5556,7 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
                                   "ls \"$HOME/.local/bin/communicate\" 2>/dev/null | head -1)\"; "
                                   "printf 'S:%s\\n' \"$(communicate com8 statepath 2>/dev/null)\"")
     if rc != 0:
-        return {"ok": False, "err": ("cannot reach %s (%s): %s" % (dev, addr, err)), "lines": report}
+        return {"ok": False, "err": ("cannot reach %s (%s): %s" % (dev, addr, _shown(err, 500))), "lines": report}
     rhome = rcomm = rstate = ""
     for ln in out.splitlines():
         if ln.startswith("H:"):
@@ -5593,7 +5594,7 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
                             "exit %s: %s) -- refusing to move on a guess. Fix "
                             "the connection, or pass --allow-missing-workspace "
                             "to move anyway."
-                            % (dev, wpath, rc, (werr or "").strip()[-200:]))}
+                            % (dev, wpath, rc, _shown((werr or "").strip()[-200:], 200)))}
         if not probed:
             ws_note = ("workspace : UNVERIFIED on %s (%s) -- the probe failed; "
                        "proceeding by request" % (dev, wpath))
@@ -5622,7 +5623,7 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
         rdir = "%s/.claude/projects/%s" % (rhome, _slug(rproj))
         rc, _, err = _ssh_run(addr, "mkdir -p %s %s" % (_shq(rdir), _shq(rproj)))
         if rc != 0:
-            return {"ok": False, "err": ("target prep failed: %s" % err), "lines": report}
+            return {"ok": False, "err": ("target prep failed: %s" % _shown(err, 500)), "lines": report}
         srcs = [transcript]
         side = os.path.join(os.path.dirname(transcript), sid)
         if os.path.isdir(side):
@@ -5668,7 +5669,7 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
             pass
         _ssh_run(addr, "rm -f %s" % _shq(staged))
         if rc != 0:
-            return {"ok": False, "err": ("arrive on %s failed: %s %s" % (dev, out, err)), "lines": report}
+            return {"ok": False, "err": ("arrive on %s failed: %s %s" % (dev, _shown(out, 500), _shown(err, 500))), "lines": report}
     else:
         # No mailbox file — still claim the name on the target.
         _ssh_run(addr, "%s com8 arrive %s --staged /dev/null --cursor 0"
@@ -6456,8 +6457,9 @@ def cli_call(argv):
             req.update({"cmd": " ".join(rest), "cwd": cwd, "name": winname,
                         "device": dev})
             r = _call(req, timeout=40)
+            # A remote seat op returns the far daemon's own result: shown.
             print(json.dumps(r) if want_json else
-                  r.get("seat") if r.get("ok") else (r.get("err") or "failed"))
+                  _shown(r.get("seat")) if r.get("ok") else _shown(r.get("err") or "failed", 500))
             return 0 if r.get("ok") else 1
         if sub in ("send",):
             if len(sargs) < 2:
@@ -6468,7 +6470,7 @@ def cli_call(argv):
             if r.get("ok"):
                 print("sent")
                 return 0
-            sys.stderr.write((r.get("err") or "failed") + "\n")
+            sys.stderr.write(_shown(r.get("err") or "failed", 500) + "\n")
             return 2 if r.get("sent") else 1
         if sub == "read":
             raw = "--raw" in sargs
@@ -6482,12 +6484,12 @@ def cli_call(argv):
             if r.get("ok"):
                 print(r.get("screen", ""))
                 return 0
-            sys.stderr.write((r.get("err") or "failed") + "\n")
+            sys.stderr.write(_shown(r.get("err") or "failed", 500) + "\n")
             return 1
         if sub == "state":
             req["seat"] = sargs[0] if sargs else ""
             r = _call(req)
-            print(r.get("state") if r.get("ok") else (r.get("err") or "failed"))
+            print(_shown(r.get("state")) if r.get("ok") else _shown(r.get("err") or "failed", 500))
             return 0 if r.get("ok") else 1
         if sub == "wait":
             to = 120.0
@@ -6501,7 +6503,7 @@ def cli_call(argv):
             req.update({"seat": sargs[0] if sargs else "",
                         "decision": "deny" if "--deny" in sargs else "allow"})
             r = _call(req)
-            print(r.get("responded") if r.get("ok") else (r.get("err") or "failed"))
+            print(_shown(r.get("responded")) if r.get("ok") else _shown(r.get("err") or "failed", 500))
             return 0 if r.get("ok") else 1
         if sub == "bind":
             relay = "--relay" in sargs
@@ -6513,12 +6515,12 @@ def cli_call(argv):
             req.update({"seat": pos[0], "name": pos[1], "relay": relay})
             r = _call(req)
             print(("bound (mail relay ON)" if relay else "bound")
-                  if r.get("ok") else (r.get("err") or "failed"))
+                  if r.get("ok") else _shown(r.get("err") or "failed", 500))
             return 0 if r.get("ok") else 1
         if sub in ("kill", "interrupt"):
             req["seat"] = sargs[0] if sargs else ""
             r = _call(req)
-            print("ok" if r.get("ok") else (r.get("err") or "failed"))
+            print("ok" if r.get("ok") else _shown(r.get("err") or "failed", 500))
             return 0 if r.get("ok") else 1
         sys.stderr.write("unknown seat op: %s\n" % sub)
         return 1
@@ -6680,7 +6682,8 @@ def cli_call(argv):
                 print("link %s: round trip %d ms (transport up)"
                       % (args[0], r.get("rtt_ms", -1)))
             else:
-                sys.stderr.write((r.get("err") or "link check failed") + "\n")
+                # A far daemon's own error text can come back here: shown.
+                sys.stderr.write(_shown(r.get("err") or "link check failed", 500) + "\n")
             return 0 if r.get("ok") else 1
         req = {"op": op, "device": args[0]}
         if "--sock" in args:

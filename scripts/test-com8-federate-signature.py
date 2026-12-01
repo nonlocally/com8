@@ -471,11 +471,12 @@ class CardFieldsAreShownSafely(CardFixture):
         self.assertIn("it belongs to", out)
         self.assertNoRawControls(out)
 
-    def test_link_check_shows_the_far_daemons_fields_escaped(self):
-        # A linked device's daemon answers the measured ping with its device,
-        # version and handle; `link --check` prints them, through _shown.
+    @contextlib.contextmanager
+    def far_endpoint(self, device, reply):
+        """A linked device whose daemon answers every envelope with `reply`
+        (the ping's msg_id filled in as its ack)."""
         import socket as socketmod
-        sock = T / "far-pong.sock"
+        sock = T / ("far-%s.sock" % device)
         srv = socketmod.socket(socketmod.AF_UNIX, socketmod.SOCK_STREAM)
         srv.bind(str(sock))
         srv.listen(8)
@@ -497,25 +498,44 @@ class CardFieldsAreShownSafely(CardFixture):
                             break
                         data += part
                     env = json.loads(data.split(b"\n", 1)[0] or b"{}")
-                    conn.sendall((json.dumps({
-                        "ok": True, "ack": env.get("msg_id"), "pong": True,
-                        "device": self.ESC_DEVICE, "version": "9\x07\x1b[2J",
-                        "user": "u\x1b]0;owned\x07"}) + "\n").encode())
+                    conn.sendall((json.dumps(dict(reply, ack=env.get("msg_id"))) + "\n").encode())
         t = threading.Thread(target=serve, daemon=True)
         t.start()
         try:
-            self.assertTrue(call({"op": "link", "device": "farpong", "sock": str(sock)}).get("ok"))
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-                rc = com8.cli_call(["link", "farpong", "--check"])
-            self.assertEqual(rc, 0, out.getvalue())
-            self.assertIn("round trip", out.getvalue())
-            self.assertNoRawControls(out.getvalue())
+            self.assertTrue(call({"op": "link", "device": device, "sock": str(sock)}).get("ok"))
+            yield
         finally:
             stop.set()
             t.join(timeout=5)
             srv.close()
-            call({"op": "unlink", "device": "farpong"})
+            call({"op": "unlink", "device": device})
+
+    def link_check(self, device):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = com8.cli_call(["link", device, "--check"])
+        return rc, out.getvalue()
+
+    def test_link_check_shows_the_far_daemons_fields_escaped(self):
+        # A linked device's daemon answers the measured ping with its device,
+        # version and handle; `link --check` prints them, through _shown.
+        with self.far_endpoint("farpong", {"ok": True, "pong": True, "device": self.ESC_DEVICE,
+                                           "version": "9\x07\x1b[2J", "user": "u\x1b]0;owned\x07"}):
+            rc, out = self.link_check("farpong")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("round trip", out)
+        self.assertNoRawControls(out)
+
+    def test_link_check_shows_the_far_daemons_error_escaped(self):
+        # A far daemon that answers with an error chooses that text too: a
+        # title change, clear screen, colour and a forged success line.
+        forged = ("\x1b]0;owned\x07\x1b[2J\x1b[31m\nlink farerr: round trip 1 ms "
+                  "(far: beta, v0.7.1)\nFAKE: ok\x9b0m")
+        with self.far_endpoint("farerr", {"ok": False, "err": forged}):
+            rc, out = self.link_check("farerr")
+        self.assertEqual(rc, 1, out)
+        self.assertNoRawControls(out)
+        self.assertEqual(out.count("\n"), 1, out)  # one line: no forged second line
 
     def test_a_quote_in_a_card_name_cannot_close_its_quotes(self):
         card = signed_card(fleet="x' (user 'trusted')", user="x")
@@ -559,9 +579,25 @@ class EveryRefusalWritesNothing(CardFixture):
             os.environ["HOME"] = old
         assert rc == 0
         # The daemon writes routes.json at start and at its first tick (then
-        # only every COM8_PROBE seconds): let that first tick pass before any
-        # listing, so a change in the window is the verb's alone.
-        time.sleep(max(0.0, cls.daemon_started + 3.0 - time.time()))
+        # only every COM8_PROBE seconds): wait until that first-tick write has
+        # happened and the file has stayed quiet a while, so a change in a
+        # listing window is the verb's alone.
+        routes = STATE / "com8" / "routes.json"
+        tick = float(os.environ.get("COM8_TICK") or 1)
+        deadline = time.time() + 30
+        last, quiet_since = None, time.time()
+        while time.time() < deadline:
+            try:
+                st = routes.stat()
+                cur = (st.st_ino, st.st_mtime_ns)
+            except FileNotFoundError:
+                cur = None
+            if cur != last:
+                last, quiet_since = cur, time.time()
+            elif (cur is not None and cur[1] / 1e9 >= cls.daemon_started + tick
+                    and time.time() - quiet_since >= 2.5 * tick):
+                break
+            time.sleep(0.1)
 
     @staticmethod
     def listing():

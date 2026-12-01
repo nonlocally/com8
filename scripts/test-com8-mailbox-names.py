@@ -247,6 +247,53 @@ class Daemon(unittest.TestCase):
         self.assertFalse(resp.get("ok"), resp)
         self.assertEqual(snapshot(), before)
 
+    def test_a_far_refusal_reaches_the_log_escaped(self):
+        # A linked daemon that refuses an envelope chooses the refusal text,
+        # which the outbound loop logs when it dead-letters the envelope.
+        raw = "\x1b]0;owned\x07\x1b[2J\nFAKE: delivered\x9b0m"
+        sock = T / "far-refuser.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock))
+        srv.listen(8)
+        stop = threading.Event()
+
+        def serve():
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    continue
+                with conn:
+                    conn.settimeout(5)
+                    data = b""
+                    while b"\n" not in data:
+                        part = conn.recv(65536)
+                        if not part:
+                            break
+                        data += part
+                    conn.sendall((json.dumps({"ok": False, "err": raw}) + "\n").encode())
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(call({"op": "link", "device": "refuser", "sock": str(sock)}).get("ok"))
+            self.assertTrue(call({"op": "send", "to": "x@refuser", "text": "hi", "from": "bob"}).get("ok"))
+            log = STATE / "daemon.log"
+            deadline = time.time() + 15
+            while time.time() < deadline and "dead-lettered" not in log.read_text():
+                time.sleep(0.2)
+            text = log.read_text()
+            self.assertIn("link refuser dead-lettered", text)
+            for line in text.split("\n"):
+                self.assertFalse(any(ord(c) < 32 and c != "\t" or 127 <= ord(c) < 160 for c in line),
+                                 "raw control in daemon.log: %r" % line)
+                self.assertFalse(line.startswith("FAKE:"), "a far text broke a log line: %r" % line)
+        finally:
+            stop.set()
+            t.join(timeout=5)
+            srv.close()
+            call({"op": "unlink", "device": "refuser"})
+
     # -- every legitimate form still stores and delivers ----------------------
 
     def test_local_identity_mail_stores_and_is_delivered_to_a_pull(self):
