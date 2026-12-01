@@ -343,7 +343,9 @@ export async function runOnboarding(argv, injected = {}) {
   const confirm = injected.confirm || prompt?.confirm || (async () => false);
   const ask = injected.ask || prompt?.ask || (async () => undefined);
   const secret = injected.secret || prompt?.secret || (async () => undefined);
-  const busStatus = injected.busStatus || (() => inspectBus({ env: environment() }));
+  // The saved selection, read from its file: the guide never contacts a hub before the person chooses one
+  // (com8 doctor --online checks the connection).
+  const busStatus = injected.busStatus || (() => inspectBus({ env: environment(), offline: true }));
   const applyBus = injected.applyBus || applyBusChoice;
   const probe = injected.probe || probeOnboarding;
   const profile = async (args) => {

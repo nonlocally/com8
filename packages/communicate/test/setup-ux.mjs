@@ -552,3 +552,39 @@ test("the marketplace warning names only plugins the replaced marketplace lists"
   fs.rmSync(path.join(oldMarket, ".claude-plugin/marketplace.json"));
   assert.match(box.run(["setup", "--claude", "--dry-run"]).stdout, /plugin list could not be read.*may not have resolved before either\): phone@communicate/);
 });
+
+// ---- The guided setup does not contact the saved hub either ----
+
+test("a guided setup run makes no connection to the saved hub", async () => {
+  const box = sandbox();
+  let contacts = 0;
+  const hub = net.createServer((socket) => { contacts++; socket.destroy(); });
+  await new Promise((resolve) => hub.listen(0, "127.0.0.1", resolve));
+  try {
+    const url = `https://127.0.0.1:${hub.address().port}`;
+    fs.mkdirSync(path.join(box.env.COMM_STATE, "bus"), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(box.env.COMM_STATE, "bus/client.json"), JSON.stringify({ default: url,
+      connections: { [url]: { url, principal: "p_fixture", token: "fixture-token" } } }), { mode: 0o600 });
+    // The interactive guide, as bare `com8 setup` in a terminal starts it, declining every question. Its bus status
+    // is not injected: the guide's own is what runs.
+    const guide = path.join(box.home, "guide.mjs");
+    fs.writeFileSync(guide, `import { runOnboarding } from ${JSON.stringify(path.join(pkg, "src/onboarding.mjs"))};
+const tools = { node: { path: process.execPath, version: process.versions.node }, python3: { path: "/usr/bin/python3", version: "3.12.0" }, bash: { path: "/bin/bash", version: "5.2.0" } };
+const result = await runOnboarding([], { stdinTTY: true, stdoutTTY: true, confirm: async () => false, ask: async () => undefined,
+  probe: () => ({ platform: process.platform, tools, home: process.env.HOME, uid: process.getuid() }) });
+console.log("status=" + result.status);
+`);
+    const { status, stdout, stderr } = await new Promise((resolve) => {
+      const child = spawn(process.execPath, [guide], { env: box.env, stdio: ["ignore", "pipe", "pipe"] });
+      let out = "", err = "";
+      child.stdout.on("data", (chunk) => { out += chunk; });
+      child.stderr.on("data", (chunk) => { err += chunk; });
+      child.on("close", (code) => resolve({ status: code, stdout: out, stderr: err }));
+    });
+    assert.equal(status, 0, stdout + stderr);
+    assert.match(stdout, /status=cancelled/, stdout);
+    assert.match(stdout, /^Bus: https:\/\/127\.0\.0\.1:\d+ \(remote; saved; not verified\)/m, stdout);
+    assert.equal(contacts, 0, "the guided setup contacted the saved hub");
+    assert(!`${stdout}${stderr}`.includes("fixture-token"), "the guide printed the saved credential");
+  } finally { hub.close(); }
+});
