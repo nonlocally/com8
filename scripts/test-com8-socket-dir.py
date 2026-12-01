@@ -234,7 +234,7 @@ def write_user_message(path, text, from_sock, from_name):
     s.close()
 
 
-class DaemonTest(Fixture):
+class DaemonFixture(Fixture):
     def setUp(self):
         super().setUp()
         self.daemon = None
@@ -307,6 +307,8 @@ class DaemonTest(Fixture):
             time.sleep(0.1)
         return False
 
+
+class DaemonTest(DaemonFixture):
     def test_a_new_installation_plants_in_the_per_user_folder_and_sessions_answer(self):
         self.start(self.per_user)
         for d in (self.per_user, os.path.dirname(self.per_user)):
@@ -375,6 +377,89 @@ class DaemonTest(Fixture):
         (self.state / "com8" / "routes.json").write_text(json.dumps({"self": {"sock_dir": str(gone)}}))
         self.start(self.per_user)
         self.assertFalse(os.path.exists(gone.parent), "COM8 created the missing shared directory")
+
+
+class LongNameTest(DaemonFixture):
+    """A folder under HOME leaves less room for a name in a socket path (the platform caps it at about 100
+    bytes). A new name that does not fit is refused with a clear message; a name kept from before keeps answering
+    on a short socket; one that cannot be restored at all stays on file and is reported, never dropped."""
+
+    CAP = 103 if sys.platform == "darwin" else 107
+
+    def room(self, folder):
+        return self.CAP - len(os.path.join(folder, "com8-").encode()) - len(".sock")
+
+    def long_state(self, sock_dir, local, proxy):
+        (self.state / "com8").mkdir(parents=True, exist_ok=True)
+        (self.state / "com8" / "identities.json").write_text(json.dumps({
+            local: {"claimed_at": 1, "kind": "local", "place": {"kind": "local", "device": None}},
+            proxy: {"claimed_at": 1, "kind": "proxy", "home": "farbox",
+                    "place": {"kind": "remote", "device": "farbox"}}}))
+        (self.state / "com8" / "routes.json").write_text(json.dumps(
+            {"self": {"device": "old-device", "sock_dir": str(sock_dir)}}))
+
+    def test_a_new_name_that_does_not_fit_is_refused_clearly(self):
+        self.start(self.per_user)
+        room = self.room(self.per_user)
+        self.assertLess(room + 1, 64, "the fixture folder is too short to test this")
+        r = self.call("claim", "n" * (room + 1))
+        self.assertNotEqual(r.returncode, 0)
+        message = r.stdout + r.stderr
+        self.assertIn("too long", message)
+        self.assertIn("up to %d bytes" % room, message)
+        self.assertIn("COM8_SOCK_DIR", message)
+        self.assertEqual(self.call("claim", "n" * room).returncode, 0)
+        status = json.loads(self.call("status", "--json").stdout)
+        self.assertEqual(status["self"]["name_room"], room)
+
+    def test_names_kept_from_before_keep_answering_and_are_never_dropped(self):
+        local, proxy = "l" * 60, "p" * 60 + "@farbox"
+        # The earlier folder (a /tmp/cc-socks gone after a restart) fitted them; the per-user one does not.
+        self.long_state(self.temp / "gone" / "cc-socks", local, proxy)
+        status = self.start(self.per_user)
+        for name in (local, proxy):
+            sock = status["identities"][name]["sock"] if "sock" in status["identities"].get(name, {}) else None
+            plant = self.plant_of(name)
+            self.assertIsNotNone(plant, name)
+            self.assertTrue(os.path.basename(plant).startswith("c8h-"), plant)
+            self.assertLessEqual(len(plant.encode()), self.CAP)
+            self.assertRegex("uds:" + plant, CLAUDE_ADDRESS)
+            if sock:
+                self.assertEqual(sock, plant)
+        write_user_message(self.plant_of(local), "still answering", str(self.temp / "nobody.sock"), "someone")
+        self.assertTrue(self.wait_inbox(local, "still answering"), self.inbox(local))
+        self.assertEqual(status.get("parked"), {})
+
+    def test_names_that_cannot_be_restored_stay_on_file_and_are_reported(self):
+        local, proxy = "l" * 60, "p" * 60 + "@farbox"
+        # A socket folder so long that not even a short socket fits in it.
+        deep = self.temp / ("d" * (self.CAP - 20 - len(str(self.temp))))
+        deep.mkdir(mode=0o700)
+        self.daemon_env["COM8_SOCK_DIR"] = str(deep)
+        self.long_state(deep, local, proxy)
+        status = self.start(str(deep))
+        self.assertEqual(set(status["parked"]), {local, proxy}, status.get("parked"))
+        for entry in status["parked"].values():
+            self.assertIn("too long", entry["err"])
+        human = self.call("status").stdout
+        self.assertIn("not answering", human)
+        self.stop()
+        kept = json.loads((self.state / "com8" / "identities.json").read_text())
+        self.assertIn(local, kept)
+        self.assertIn(proxy, kept, "a proxy that could not be restored was dropped")
+        # doctor says so too (stand-ins for every client and tailscale come first on PATH).
+        self.start(str(deep))
+        tools = self.temp / "tools"
+        tools.mkdir()
+        for command in ("claude", "codex", "agy", "tailscale"):
+            (tools / command).write_text("#!/bin/sh\nexit 1\n")
+            (tools / command).chmod(0o755)
+        doctor = subprocess.run(["node", str(ROOT / "packages/communicate/src/com8.mjs"), "doctor"],
+                                env=dict(self.daemon_env, PATH=str(tools) + os.pathsep + os.environ.get("PATH", "")),
+                                capture_output=True, text=True, timeout=120)
+        self.assertIn("names not answering", doctor.stdout, doctor.stdout + doctor.stderr)
+        self.assertIn(local, doctor.stdout)
+        self.assertNotEqual(doctor.returncode, 0)
 
 
 class NativeAskTest(Fixture):

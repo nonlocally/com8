@@ -445,8 +445,15 @@ these sockets in a folder of your own: `$XDG_RUNTIME_DIR/cc-socks` when that
 runtime folder is yours (as on most Linux logins), otherwise
 `~/.local/run/cc-socks`, created private (mode 700). The native commands'
 own sockets outside a Claude session (`com8 native ask`, Codex peers) use the
-same folder by the same rule. Set `COM8_SOCK_DIR` to choose another; a long home path can make a long name's socket path exceed the
-platform limit (about 100 bytes on macOS), and the claim then says so.
+same folder by the same rule. Set `COM8_SOCK_DIR` to choose another.
+
+A socket path is capped at 103 bytes on macOS (107 on Linux), so the folder's
+path decides how long a name can be; `com8 doctor` shows it ("names up to N
+bytes fit"). A new claim of a longer name is refused with that number. A name
+kept from an earlier, shorter folder keeps answering at a short socket
+(`c8h-` and a hash) that its session file and reply addresses carry. A name
+that cannot be restored at all stays on file, and `com8 status` and
+`com8 doctor` list it as not answering, with the reason.
 
 COM8 never creates the shared `/tmp/cc-socks`. On a machine with several
 accounts, that folder belongs to whichever account creates it first, and no

@@ -552,6 +552,8 @@ class Com8:
         # the durable record (workspace/card/mail) of an identity we merely
         # can't serve this session.
         self._parked_idents = {}
+        self._parked_why = {}    # name -> why a parked identity is not answering
+        self._bind_errs = {}     # name -> the last proxy bind error
         self._parked_links = {}
         self.seen = {}         # name -> set of received msg_ids (dedup)
         self.links = {}        # device -> {"addr", "sock", "created_at"}
@@ -668,10 +670,10 @@ class Com8:
         if len(path.encode()) > self._SUN_PATH_MAX:
             raise OSError(
                 "socket path too long (%d bytes; this platform caps sun_path at "
-                "%d): %s — shorten the name, or move its parent (COM8_SOCK_DIR "
-                "for identity sockets, COMM_STATE for the state root; e.g. "
-                "/tmp/com8-%d)"
-                % (len(path.encode()), self._SUN_PATH_MAX, path, os.getuid()))
+                "%d): %s — shorten the name, or move its parent to a shorter "
+                "folder of your own (COM8_SOCK_DIR for identity sockets, "
+                "COMM_STATE for the state root; e.g. ~/.c8)"
+                % (len(path.encode()), self._SUN_PATH_MAX, path))
         if os.path.exists(path):
             os.unlink(path)
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -690,8 +692,23 @@ class Com8:
     _NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
     _RESERVED = {"pm", "self", "all", "com8"}
 
-    def identity_sock(self, name):
-        return os.path.join(self.sockdir, "com8-%s.sock" % name)
+    def identity_sock(self, name, short_ok=False):
+        """<sockdir>/com8-<name>.sock. A name that does not fit the platform's
+        socket-path cap there (a name restored after the folder moved, a
+        proxy, mail for a name claimed elsewhere) gets a short stable socket
+        instead when short_ok: c8h-<hash>.sock, never a name's plant. Its
+        sidecar and the reply addresses it sends carry that path, so Claude
+        Code lists, messages and answers the name as usual."""
+        path = os.path.join(self.sockdir, "com8-%s.sock" % name)
+        if short_ok and len(path.encode()) > self._SUN_PATH_MAX:
+            import hashlib
+            path = os.path.join(self.sockdir, "c8h-%s.sock"
+                                % hashlib.sha256(name.encode("utf-8")).hexdigest()[:16])
+        return path
+
+    def name_room(self):
+        """How many bytes of a name fit in <sockdir>/com8-<name>.sock here."""
+        return self._SUN_PATH_MAX - len(os.path.join(self.sockdir, "com8-").encode()) - len(".sock")
 
     def sidecar_path(self, name):
         """Discovery only LISTS sidecars whose filename is pid-shaped (verified
@@ -1307,7 +1324,7 @@ class Com8:
             return {"ok": False, "err": "invalid name %r" % name}
         if not cmd:
             return {"ok": False, "err": "spawn needs a command (--cli or a command)"}
-        r = self._do_claim(name, cwd=cwd, worktree=worktree)
+        r = self._do_claim(name, cwd=cwd, worktree=worktree, short_ok=False)
         if not r.get("ok"):
             return {"ok": False, "err": "claim %s: %s" % (name, r.get("err"))}
         # The agent goes where its RECORDED workspace is. With --worktree the
@@ -2193,11 +2210,25 @@ class Com8:
         self.log("card authored for", name)
         return {"ok": True, "name": name, "card": card}
 
-    def _do_claim(self, name, boxed=False, cwd=None, worktree=False):
+    def _do_claim(self, name, boxed=False, cwd=None, worktree=False, short_ok=True):
+        """short_ok: a name that does not fit this socket folder gets a short
+        socket (identity_sock). Only a person's own claim (the claim op, spawn)
+        passes False: they can choose a shorter name, and are told so."""
         if not self._NAME_RE.match(name or ""):
             return {"ok": False, "err": "invalid name (want [a-z0-9][a-z0-9._-]{0,63})"}
         if name in self._RESERVED:
             return {"ok": False, "err": "'%s' is reserved" % name}
+        if not short_ok and len(name.encode()) > self.name_room():
+            with self.mu:
+                held = name in self.identities
+            if not held:
+                return {"ok": False, "err": (
+                    "name %r is %d bytes, too long for this socket folder: names up to %d bytes "
+                    "fit in %s (this platform caps a socket path at %d bytes). Choose a shorter "
+                    "name, or set COM8_SOCK_DIR to a shorter folder of your own (for example "
+                    "~/.c8) and restart the daemon."
+                    % (name, len(name.encode()), max(self.name_room(), 0), self.sockdir,
+                       self._SUN_PATH_MAX))}
         # Compute the workspace record BEFORE the claim lock: describe() and
         # especially make_worktree() shell out to git, and make_worktree's own
         # timeout is 60s — holding claim_mu (instance-wide) across that would
@@ -2278,7 +2309,7 @@ class Com8:
                 return {"ok": True, "already": True,
                         "workspace_recorded": recorded,
                         "workspace": self._workspace_of(name)}
-            sock = self.identity_sock(name)
+            sock = self.identity_sock(name, short_ok=short_ok)
             if boxed:
                 # A BOXED identity: the socket is published INTO the sockdir by
                 # the container (vsock forwarder, guest-listener/host-connector
@@ -2490,19 +2521,33 @@ class Com8:
             threading.Thread(target=self._identity_server, args=(name, srv),
                              daemon=True).start()
 
+    def _note_short_sock(self, name):
+        with self.mu:
+            sock = (self.identities.get(name) or {}).get("sock") or ""
+        if os.path.basename(sock).startswith("c8h-"):
+            self.log("name", name, "does not fit", self.sockdir, "— answering at the short socket", sock)
+
     def _load_identities(self):
         data = _read_json(self.path("identities.json"), {})
         for name in sorted(data):
             e = data.get(name) or {}
             if e.get("kind") == "proxy" and e.get("home"):
                 if not self._ensure_proxy(name, e["home"]):
-                    self.log("re-proxy failed:", name)
+                    # Kept on file and reported (status, doctor), never dropped.
+                    why = self._bind_errs.pop(name, None) or "could not be restored"
+                    self.log("re-proxy failed (kept, not answering):", name, why)
+                    self._parked_idents[name] = e
+                    self._parked_why[name] = why
+                else:
+                    self._note_short_sock(name)
                 continue
             r = self._do_claim(name, boxed=bool(e.get("boxed")))
             if not r.get("ok"):
-                self.log("re-claim failed:", name, r.get("err"))
+                self.log("re-claim failed (kept, not answering):", name, r.get("err"))
                 self._parked_idents[name] = e   # keep it — never erase on persist
+                self._parked_why[name] = r.get("err") or "could not be restored"
                 continue
+            self._note_short_sock(name)
             with self.mu:
                 if name in self.identities:
                     # claimed_at first: _do_claim above stamped a fresh
@@ -2572,11 +2617,12 @@ class Com8:
                     self.log("proxy cap: not minting", name,
                              "(%d @%s proxies, cap %d)" % (n, qual, cap))
                     return None
-            sock = self.identity_sock(name)
+            sock = self.identity_sock(name, short_ok=True)
             try:
                 srv = self.bind_unix(sock)
             except OSError as e:
                 self.log("proxy bind failed:", name, e)
+                self._bind_errs[name] = str(e)
                 return None
             ent = {"sock": sock, "claimed_at": time.time(), "_srv": srv,
                    "kind": "proxy", "home": device}
@@ -3729,8 +3775,14 @@ class Com8:
                          "source_commit": (COM8_RELEASE.get("source") or {}).get("commit"),
                          "state_root": self.root, "sock_dir": self.sockdir,
                          "sock_dir_source": self.sockdir_source,
+                         "name_room": self.name_room(),
                          "socks": socks},
                 "identities": idents,
+                # Names kept on file that this daemon could not restore: they
+                # are not answering, and say why (release or rename them).
+                "parked": {n: {"kind": (e or {}).get("kind", "local"),
+                               "err": self._parked_why.get(n) or "could not be restored"}
+                           for n, e in dict(self._parked_idents).items()},
                 "links": links,
                 "ts": time.time()}
 
@@ -3760,7 +3812,8 @@ class Com8:
             return self._do_claim(req.get("name", ""),
                                   boxed=bool(req.get("boxed")),
                                   cwd=req.get("cwd"),
-                                  worktree=bool(req.get("worktree")))
+                                  worktree=bool(req.get("worktree")),
+                                  short_ok=False)
         if op == "release":
             return self._do_release(req.get("name", ""))
         if op == "describe":
@@ -5691,6 +5744,11 @@ def _human_status(st):
         out.append("identities:")
         for n, e in sorted(idents.items()):
             out.append("  %-24s %s" % (n, e.get("sock", "")))
+    parked = st.get("parked") or {}
+    if parked:
+        out.append("not answering (kept on file; release or rename them):")
+        for n, e in sorted(parked.items()):
+            out.append("  %-24s %s" % (n, e.get("err", "")))
     return "\n".join(out)
 
 

@@ -30,13 +30,15 @@ const hasCodex = () => clientExec("codex", ["--version"]).status === 0;
 // Where the daemon binds its own sockets (identity plants), from the kernel's resolver. Never fatal to doctor.
 const SOCKET_SOURCES = { explicit: "set by COM8_SOCK_DIR", recorded: "kept where an earlier daemon's identities live",
   runtime: "this account's XDG_RUNTIME_DIR", "per-user": "this account's own folder" };
+// Names longer than the room left by the folder's path do not fit the platform's socket-path cap.
+const socketRoom = (dir) => (process.platform === "darwin" ? 103 : 107) - Buffer.byteLength(path.join(dir, "com8-")) - ".sock".length;
 const socketLine = (daemon) => {
   if (daemon?.ok && daemon.self?.sock_dir)
-    return `${daemon.self.sock_dir} (${SOCKET_SOURCES[daemon.self.sock_dir_source] || "reported by the running daemon"})`;
+    return `${daemon.self.sock_dir} (${SOCKET_SOURCES[daemon.self.sock_dir_source] || "reported by the running daemon"}; names up to ${daemon.self.name_room ?? socketRoom(daemon.self.sock_dir)} bytes fit)`;
   try {
     const r = spawnSync(python(), ["-B", kernelFile, "sockdir", "--json"], { encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"] });
     const answer = JSON.parse(r.stdout);
-    return `${answer.sock_dir} (${SOCKET_SOURCES[answer.source] || answer.source}); the daemon is not running`;
+    return `${answer.sock_dir} (${SOCKET_SOURCES[answer.source] || answer.source}; names up to ${socketRoom(answer.sock_dir)} bytes fit); the daemon is not running`;
   } catch (error) { return `unknown (${error.message})`; }
 };
 // The name this device's daemon runs (or will run) under, from the one shared resolver. Never fatal to a plan.
@@ -860,6 +862,11 @@ export async function runDoctor() {
     ? describeDevice({ device: daemon.self.device, source: daemon.self.device_source || "running" })
     : `${deviceLine()}; the daemon is not running`]);
   rows.push(["COM8 sockets", socketLine(daemon)]);
+  const parked = Object.entries(daemon?.parked || {});
+  if (parked.length) {
+    rows.push(["names not answering", parked.map(([name, entry]) => `${name}: ${entry.err}`).join("; ")]);
+    process.exitCode = 1;
+  }
   if (daemon?.self?.source_file) rows.push(["daemon loaded source", daemon.self.source_file]);
   if (daemon?.self?.source_commit) rows.push(["daemon loaded commit", daemon.self.source_commit]);
   if (daemon?.self?.user?.handle) rows.push(["user claimed", `@${daemon.self.user.handle}`]);
