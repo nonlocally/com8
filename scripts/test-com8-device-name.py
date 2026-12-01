@@ -200,6 +200,36 @@ class DeviceNameTest(unittest.TestCase):
         (self.temp / "data" / "install.json").unlink()
         self.assertEqual(self.start()["self"]["device"], "studio")
 
+    def test_peers_dial_the_dial_host_not_the_device_name(self):
+        # A stand-in tailscale that is not running, so the fallback is this machine's hostname.
+        stand_in = self.temp / "bin"
+        stand_in.mkdir()
+        (stand_in / "tailscale").write_text("#!/bin/sh\nexit 1\n")
+        (stand_in / "tailscale").chmod(0o755)
+        env = dict(self.env, COM8_SELF="mac-0a1b2c3d4e", COM8_FLEET_USER="you",
+                   PATH=str(stand_in) + os.pathsep + self.env.get("PATH", ""))
+        self.start(dict(env, COM8_DIAL_HOST="studio.example"))
+        card = json.loads(self.call("card", "--json", env=env).stdout or "{}")
+        if "card" in card:
+            card = card["card"]
+        self.assertEqual(card.get("addr"), "you@studio.example", card)
+        self.assertEqual(card.get("device"), "mac-0a1b2c3d4e")
+        self.stop()
+        # Unset: the hostname, never the device name; a value shaped like an ssh option is refused.
+        sys.path.insert(0, str(LIB))
+        try:
+            import com8  # noqa: E402
+        finally:
+            sys.path.remove(str(LIB))
+        host = (platform.node().split(".")[0] or "localhost").lower()
+        with mock.patch.dict(os.environ, {"PATH": env["PATH"]}):
+            os.environ.pop("COM8_DIAL_HOST", None)
+            self.assertEqual(com8.self_dial_host("mac-0a1b2c3d4e"), host)
+            os.environ["COM8_DIAL_HOST"] = "-oProxyCommand=touch"
+            self.assertEqual(com8.self_dial_host("mac-0a1b2c3d4e"), host)
+            os.environ["COM8_DIAL_HOST"] = "studio.example"
+            self.assertEqual(com8.self_dial_host("mac-0a1b2c3d4e"), "studio.example")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -59,7 +59,7 @@ function parseFlags(argv) {
     else if (a === "--no-clients") f.noClients = true;
     else if (a.startsWith("--service-inherit=")) {
       const name = a.slice("--service-inherit=".length);
-      if (!["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET"].includes(name))
+      if (!["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET", "COM8_DIAL_HOST"].includes(name))
         throw new Error(`unsupported service environment variable: ${name}`);
       f.serviceInherit.push(name);
     }

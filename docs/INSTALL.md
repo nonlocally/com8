@@ -115,7 +115,7 @@ downloads. `update` remains the explicit release activation command.
 | `--login-claude`, `--login-codex` | Request the selected provider's interactive login separately; skip it if already logged in. Requires a terminal. |
 | `--service` | Also install the per-user daemon service (launchd or systemd `--user`). |
 | `--no-service` | Leave an existing managed service untouched during an update. |
-| `--service-inherit=NAME` | Add an allowed variable to the service environment, such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Repeat for each variable. |
+| `--service-inherit=NAME` | Add an allowed variable to the service environment, such as `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `COM8_DIAL_HOST`. Repeat for each variable. |
 | `--dry-run` | Print the selected setup/dependency plan and change nothing. Use `com8 profile preview` for the exact profile paths and conflicts. |
 
 ### Choosing a model
@@ -398,9 +398,19 @@ address, and drops the link's seat-control grant unless you grant it again with
 The name no longer defaults to the hostname or the Tailscale machine name:
 both can change (a DHCP lease, a rename), and both often carry a person's name
 ("alices-mac-mini"). The name appears in `name@device` addresses, in the links
-your other devices keep, and in cards you hand to others. To reach this machine
-over SSH, cards, `pair` and `adopt` still use the Tailscale name or the
-hostname, which a device name need not be.
+your other devices keep, and in cards you hand to others.
+
+The address other devices dial over SSH is separate from the name, which need
+not be a host name: cards, `pair` and `adopt` use `COM8_DIAL_HOST` when it is
+set, else the Tailscale name, else the hostname. Set it where the daemon
+starts, as for `COM8_SELF`; a managed service keeps it with
+`--service-inherit=COM8_DIAL_HOST`. `pair --addr-me USER@HOST` still sets the
+return address for one pairing.
+
+```sh
+COM8_DIAL_HOST=studio.example.com com8 start
+COM8_DIAL_HOST=studio.example.com com8 setup --no-clients --service --service-inherit=COM8_DIAL_HOST
+```
 
 On a bus hub, two things describe this device:
 

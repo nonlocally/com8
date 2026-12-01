@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { installService } from "../src/lifecycle.mjs";
+import { installService, serviceDefinition } from "../src/lifecycle.mjs";
 
 const pkg = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const checkout = path.resolve(pkg, "../..");
@@ -64,6 +64,12 @@ try {
   process.env.COM8_SELF = "studio";
   assert.equal(await preview(recorded), "studio");
   delete process.env.COM8_SELF;
+
+  // The address peers dial is separate from the name; a managed service can carry an explicit one.
+  process.env.COM8_DIAL_HOST = "studio.example";
+  assert.equal(serviceDefinition(process.platform, "/usr/bin/python3", "fixture", { inherit: ["COM8_DIAL_HOST"] })
+    .environment.COM8_DIAL_HOST, "studio.example");
+  delete process.env.COM8_DIAL_HOST;
   console.log("device name: ok");
 } finally {
   for (const key of Object.keys(process.env)) if (!(key in priorEnv)) delete process.env[key];

@@ -305,12 +305,21 @@ def self_device():
     return resolve_device()[0]
 
 
+_DIAL_HOST_RE = re.compile(r"[A-Za-z0-9_.:%\-]{1,253}\Z")
+
+
 def self_dial_host(device=None):
     """The host part a peer should ssh to when nothing better is known (a
-    card's addr, pair's and adopt's reverse leg). This is not the device name:
-    the Tailscale MagicDNS name when Tailscale is up, else the short hostname,
-    as earlier releases used for both. A device name that is not a hostname,
-    such as the neutral default, would never resolve."""
+    card's addr, pair's and adopt's reverse leg). This is not the device name,
+    which may be the neutral default and never resolve: COM8_DIAL_HOST when
+    set, else the Tailscale MagicDNS name when Tailscale is up, else the short
+    hostname, as earlier releases used for both. pair --addr-me still overrides
+    it for one pairing."""
+    explicit = os.environ.get("COM8_DIAL_HOST")
+    if explicit:
+        if _DIAL_HOST_RE.match(explicit) and not explicit.startswith("-"):
+            return explicit
+        sys.stderr.write("com8: ignoring COM8_DIAL_HOST %r: not a host name\n" % explicit)
     try:
         out = subprocess.run(["tailscale", "status", "--json"],
                              capture_output=True, text=True, timeout=5,
