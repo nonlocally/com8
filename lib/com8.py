@@ -3605,7 +3605,9 @@ class Com8:
             return self._do_unlink(req.get("device", ""))
         if op == "stop":
             threading.Thread(target=self._delayed_stop, daemon=True).start()
-            return {"ok": True, "stopping": True}
+            # The pid lets the caller wait for this process to exit: the reply
+            # comes before the shutdown, which still holds the lock.
+            return {"ok": True, "stopping": True, "pid": self.pid}
         return {"ok": False, "err": "unknown op: %r" % op}
 
     def _delayed_stop(self):
@@ -5405,6 +5407,85 @@ def _call(req, timeout=10.0):
                                     % line[:200].decode("utf-8", "replace")}
 
 
+STOP_WAIT_S = 20.0   # how long `com8 stop` waits for the daemon to exit
+
+
+def _com8_running(pid):
+    """Is this pid still a running com8 process? An exited one that is not yet
+    reaped (a zombie) holds no socket or lock, and a pid that now belongs to
+    another user or another program is not the daemon any more."""
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        out = subprocess.run(["ps", "-o", "stat=,command=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return True   # cannot tell: keep waiting, within the bound
+    fields = out.stdout.strip().split(None, 1)
+    if out.returncode != 0 or len(fields) < 2:
+        return False
+    return not fields[0].startswith("Z") and "com8" in fields[1]
+
+
+def _cli_stop(args):
+    """Ask the daemon to stop, then wait until its process has exited and its
+    control socket no longer answers, so an immediate start, or a restart by
+    an upgrade, finds nothing left of it. The wait is bounded; the daemon is
+    never signalled from here."""
+    usage = "usage: communicate com8 stop [--timeout SEC]\n"
+    wait_s = STOP_WAIT_S
+    if args:
+        try:
+            if len(args) != 2 or args[0] != "--timeout":
+                raise ValueError(args)
+            wait_s = float(args[1])
+            if not 0 < wait_s < float("inf"):
+                raise ValueError(args)
+        except ValueError:
+            sys.stderr.write(usage)
+            return 1
+    root = state_root()
+    sock = os.path.join(root, "com8.sock")
+    # A daemon from before the stop reply carried its pid is named by its pid
+    # file, which it removes while it shuts down: read it first.
+    try:
+        with open(os.path.join(root, "daemon.pid")) as f:
+            filed = int(f.read().strip())
+    except (OSError, ValueError):
+        filed = None
+    r = _call({"op": "stop"})
+    if not r.get("ok"):
+        print(json.dumps(r))
+        return 1
+    pid = r.get("pid") if type(r.get("pid")) is int else filed
+    if pid is not None and pid <= 1:
+        pid = None
+    lock = os.path.join(root, "daemon.lock")
+    deadline = time.monotonic() + wait_s
+    while True:
+        # Without a pid, the lock is the last thing the daemon releases.
+        gone = not _com8_running(pid) if pid else not os.path.isdir(lock)
+        if gone:
+            if probe(sock) != "live":
+                print("stopped")
+                return 0
+            if pid:
+                # The process that was asked has exited, so another one answers.
+                print("stopped (pid %d); another com8 daemon now answers at %s, "
+                      "perhaps restarted by a service manager" % (pid, sock))
+                return 0
+        if time.monotonic() >= deadline:
+            what = ("the daemon (pid %d)" % pid) if pid else ("the daemon holding %s" % lock)
+            sys.stderr.write(
+                "com8 stop: %s was asked to stop and has not exited after %gs; "
+                "nothing was signalled. Its log: %s. A new daemon cannot start "
+                "until it has exited.\n" % (what, wait_s, os.path.join(root, "daemon.log")))
+            return 1
+        time.sleep(0.05)
+
+
 def _human_status(st):
     self_ = st.get("self", {})
     u = self_.get("user") or {}
@@ -5685,9 +5766,7 @@ def cli_call(argv):
             print(_human_status(st))
         return 0 if st.get("ok") else 1
     if op == "stop":
-        r = _call({"op": "stop"})
-        print("stopped" if r.get("ok") else json.dumps(r))
-        return 0 if r.get("ok") else 1
+        return _cli_stop(args)
     if op == "agents":
         r = _call({"op": "agents"}, timeout=ROSTER_TIMEOUT)
         if "--json" in args:

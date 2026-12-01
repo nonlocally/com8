@@ -27,6 +27,10 @@ a substitute agent or target another route silently.
 | `com8 profile preview --terminal --mesh` | Preview optional configuration. |
 
 Run `com8 start` for an unmanaged daemon or `com8 setup --service` for persistence.
+`com8 stop` returns once the daemon has exited and its control socket no longer
+answers, so a `com8 start` right after it starts a new one. It waits at most 20
+seconds (`--timeout SEC` changes that); a daemon that has not exited by then is
+reported, with exit status 1, and is not signalled.
 A supervisor may restart a managed daemon after `com8 stop`. `com8 uninstall`
 removes the owned service, client integrations and executable links while preserving
 saved identities, mail, histories and credentials. `--no-clients` preserves client

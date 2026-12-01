@@ -263,6 +263,35 @@ export function daemonRequest(op = "status", timeout = 3000, serviceControl = fa
     socket.on("end", () => finish(null));
   });
 }
+// How long an update waits for the daemon it stopped to exit.
+export const STOP_WAIT_MS = 20000;
+function com8Running(pid) {
+  try { process.kill(pid, 0); } catch { return false; }
+  // An exited daemon not yet reaped (a zombie) holds no socket or lock, and a
+  // pid that now belongs to another program is not the daemon any more.
+  const ps = spawnSync("ps", ["-o", "stat=,command=", "-p", String(pid)], { encoding: "utf8", timeout: 5000 });
+  if (ps.error) return true; // cannot tell: keep waiting, within the bound
+  const line = (ps.stdout || "").trim(), space = line.search(/\s/);
+  return ps.status === 0 && space > 0 && !line.startsWith("Z") && line.slice(space).includes("com8");
+}
+// A daemon answers `stop` before it shuts down and holds its lock until it
+// exits; a successor started before then refuses to double-bind. Wait for the
+// stopped daemon's process to exit and its socket to stop answering. Nothing
+// is signalled from here.
+async function waitForStoppedDaemon(pids, limitMs) {
+  const deadline = Date.now() + limitMs;
+  for (;;) {
+    const running = pids.filter(com8Running);
+    const answering = !running.length && await daemonRequest("status", 3000, true);
+    if (!running.length && !answering) return;
+    if (Date.now() >= deadline) {
+      const what = running.length ? `The COM8 daemon (pid ${running.join(", ")}) was asked to stop and has not exited`
+        : "The COM8 daemon's control socket still answers";
+      throw new Error(`${what} after ${limitMs / 1000}s; nothing was signalled. Its log: ${path.join(stateRoot(), "com8/daemon.log")}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
 function writeService(file, data, mode = 0o600) {
   assertManagedPath(file);
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -329,10 +358,13 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
     original = { backup, hash: hash(before), mode: beforeMode, active: active.active, enabled: active.enabled, unitFileState: active.unitFileState };
   }
   unloadService(definition);
-  await daemonRequest("stop", 3000, true);
-  // Stop replies precede the daemon's delayed shutdown; wait on the socket.
-  for (let i = 0; i < 30 && await daemonRequest("status", 3000, true); i++) await new Promise((r) => setTimeout(r, 100));
+  const stopped = await daemonRequest("stop", 3000, true);
+  // The daemon that answered status before, and the one that answered stop
+  // (an older one does not say its pid there).
+  const stoppedPids = [...new Set([incumbent?.self?.pid, stopped?.pid])].filter((pid) => Number.isInteger(pid) && pid > 1);
   try {
+    // Inside the try: a daemon that does not exit leaves the previous unit restored.
+    await waitForStoppedDaemon(stoppedPids, options.stopWaitMs ?? STOP_WAIT_MS);
     writeService(definition.path, definition.content);
     loadService(definition);
     for (let i = 0; i < 50; i++) {

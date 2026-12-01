@@ -20,8 +20,8 @@ ok()  { pass=$((pass+1)); printf 'ok   %s\n' "$*"; }
 bad() { fail=$((fail+1)); printf 'FAIL %s\n' "$*"; }
 cleanup() { "$COMM" com8 stop >/dev/null 2>&1 || true; rm -rf "$T"; }
 trap cleanup EXIT
-# `com8 stop` acknowledges the request before the daemon exits. Before a section starts its own daemon, wait for the
-# last one to exit and release its state; otherwise the start finds it still there and starts nothing.
+# `com8 stop` waits for the daemon to exit. Before a section starts its own daemon, the helper also checks that the
+# last one has released its state; otherwise the start finds it still there and starts nothing.
 stop_and_wait() {
   python3 "$HERE/scripts/com8_fixture_lifecycle.py" stop "$COMM" "$COM8S" || bad "the daemon did not stop ($1)"
 }
@@ -75,8 +75,8 @@ if [ "$(printf '%s' "$st" | jget self device)" = "testhost" ]; then ok "self.dev
 if [ "$(printf '%s' "$st" | jget self socks com8.sock state)" = "live" ]; then ok "com8.sock self-probe live"; else bad "com8.sock self-probe live"; fi
 if [ "$(printf '%s' "$st" | jget self socks com8.sock provenance)" = "probed" ]; then ok "provenance probed"; else bad "provenance probed"; fi
 
-# The helper runs `com8 stop`, which replies before the daemon exits, and waits up to ten seconds for the daemon to exit
-# and release its pid file, lock and socket; the two checks below then hold however busy the machine is.
+# The helper runs `com8 stop`, which waits up to ten seconds for the daemon to exit, and checks that it released its
+# pid file, lock and socket; the two checks below then hold however busy the machine is.
 if python3 "$HERE/scripts/com8_fixture_lifecycle.py" stop "$COMM" "$COM8S"; then ok "pm stop"; else bad "pm stop"; fi
 if [ ! -S "$COM8S/com8.sock" ]; then ok "control socket unlinked"; else bad "control socket unlinked"; fi
 pid_gone=1
@@ -273,8 +273,8 @@ echo "== a pre-axes identities.json loads without losing anything"
 # nulls and keep every fact the file already held — above all claimed_at, the
 # age of the address, which _load_identities re-stamped on every daemon start
 # (so an identity claimed in March looked seconds old after any restart).
-# stop acknowledges a request before the daemon exits. Observe its actual
-# shutdown before replacing the persistence fixture or starting its successor.
+# Observe the daemon's actual shutdown before replacing the persistence
+# fixture or starting its successor.
 if ! python3 "$HERE/scripts/com8_fixture_lifecycle.py" stop "$COMM" "$COM8S"; then
   bad "legacy fixture daemon failed to stop"; exit 1
 fi
