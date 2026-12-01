@@ -104,6 +104,8 @@ latest, downloads `com8-<version>.tar.gz` and its `.sha256` from the tag
 `v<version>`, and refuses an archive whose `package.json` or `vendor/release.json`
 names another version. Publish both assets on the same release, keep their names,
 and mark a release latest only when every user should receive it.
+The archive's `bin/com8` must stay a Bash script: `com8 upgrade` runs it as
+`bash bin/com8 update`, so its first line is ignored.
 Public distribution does not grant access to private hosted buses.
 
 0.6.0 is the first release whose tag assets (`com8-<version>.tar.gz` and its

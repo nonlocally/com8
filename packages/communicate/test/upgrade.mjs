@@ -106,6 +106,8 @@ fs.appendFileSync(process.env.COM8_FIXTURE_LOG, JSON.stringify({ command, args, 
   tempMode: fs.statSync(temp).mode & 0o777, version }) + "\\n");
 if (command !== "update") { console.error("the fixture release implements only update"); process.exit(2); }
 if (process.env.COM8_FIXTURE_UPDATE_FAIL) { console.error("fixture update failed on purpose"); process.exit(3); }
+// A slow update, so a test can signal while it runs (before it activates anything).
+if (process.env.COM8_FIXTURE_UPDATE_SLEEP) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.COM8_FIXTURE_UPDATE_SLEEP));
 if (args.includes("--dry-run")) { console.log("[dry-run] fixture " + version + " would stage and switch current"); process.exit(0); }
 const data = process.env.COMMUNICATE_DATA, dest = path.join(data, version + "-fixture");
 fs.mkdirSync(path.join(dest, "src"), { recursive: true });
@@ -241,9 +243,10 @@ function snapshot(dir) {
   return lines.join("\n");
 }
 
-function run(w, args, { env = {}, entry = cli, started = () => {} } = {}) {
+function run(w, args, { env = {}, entry = cli, started = () => {}, group = false } = {}) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [entry, "upgrade", ...args], { env: { ...w.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    // group: its own process group, like a terminal job, so a test can signal the whole job at once.
+    const child = spawn(process.execPath, [entry, "upgrade", ...args], { env: { ...w.env, ...env }, stdio: ["ignore", "pipe", "pipe"], detached: group });
     let stdout = "", stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });
     child.stderr.on("data", (chunk) => { stderr += chunk; });
@@ -805,4 +808,29 @@ test("N5: links in a release survive setup and the removal of the folder it came
   const alias = path.join(installed, "node_modules/fixture-dep/alias.js");
   assert.equal(fs.readFileSync(alias, "utf8"), "export default 1;\n");
   assert.equal(w.lookups(), "");
+});
+
+test("D1: a signal to com8 upgrade alone while the update runs does not undo a completed upgrade", { timeout: 60000 }, async (t) => {
+  const w = world(t);
+  const fixture = await origin(t, { releases: good() });
+  const result = await run(w, [], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url, COM8_FIXTURE_UPDATE_SLEEP: "1500" },
+    started: (child) => waitFor(() => w.calls().length).then(() => child.kill("SIGTERM"), () => {}) });
+  assert.deepEqual([result.status, result.signal], [0, null], result.out);
+  assert.equal(w.active(), path.join(w.data, "9.2.0-fixture"));
+  assert.match(result.stdout, /COM8 upgraded: 9\.1\.0 -> 9\.2\.0/);
+  assert.match(result.stdout, /SIGTERM arrived while COM8 9\.2\.0's update ran; the update finished, so the upgrade stands/);
+  assert.deepEqual(fs.readdirSync(w.tmp), []);
+});
+
+test("D1: Ctrl-C to the whole job while the update runs is reported with the doctor hint", { timeout: 60000 }, async (t) => {
+  const w = world(t);
+  const fixture = await origin(t, { releases: good() });
+  const before = snapshot(w.data);
+  const result = await run(w, [], { group: true, env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url, COM8_FIXTURE_UPDATE_SLEEP: "5000" },
+    started: (child) => waitFor(() => w.calls().length).then(() => process.kill(-child.pid, "SIGINT"), () => {}) });
+  assert.deepEqual([result.status, result.signal], [130, null], result.out);
+  assert.match(result.stderr, /com8: COM8 9\.2\.0's update was interrupted by SIGINT \(signal SIGINT\); its output above says what it restored\. Run com8 doctor/);
+  // The fixture's update died before activating, so the installation is as it was.
+  assert.equal(snapshot(w.data), before);
+  assert.deepEqual(fs.readdirSync(w.tmp), []);
 });

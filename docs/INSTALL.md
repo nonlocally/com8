@@ -439,15 +439,21 @@ needs `--reinstall`. Without them, `com8 upgrade` says the active release is
 current, exits 0 and changes nothing; naming an older release with `--version`
 fails. `--check` and `--dry-run` never change anything. A failure before the new
 release's `update` starts changes nothing either; if that `update` fails, it
-restores the previous release as `update` always does. `--reinstall` alone
+restores the previous release as `update` always does. An interrupt while that
+`update` runs is reported once it returns: if it finished, the upgrade stands and
+`com8 upgrade` exits 0 with a note; if it failed or was cut short, the command
+says so, asks you to run `com8 doctor`, and exits with the signal's status (130
+for Ctrl-C). `--reinstall` alone
 reinstalls only when the active release is also the latest; otherwise it
 upgrades.
 
 `com8 upgrade` adds no client flags of its own: which clients get registered is
 up to the new release's `update`, exactly as when you run that `update` from the
-archive. Releases up to 0.7.0 register Claude Code and Codex whenever their CLIs
-are on PATH. Client and service flags you give `com8 upgrade` are passed to that
-`update` unchanged.
+archive. From 0.7.1, `update` keeps the clients you chose at setup; earlier
+releases register Claude Code and Codex whenever their CLIs are on PATH, so when
+moving to one of those, pass `--no-clients` or the client flags you chose at setup
+to keep a narrower selection. Client and service flags you give `com8 upgrade`
+are passed to that `update` unchanged.
 
 Which code runs: a launcher older than the active release hands `upgrade` to that
 release, so the newest upgrade code available runs; a launcher at least as new

@@ -623,7 +623,15 @@ export async function runUpgrade(argv) {
   const temp = privateTemp();
   const cleanup = () => fs.rmSync(temp, { recursive: true, force: true });
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
-  const onSignal = (signal) => { cleanup(); process.exit(128 + (os.constants.signals[signal] || 1)); };
+  const signalStatus = (signal) => 128 + (os.constants.signals[signal] || 1);
+  // Before the update starts, a signal cleans up and exits: nothing has changed. Once it runs, the update owns the
+  // installation and its own recovery, so a signal is only recorded and reported when the update returns.
+  let updateRunning = false, interrupted = null;
+  const onSignal = (signal) => {
+    if (updateRunning) { interrupted ??= signal; return; }
+    cleanup();
+    process.exit(signalStatus(signal));
+  };
   for (const signal of signals) process.on(signal, onSignal);
   let updateStarted = false;
   try {
@@ -656,13 +664,24 @@ export async function runUpgrade(argv) {
     log(`running COM8 ${target}'s own update: com8 ${args.join(" ")}`);
     const env = { ...process.env };
     delete env.COM8_UPGRADE_LAUNCHER;
+    updateRunning = true;
     const result = spawnSync("bash", [launcherPath, ...args], { stdio: "inherit", env });
+    // Signals that arrived while the update ran are delivered now, and only recorded.
+    await signalsDelivered();
     if (result.error) throw new Error(`could not run COM8 ${target}'s update: ${result.error.message}`);
     updateStarted = true;
-    if (result.status !== 0)
-      throw new Error(`COM8 ${target}'s update failed (${result.status === null ? `signal ${result.signal}` : `exit ${result.status}`}); its output above says what it restored`);
+    if (result.status !== 0) {
+      const message = `COM8 ${target}'s update ${interrupted ? `was interrupted by ${interrupted}` : "failed"} ` +
+        `(${result.status === null ? `signal ${result.signal}` : `exit ${result.status}`}); its output above says what it restored. Run com8 doctor`;
+      if (!interrupted) throw new Error(message);
+      console.error(`com8: ${message}`);
+      process.exitCode = signalStatus(interrupted);
+      return;
+    }
+    const note = interrupted ? `${interrupted} arrived while COM8 ${target}'s update ran; the update finished, so the upgrade stands.` : null;
     if (options.dryRun) {
       log(`Dry run complete: nothing changed; COM8 ${active.version} is still active.`);
+      if (note) log(note);
       for (const line of packageManagerNotes(copies, target, active.dir)) log(line);
       return;
     }
@@ -670,14 +689,13 @@ export async function runUpgrade(argv) {
     if (after?.version !== target)
       throw new Error(`COM8 ${target}'s update finished, but the active release is ${after?.version ?? "none"}; run com8 doctor`);
     log(`COM8 upgraded: ${active.version} -> ${target} (${after.dir})`);
+    if (note) log(note);
     for (const line of packageManagerNotes(copies, target, after.dir)) log(line);
   } catch (error) {
     if (!updateStarted && !/Nothing was/.test(error.message)) error.message += ". Nothing was changed";
     throw error;
   } finally {
     cleanup();
-    // A signal received while the update ran is still delivered, not dropped with its handler.
-    await signalsDelivered();
     for (const signal of signals) process.off(signal, onSignal);
   }
 }
