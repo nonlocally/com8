@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""`federate accept` passes a peer's card through the same signature gate as
-`connect`: a v2 card must verify, and a v1 card is refused unless the human
-passes --allow-unsigned (then accepted with a warning).
+"""Accepting a peer's card, by `federate accept` and `connect`.
+
+Both pass the card through the same signature gate: a v2 card must verify,
+and a v1 card is refused unless the human passes --allow-unsigned (then
+accepted with a warning). Both check every card field before anything is
+written.
 
 Cards are signed for real with a throwaway key (ssh-keygen -Y sign) and
 accepted against a fixture daemon under a temporary HOME, state root, socket
@@ -71,21 +74,26 @@ _setup_environment()
 sys.path.insert(0, str(LIB))
 import com8  # noqa: E402
 
-KEY = T / "keys" / "peer"
-subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C", "peer",
-                "-f", str(KEY)], check=True, capture_output=True, timeout=30)
-PUB = (T / "keys" / "peer.pub").read_text().strip()
+def make_key(name):
+    key = T / "keys" / name
+    subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C", name,
+                    "-f", str(key)], check=True, capture_output=True, timeout=30)
+    return key, Path(str(key) + ".pub").read_text().strip()
 
 
-def signed_card(**fields):
+KEY, PUB = make_key("peer")
+
+
+def signed_card(key=None, **fields):
     """A v2 card signed by its own key, exactly as a daemon mints one."""
+    key, pub = key or (KEY, PUB)
     card = {"v": 2, "kind": "com8-card", "fleet": "peer", "user": "peer",
-            "device": "peerbox", "addr": "peer@peerbox.example", "pubkey": PUB,
+            "device": "peerbox", "addr": "peer@peerbox.example", "pubkey": pub,
             "inbound_dir": "/far/state/com8/in"}
     card.update(fields)
     payload = T / "keys" / "payload"
     payload.write_bytes(json.dumps(card, sort_keys=True, separators=(",", ":")).encode())
-    subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(KEY), "-n", "com8-card",
+    subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", "com8-card",
                     str(payload)], check=True, capture_output=True, timeout=30)
     sig = Path(str(payload) + ".sig")
     card["sig"] = sig.read_text()
@@ -107,7 +115,9 @@ def call(req, timeout=10.0):
         return {"ok": False, "err": "no daemon answered"}
 
 
-class FederateAcceptSignature(unittest.TestCase):
+class CardFixture(unittest.TestCase):
+    """One fixture daemon per test class, with this device's handle claimed
+    (connect needs one)."""
     proc = None
 
     @classmethod
@@ -119,6 +129,9 @@ class FederateAcceptSignature(unittest.TestCase):
         deadline = time.time() + 15
         while time.time() < deadline:
             if call({"op": "status"}, timeout=2).get("ok"):
+                r = call({"op": "user-set", "handle": "me", "force": True})
+                if not r.get("ok"):
+                    raise RuntimeError("fixture handle: %r" % r)
                 return
             if cls.proc.poll() is not None:
                 break
@@ -139,25 +152,38 @@ class FederateAcceptSignature(unittest.TestCase):
             cls.proc = None
         cls.logf.close()
 
-    def accept(self, fleet, card, *flags):
-        """Run `federate accept FLEET --card BLOB --yes [flags]` with its own
-        HOME (so its authorized_keys is its own). Returns (rc, output,
-        authorized_keys text, this fleet's links.json record)."""
-        home = T / ("home-" + fleet)
-        home.mkdir(mode=0o700)
+    def run_verb(self, name, argv, home=None):
+        """Run a CLI verb in-process with its own HOME (so its authorized_keys
+        is its own). Returns (rc, output, authorized_keys text, the links.json
+        record for `name`). An exception is a test failure, never a refusal."""
+        home = home or T / ("home-" + name)
+        home.mkdir(mode=0o700, exist_ok=True)
         out = io.StringIO()
         old_home = os.environ["HOME"]
         os.environ["HOME"] = str(home)
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-                rc = com8._cli_federate(["accept", fleet, "--card",
-                                         com8._encode_card(card), "--yes"] + list(flags))
+                rc = argv[0](argv[1:])
         finally:
             os.environ["HOME"] = old_home
         keys = home / ".ssh" / "authorized_keys"
         links = STATE / "com8" / "links.json"
-        record = (json.loads(links.read_text()).get(fleet) if links.exists() else None)
+        record = (json.loads(links.read_text()).get(name) if links.exists() else None)
         return rc, out.getvalue(), (keys.read_text() if keys.exists() else ""), record
+
+    def accept(self, fleet, card, *flags, home=None):
+        """`federate accept FLEET --card BLOB --yes [flags]`."""
+        return self.run_verb(fleet, [com8._cli_federate, "accept", fleet, "--card",
+                                     com8._encode_card(card), "--yes"] + list(flags), home)
+
+    def connect(self, handle, card, *flags, home=None):
+        """`connect @HANDLE --code com8v1.BLOB --yes [flags]`."""
+        return self.run_verb(handle, [com8._cli_connect, "@" + handle, "--code",
+                                      "com8v1." + com8._encode_card(card), "--yes"]
+                             + list(flags), home)
+
+
+class FederateAcceptSignature(CardFixture):
 
     def test_card_changed_after_signing_is_refused_and_nothing_written(self):
         for fleet, field, value in (("tamper-addr", "addr", "peer@elsewhere.example"),
@@ -228,6 +254,46 @@ class FederateAcceptSignature(unittest.TestCase):
         fp, err = com8._card_signature_fp(card, 2, False, noun="code")
         self.assertIsNone(fp)
         self.assertEqual(err, "refusing code: signature does not verify")
+
+
+class CardFieldsBeforeAnyWrite(CardFixture):
+    """Every card field is checked before anything is written, by both verbs,
+    and a field of the wrong type is a refusal, never a traceback. The bad
+    field is signed in, so the signature cannot be what refuses it."""
+
+    CASES = (
+        ("idir-newline", {"inbound_dir": "/far/in\nx"}, "control character"),
+        ("idir-number", {"inbound_dir": 5}, "missing or not text"),
+        ("idir-relative", {"inbound_dir": "far/in"}, "not an absolute path"),
+        ("idir-missing", {"inbound_dir": None}, "missing or not text"),
+        ("ip-newline", {"tailscale_ip": "100.64.0.9\n"}, "not an IP"),
+        ("ip-number", {"tailscale_ip": 5}, "not an IP"),
+        ("pubkey-number", {"pubkey": 5}, "pubkey is not a single"),
+        ("device-number", {"device": ["x"]}, "device is not text"),
+        ("addr-option", {"addr": "-oProxyCommand=touch /tmp/x"}, "starts with '-'"),
+    )
+
+    def test_bad_fields_refused_before_any_write(self):
+        for verb in (self.accept, self.connect):
+            for tag, fields, why in self.CASES:
+                name = "%s-%s" % (verb.__name__[0], tag)
+                fields = dict(fields, fleet=name, user=name)
+                with self.subTest(case=name):
+                    rc, out, keys, record = verb(name, signed_card(**fields))
+                    self.assertEqual(keys, "", (name, out))
+                    self.assertIsNone(record, (name, out))
+                    self.assertEqual(rc, 1, (name, out))
+                    self.assertIn(why, out, (name, out))
+
+    def test_good_card_still_accepted_by_both_verbs(self):
+        for verb in (self.accept, self.connect):
+            name = "%s-good" % verb.__name__[0]
+            rc, out, keys, record = verb(name, signed_card(fleet=name, user=name,
+                                                           tailscale_ip="100.64.0.9"))
+            self.assertEqual(rc, 0, (name, out))
+            self.assertIn('from="100.64.0.9",', keys)
+            self.assertEqual(record.get("addr"), "peer@peerbox.example")
+            self.assertEqual(record.get("remote_in"), "/far/state/com8/in/me.sock")
 
 
 def tearDownModule():

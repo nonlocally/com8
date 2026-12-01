@@ -3861,7 +3861,7 @@ _PUBKEY_RE = re.compile(
     r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|"
     r"ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com) "
     r"[A-Za-z0-9+/]+={0,3}( [^\r\n]*)?$")
-_IP_RE = re.compile(r"^[0-9a-fA-F:.]{3,45}$")
+_IP_RE = re.compile(r"^[0-9a-fA-F:.]{3,45}\Z")  # \Z: `$` would pass a trailing newline
 
 
 _SSH_ADDR_CHARS = re.compile(r"[A-Za-z0-9_.@:%+/\[\]-]{1,255}\Z")
@@ -4011,6 +4011,40 @@ def _card_signature_fp(card, v, allow_unsigned, noun="card"):
                      "--allow-unsigned; the fingerprint below was recomputed "
                      "from its key.\n")
     return fp, None
+
+
+def _has_control(text):
+    return any(ord(c) < 32 or 127 <= ord(c) < 160 for c in text)
+
+
+def _card_fields_error(card, addr="required"):
+    """Every peer-written card field that a key install or a link will use,
+    checked together, so connect and federate accept refuse a bad card
+    BEFORE anything (authorized_keys included) is written, and never with a
+    traceback. `addr` is "required", "optional" (accept: a card without one
+    still links, inbound only) or "skip" (connect --direct). Returns None or
+    the refusal."""
+    if addr == "required" or (addr == "optional" and card.get("addr") not in (None, "")):
+        bad = _ssh_addr_error(card.get("addr"))
+        if bad:
+            return "refusing card: %s" % bad
+    idir = card.get("inbound_dir")
+    if not isinstance(idir, str) or not idir:
+        return "refusing card: its inbound_dir is missing or not text"
+    if _has_control(idir):
+        return "refusing card: its inbound_dir contains a control character"
+    if not idir.startswith("/"):
+        return "refusing card: its inbound_dir %r is not an absolute path" % idir
+    pub = card.get("pubkey")
+    if pub is not None and (not isinstance(pub, str) or not _PUBKEY_RE.match(pub.strip())):
+        return "refusing card: its pubkey is not a single well-formed ssh key"
+    ip = card.get("tailscale_ip")
+    if ip not in (None, "") and (not isinstance(ip, str) or not _IP_RE.match(ip)):
+        return "refusing card: its tailscale_ip is not an IP"
+    for name in ("fleet", "user", "device", "fingerprint", "sig"):
+        if card.get(name) is not None and not isinstance(card.get(name), str):
+            return "refusing card: its %s is not text" % name
+    return None
 
 
 def _authkeys_add(pubkey, peer_fleet, from_ip):
@@ -4855,6 +4889,12 @@ def _cli_connect(args):
         sys.stderr.write("--direct is the same-host test hook; set "
                          "COM8_CONNECT_DIRECT=1 if you really mean it\n")
         return 1
+    # Every field first (addr, inbound_dir, key, IP), before the signature,
+    # the prompt and any write: a bad card is refused up front, cleanly.
+    err = _card_fields_error(card, addr="skip" if "--direct" in rest else "required")
+    if err:
+        sys.stderr.write(err + "\n")
+        return 1
     fp, err = _card_signature_fp(card, v, "--allow-unsigned" in rest, noun="code")
     if err:
         sys.stderr.write(err + "\n")
@@ -4926,15 +4966,6 @@ def _cli_connect(args):
             sys.stderr.write("re-run with --yes to link.\n")
             return 1
 
-    # The card's addr is peer-controlled and becomes ssh's destination:
-    # refuse a bad one, even from a confirmed peer, before anything
-    # (authorized_keys included) is written.
-    if "--direct" not in rest:
-        bad = _ssh_addr_error(card.get("addr"))
-        if bad:
-            sys.stderr.write("refusing card: %s\n" % bad)
-            return 1
-
     if "--no-authkey" not in rest and card.get("pubkey"):
         try:
             st = _authkeys_add(card["pubkey"], handle, card.get("tailscale_ip"))
@@ -4945,11 +4976,7 @@ def _cli_connect(args):
               % (st, (", from=" + card["tailscale_ip"])
                  if card.get("tailscale_ip") else ""))
 
-    idir = card.get("inbound_dir", "")
-    if "\n" in idir or "\x00" in idir:
-        sys.stderr.write("refusing card: bad inbound_dir\n")
-        return 1
-    remote_in = os.path.join(idir, my_name + ".sock")
+    remote_in = os.path.join(card["inbound_dir"], my_name + ".sock")  # checked above
     req = {"op": "link", "device": handle, "fleet": True,
            "remote_in": remote_in,
            "identity_file": os.path.join(state_root(), "keys", "fleet_ed25519"),
@@ -4957,7 +4984,7 @@ def _cli_connect(args):
     if "--direct" in rest:
         req["sock"] = remote_in
     else:
-        req["addr"] = card.get("addr")  # checked above
+        req["addr"] = card.get("addr")  # checked by _card_fields_error
     r = _call(req)
     if not r.get("ok"):
         sys.stderr.write((r.get("err") or "link failed") + "\n")
@@ -5062,11 +5089,16 @@ def _cli_federate(args):
         except (TypeError, ValueError):
             sys.stderr.write("bad card: its version is not a number\n")
             return 1
-        # The same signature gate as connect, before anything else: a v2 card
-        # must verify, a v1 card needs --allow-unsigned. The fingerprint shown
+        # Every field first, then the same signature gate as connect, before
+        # anything else: a v2 card must verify, a v1 card needs
+        # --allow-unsigned. The fingerprint shown
         # and stored is RECOMPUTED from the key this accept is about to
         # install — never the card's own claim (a forged card can carry a
         # victim's real fingerprint over an attacker's key).
+        err = _card_fields_error(peer, addr="optional")
+        if err:
+            sys.stderr.write(err + "\n")
+            return 1
         real_fp, err = _card_signature_fp(peer, v, "--allow-unsigned" in rest)
         if err:
             sys.stderr.write(err + "\n")
@@ -5095,14 +5127,6 @@ def _cli_federate(args):
         if "--yes" not in rest:
             sys.stderr.write("re-run with --yes to install the key + link.\n")
             return 1
-        # The card's addr is peer-controlled and becomes ssh's destination:
-        # refuse a bad one before anything (authorized_keys included) is
-        # written. A card without an addr still links (inbound only).
-        if peer.get("addr") not in (None, ""):
-            bad = _ssh_addr_error(peer.get("addr"))
-            if bad:
-                sys.stderr.write("refusing card: %s\n" % bad)
-                return 1
         if "--no-authkey" not in rest and peer.get("pubkey"):
             try:
                 st = _authkeys_add(peer["pubkey"], peer_fleet, peer.get("tailscale_ip"))
@@ -5110,13 +5134,9 @@ def _cli_federate(args):
                 sys.stderr.write(str(e) + "\n")
                 return 1
             sys.stderr.write("authorized_keys: %s\n" % st)
-        # Link outbound to them: our mail lands on THEIR in/<my_fleet>.sock.
-        # Guard the card's inbound_dir (it flows into a socket path we dial).
-        idir = peer.get("inbound_dir", "")
-        if "\n" in idir or "\x00" in idir:
-            sys.stderr.write("refusing card: bad inbound_dir\n")
-            return 1
-        remote_in = os.path.join(idir, my_fleet + ".sock")
+        # Link outbound to them: our mail lands on THEIR in/<my_fleet>.sock
+        # (inbound_dir was checked with every other field, up front).
+        remote_in = os.path.join(peer["inbound_dir"], my_fleet + ".sock")
         req = {"op": "link", "device": peer_fleet, "fleet": True,
                "addr": peer.get("addr"), "remote_in": remote_in,
                "identity_file": os.path.join(state_root(), "keys", "fleet_ed25519"),
