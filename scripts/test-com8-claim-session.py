@@ -557,6 +557,30 @@ class ClaimSessionTest(unittest.TestCase):
         self.pushed(second, "now the second one's")
         self.never_pushed(first, "now the second one's", seconds=1)
 
+    def test_a_session_cannot_take_a_name_another_agent_is_pulling(self):
+        host = Session(self, "codex", record=False)  # a Codex-hosted agent: its claim of its own name is plain
+        self.assertEqual(host.claim_through_mcp("alice")["rc"], 0)
+        puller = subprocess.Popen([COMM, "com8", "wait", "alice", "--unread", "--timeout", "60", "--json"],
+                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def end():
+            if puller.poll() is None:
+                puller.kill()  # this test's own child, by its handle
+            puller.wait(10)
+            puller.stdout.close()
+            puller.stderr.close()
+        self.addCleanup(end)
+        time.sleep(1.5)  # the pull is waiting in the daemon by now
+        session = Session(self, "a")
+        refused = session.claim_through_mcp("alice")
+        self.assertEqual(refused["rc"], 4, refused)
+        self.assertIn("being pulled by another agent", refused["err"])
+        self.assertIsNone(self.saved("alice").get("session"))
+        self.send("alice", "for the agent that pulls")
+        out, _err = puller.communicate(timeout=30)
+        self.assertEqual([m["text"] for m in json.loads(out)["messages"]], ["for the agent that pulls"])
+        self.never_pushed(session, "for the agent that pulls", seconds=1)
+
     def test_a_session_cannot_claim_a_name_another_live_session_carries_natively(self):
         native = Session(self, "a", name="alice")
         self.com8("claim", "alice")

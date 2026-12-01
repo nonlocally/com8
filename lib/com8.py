@@ -926,6 +926,16 @@ class Com8:
         receives the name's mail, natively or by its own binding. The first
         one keeps it until it releases the name or ends. `native=False` looks
         at the binding only (no scan of the sessions directory)."""
+        with self._pull_mu:
+            pulling = self._pullers.get(name) is not None
+        if pulling:
+            # An agent with no socket (Codex, Antigravity) that claimed the name
+            # and is pulling its mail is its live receiver. Refused, not made a
+            # plain claim: through MCP a plain claim lets the claimant pull as
+            # well, and the two would split the name's mail. Only a running
+            # pull is seen: between two pulls the name looks free.
+            return ("%s is being pulled by another agent (a com8 wait --unread is running for it), "
+                    "which receives its mail" % name)
         native = native and self._choose_session(self._scan_sidecars().get(name) or [])
         if native and native.get("pid") != b["pid"]:
             return ("%s is carried natively by another live session (pid %s), "
