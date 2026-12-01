@@ -430,7 +430,7 @@ a `noexec` mount works. If the default folder is too small or shared, point
 com8 upgrade --dry-run                  # download and verify, then run the new release's update --dry-run
 com8 upgrade --version 0.7.1            # a specific release
 com8 upgrade --version 0.7.0 --allow-downgrade
-com8 upgrade --reinstall                # the active release again
+com8 upgrade --version 0.7.1 --reinstall  # 0.7.1 again, when 0.7.1 is the active release
 com8 upgrade --no-clients               # client and service flags pass to the new release's update
 ```
 
@@ -439,15 +439,22 @@ needs `--reinstall`. Without them, `com8 upgrade` says the active release is
 current, exits 0 and changes nothing; naming an older release with `--version`
 fails. `--check` and `--dry-run` never change anything. A failure before the new
 release's `update` starts changes nothing either; if that `update` fails, it
-restores the previous release as `update` always does. Like `update` from an
-archive, plain `com8 upgrade` registers Claude Code and Codex when their CLIs are
-on PATH; pass `--no-clients`, or the client flags you chose at setup, to keep a
-narrower selection.
+restores the previous release as `update` always does. `--reinstall` alone
+reinstalls only when the active release is also the latest; otherwise it
+upgrades.
+
+`com8 upgrade` adds no client flags of its own: which clients get registered is
+up to the new release's `update`, exactly as when you run that `update` from the
+archive. Releases up to 0.7.0 register Claude Code and Codex whenever their CLIs
+are on PATH. Client and service flags you give `com8 upgrade` are passed to that
+`update` unchanged.
 
 Which code runs: a launcher older than the active release hands `upgrade` to that
 release, so the newest upgrade code available runs; a launcher at least as new
-keeps it. Launchers from 0.7.0 and earlier have no `upgrade` and pass it to the
-active release, which handles it from 0.7.1 on. A source checkout always runs its
+keeps it. Launchers from 0.6.0 to 0.7.0 have no `upgrade` and pass it to the
+active release, which handles it from 0.7.1 on. Older launchers do not pass it
+on; with one of those, run the active release's own
+`~/.local/share/communicate/bin/com8 upgrade`. A source checkout always runs its
 own code.
 
 Trust: requests go only to `https://github.com/nonlocally/com8/releases/...` and
@@ -469,13 +476,14 @@ Credentials in the proxy URL are sent as proxy authorization and never printed.
 A TLS-inspecting proxy needs its CA in `NODE_EXTRA_CA_CERTS`. Node's built-in
 `fetch` ignores these variables, so COM8 reads them itself.
 
-Homebrew and other package managers: `com8 upgrade` changes only your per-user
-installation. A Homebrew `com8` stays at its version until Homebrew upgrades it;
-runtime commands through it already use the active release. While it is older,
-run `setup` and `update` by the active release's full path,
+Homebrew, release archives and other copies: `com8 upgrade` changes only your
+per-user installation. A Homebrew `com8` stays at its version until Homebrew
+upgrades it, and an extracted release archive's `bin/com8` stays at the version
+it was. Runtime commands through either already use the active release. While
+such a copy is older, run `setup` and `update` by the active release's full path,
 `~/.local/share/communicate/bin/com8`, because an older copy's `update`
 re-activates that copy's own, older release. `com8 upgrade` names each such copy
-it finds on PATH and prints the Homebrew command. On a shared Mac where Homebrew
+it finds on PATH, and prints the Homebrew command for Homebrew's. On a shared Mac where Homebrew
 belongs to another account, `com8 upgrade` upgrades your installation without it.
 
 Upgrading from Communicate 0.1.x or 0.2.x keeps the original payload. Use the
