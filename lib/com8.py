@@ -473,6 +473,7 @@ class Com8:
     _RESERVED = {"pm", "self", "all", "com8"}
 
     def identity_sock(self, name):
+        self._check_mailbox_name(name)
         return os.path.join(self.sockdir, "com8-%s.sock" % name)
 
     def sidecar_path(self, name):
@@ -613,8 +614,35 @@ class Com8:
 
     # -- mail (the durable address) ---------------------------------------------
 
+    def _mailbox_name_error(self, name, root=None):
+        """Why `name` may not name a mailbox (or anything else kept per
+        identity under `root`, the mail folder by default), or None. The sink
+        check: every path built from an identity name passes through it, so no
+        caller, local or arriving over a link, can reach outside the folder.
+        The legitimate forms are exactly _valid_mailbox_name's: a bare
+        identity name ([a-z0-9][a-z0-9._-]{0,63}), and a fleet-qualified proxy
+        name (name@fleet). So '/', '..', an absolute path and control
+        characters are refused, and the result must sit directly in `root`."""
+        if not isinstance(name, str) or not self._valid_mailbox_name(name):
+            return "invalid mailbox name %s" % _quoted(name)
+        root = os.path.abspath(root or self.path("mail"))
+        if os.path.dirname(os.path.abspath(os.path.join(root, name))) != root:
+            return "mailbox name %s leaves %s" % (_quoted(name), root)
+        return None
+
+    def _check_mailbox_name(self, name, root=None):
+        bad = self._mailbox_name_error(name, root)
+        if bad:
+            raise ValueError(bad)
+
     def mail_dir(self, name):
+        self._check_mailbox_name(name)
         return self.path("mail", name)
+
+    def box_dir(self, name, *rest):
+        """A boxed identity's own folder (its outbox socket, dead letters)."""
+        self._check_mailbox_name(name, self.path("boxes"))
+        return self.path("boxes", name, *rest)
 
     def inbox_path(self, name):
         return os.path.join(self.mail_dir(name), "inbox.jsonl")
@@ -695,7 +723,9 @@ class Com8:
         """Durably append one inbox line. Returns False on a duplicate msg_id.
         The append happens BEFORE any delivery attempt — durability first.
         fsync'd (an acked message must survive power loss), and a torn final
-        line from a past crash is newline-terminated so entries never merge."""
+        line from a past crash is newline-terminated so entries never merge.
+        An invalid name raises before anything is touched (the sink check)."""
+        self._check_mailbox_name(name)
         with self.mail_mu:
             ids = self.seen.setdefault(name, set())
             if entry["msg_id"] in ids:
@@ -927,9 +957,22 @@ class Com8:
     def _do_reply(self, token, text, from_name):
         # token: <asker>@<device>~<corr> (full) or a bare <corr> for a local ask.
         asker = dev = corr = None
+        if not isinstance(token, str) or not token:
+            return {"ok": False, "err": "empty reply token"}
         if "~" in token:
             left, corr = token.rsplit("~", 1)
             asker, dev = left.split("@", 1) if "@" in left else (left, None)
+            # The asker names a mailbox here (or the "to" of an envelope to
+            # its device): it must be an identity name, as _do_ask made it.
+            if asker and (not self._NAME_RE.match(asker) or asker in self._RESERVED):
+                return {"ok": False, "err": "invalid reply token %s: its asker must be an "
+                        "identity name ([a-z0-9][a-z0-9._-]{0,63}, not reserved)"
+                        % _quoted(token)}
+            if dev is not None and dev != self.device and not self._DEV_RE.match(dev):
+                return {"ok": False, "err": "invalid reply token %s: bad device name"
+                        % _quoted(token)}
+            if dev is not None and not asker:
+                return {"ok": False, "err": "invalid reply token %s: no asker" % _quoted(token)}
         else:
             corr = token
         if dev and dev != self.device:
@@ -2073,8 +2116,8 @@ class Com8:
                 ent.update(self._blank_axes(boxed=True))
                 with self.mu:
                     self.identities[name] = ent
-                os.makedirs(self.path("mail", name), exist_ok=True)
-                os.makedirs(self.path("boxes", name), exist_ok=True)
+                os.makedirs(self.mail_dir(name), exist_ok=True)
+                os.makedirs(self.box_dir(name), exist_ok=True)
                 self._seed_seen(name)
                 self._plant(name)
                 threading.Thread(target=self._box_drain_loop, args=(name,),
@@ -2091,12 +2134,12 @@ class Com8:
                 return {"ok": True, "boxed": True,
                         "workspace": self._workspace_of(name),
                         "publish_in": sock,
-                        "publish_out": self.path("boxes", name, "outbox.sock")}
+                        "publish_out": self.box_dir(name, "outbox.sock")}
             try:
                 srv = self.bind_unix(sock)
             except OSError as e:
                 return {"ok": False, "err": str(e)}
-            os.makedirs(self.path("mail", name), exist_ok=True)
+            os.makedirs(self.mail_dir(name), exist_ok=True)
             with self.mail_mu:
                 # A name with no mail yet has read all of it: recorded, so that
                 # its first pull hands over whatever arrives from here on. The
@@ -2142,7 +2185,7 @@ class Com8:
         and the in-box shim clears its spool on ack. The from-rewrite happens
         here — a guest path means nothing on the host; attribution is the boxed
         identity itself."""
-        out_sock = self.path("boxes", name, "outbox.sock")
+        out_sock = self.box_dir(name, "outbox.sock")
         backoff = 1.0
 
         def still_boxed():
@@ -2216,7 +2259,7 @@ class Com8:
             backoff = min(backoff * 2, 15.0)
 
     def _box_deadletter(self, name, frame):
-        d = self.path("boxes", name, "dead")
+        d = self.box_dir(name, "dead")
         os.makedirs(d, exist_ok=True)
         try:
             _atomic_write(os.path.join(d, "%d-%s.json" % (
@@ -3074,11 +3117,17 @@ class Com8:
             # A reply routed home from a remote target: resolve the pending ask
             # (by corr) and store durably in the asker's inbox.
             corr = env.get("corr") or ""
-            self._fill_ask(corr, text, proxy_name)
             if not local_to:
                 if fleet:
                     return {"ok": False, "err": "unknown or ungranted"}
-                self._do_claim(to)  # device link: auto-claim as before
+                # Device link: auto-claim as before, and honour a refusal as
+                # the message path does: nothing is stored for a name that
+                # cannot be claimed (one that would leave the mail folder).
+                r = self._do_claim(to)
+                if not r.get("ok"):
+                    self.log("reply refused via", device, "for", _quoted(to), ":", r.get("err"))
+                    return {"ok": False, "err": "cannot claim %s: %s" % (_quoted(to), r.get("err"))}
+            self._fill_ask(corr, text, proxy_name)
             self._store(to, {"ts": time.time(), "msg_id": mid, "from": "",
                              "from_name": proxy_name, "via": device,
                              "text": text, "corr": corr})
@@ -3106,7 +3155,8 @@ class Com8:
                 return {"ok": False, "err": "unknown or ungranted"}
             r = self._do_claim(to)  # device link: local mail never bounces
             if not r.get("ok"):
-                return {"ok": False, "err": "cannot claim %s: %s" % (to, r.get("err"))}
+                self.log("message refused via", device, "for", _quoted(to), ":", r.get("err"))
+                return {"ok": False, "err": "cannot claim %s: %s" % (_quoted(to), r.get("err"))}
             self.log("auto-claimed", to, "for inbound mail via", device)
         entry = {"ts": time.time(), "msg_id": mid, "from": "",
                  "from_name": proxy_name, "via": device, "text": text}
