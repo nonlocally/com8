@@ -387,8 +387,13 @@ accept it. Its folder still stays off the service PATH. Setup saves that
 acceptance in the service record. Later updates and rollbacks then keep that
 Python without `COM8_PYTHON`, and say so each time, as long as it is the same
 file. If the file there changes or goes away, setup refuses until you accept a
-Python again. To change or revoke the choice, install your own Python 3.9 or
-later, which setup then prefers, or set `COM8_PYTHON` to another Python.
+Python again. Setup checks an accepted Python only when setup runs; launchd
+(or systemd) starts whatever is at that path each time it starts the daemon, so
+accepting another account's Python means trusting that account. The check
+covers only the file the path leads to, not the libraries that Python loads. To
+change or revoke the choice, install your own Python 3.9 or later, which setup
+then prefers, or set `COM8_PYTHON` to another Python.
+
 Use `--service-inherit=PATH` to give the service your current PATH instead. The
 first installation saves the PATH, and later setups reuse it, so an unchanged
 service is not rewritten. A service installed by an earlier release keeps the

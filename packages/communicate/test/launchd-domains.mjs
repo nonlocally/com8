@@ -520,6 +520,8 @@ test("INSTALL.md gives the device result with its limits, com8 start after a res
   assert.doesNotMatch(docs, /the service kept running after the ssh session/, "the device result is attributed to COM8's service");
   assert.match(docs, /If it says `not loaded`, run `com8 setup --service` from an ssh login, or `com8 start`/);
   assert.match(docs, /another admin account can write to your own Homebrew `bin` folder/);
+  // What the re-check of an accepted Python does not cover.
+  assert.match(docs, /Setup checks an accepted Python only when setup runs; launchd \(or systemd\) starts whatever is at that path each time it starts the daemon, so accepting another account's Python means trusting that account/);
   assert.doesNotMatch(docs, /no longer starts it/);
 });
 
