@@ -22,9 +22,10 @@ const uid = process.getuid();
 
 // launchctl as these tests need it. Each domain is either present or missing
 // (missing answers the error the real gui domain gives with no console login).
-// A plist without LimitLoadToSessionType is an Aqua agent: launchd loads it
-// into gui (Aqua) and refuses it in user (Background) with error 134, and the
-// reverse for a Background-only plist (launchctl(1), legacy load -S; TN2083).
+// A plist without LimitLoadToSessionType is an Aqua agent (TN2083): launchd
+// loads it into gui (Aqua) and refuses it in user (Background), and the reverse
+// for a Background-only plist. Real launchd answers that refusal with
+// "5: Input/output error" (seen on test Macs), and so does this fake.
 const FAKE_LAUNCHCTL = `#!/usr/bin/env node
 const fs=require('node:fs');
 const a=process.argv.slice(2),file=process.env.LAUNCHD_REGISTRY,reg=JSON.parse(fs.readFileSync(file));
@@ -54,7 +55,7 @@ if(a[0]==='bootstrap'){
  const t=target(a[1],'Bootstrap failed');
  const text=fs.readFileSync(a[2],'utf8');
  const label=(text.match(/<key>Label<\\/key><string>([^<]*)<\\/string>/)||[])[1];
- if(!sessions(text).includes(SESSION[t.domain]))fail(134,'Bootstrap failed: 134: Service cannot load in requested session');
+ if(!sessions(text).includes(SESSION[t.domain]))fail(5,'Bootstrap failed: 5: Input/output error');
  if(reg.jobs[t.domain+'/'+label])fail(5,'Bootstrap failed: 5: Input/output error');
  const program=[...((text.match(/<key>ProgramArguments<\\/key><array>([\\s\\S]*?)<\\/array>/)||[])[1]||'').matchAll(/<string>([^<]*)<\\/string>/g)].map((x)=>x[1]);
  const source=fs.realpathSync(program[1]);
@@ -181,7 +182,7 @@ test("gui unavailable, user available: install, status, repeat, a later console 
     // daemon would run on the same state.
     const jobs = f.read(); jobs.domains.gui = true; f.write(jobs);
     const login = f.launchctl("bootstrap", `gui/${uid}`, record.path);
-    assert.equal(login.status, 134, "a console login would load a second copy: " + login.stderr);
+    assert.equal(login.status, 5, "a console login would load a second copy: " + login.stderr);
     assert.deepEqual(Object.keys(f.read().jobs), [`user/${f.label}`]);
     // Setup run from that console session keeps the service where it is.
     assert.equal(await f.quiet(() => installService(false, () => {}, record)), record, "setup moved a running user-domain service");
@@ -470,5 +471,20 @@ test("com8 setup --service-domain takes gui or user, implies --service, and is r
     assert.match(setup("--service-domain=elsewhere").stderr, /--service-domain takes gui or user/);
     assert.match(setup("--service-domain=gui", "--no-service").stderr, /--service-domain and --no-service cannot be combined/);
     if (realPlatform !== "darwin") assert.match(setup("--service-domain=user").stderr, /--service-domain applies to macOS/);
+  });
+});
+
+test("a plist refused for its session type: the error says which session the plist names and which the domain is", async () => {
+  await withFixture({ gui: true, user: true }, async (f) => {
+    // Real launchd answers "5: Input/output error" for this refusal (seen on test Macs); the hint comes from the plist.
+    const aqua = serviceDefinition("darwin", "/usr/bin/python3", "fixture", { domain: "gui" });
+    fs.mkdirSync(path.dirname(aqua.path), { recursive: true }); fs.writeFileSync(aqua.path, aqua.content);
+    assert.throws(() => lifecycle.loadService(aqua, { active: true, domain: "user" }),
+      new RegExp(`5: Input/output error.*limited to the Aqua session, and user/${uid} is the Background session`));
+    const background = serviceDefinition("darwin", "/usr/bin/python3", "fixture", { domain: "user" });
+    fs.writeFileSync(background.path, background.content);
+    assert.throws(() => lifecycle.loadService(background, { active: true, domain: "gui" }),
+      new RegExp(`limited to the Background session, and gui/${uid} is the Aqua session`));
+    assert.deepEqual(f.read().jobs, {});
   });
 });

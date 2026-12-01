@@ -488,17 +488,32 @@ export function unloadService(definition) {
     Atomics.wait(sleeper, 0, 0, Math.min(100, remaining));
   }
 }
+// The session types a plist names (LimitLoadToSessionType); Aqua when it names
+// none (TN2083). Null when the file cannot be read.
+function plistSessions(file) {
+  let text;
+  try { text = fs.readFileSync(file, "utf8"); } catch { return null; }
+  const match = text.match(/<key>LimitLoadToSessionType<\/key>\s*(?:<string>([^<]*)<\/string>|<array>([\s\S]*?)<\/array>)/);
+  if (!match) return ["Aqua"];
+  return match[1] !== undefined ? [match[1]] : [...match[2].matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1]);
+}
 export function loadService(definition, activation = { active: true, enabled: true }) {
   serviceState(definition); // A colliding manager label is never ours to replace.
   if (definition.platform === "darwin") {
     if (activation.active === false) return;
     // A restored unit goes back where it was loaded; records from 0.7.0 and
     // earlier name no domain, and those releases loaded only into gui/<uid>.
-    const target = launchdTarget(activation.domain || definition.domain || "gui");
+    const domain = activation.domain || definition.domain || "gui", target = launchdTarget(domain);
     try { serviceRun("launchctl", ["bootstrap", target, definition.path]); }
     catch (error) {
       if (DOMAIN_MISSING.test(error.message)) error.message += `. ${target} does not exist now; gui/<uid> exists only while this user is logged in at the console`;
-      else if (/cannot load in requested session/i.test(error.message)) error.message += `. The plist's LimitLoadToSessionType does not allow ${target}`;
+      else {
+        // launchd refuses a plist whose session types leave out the domain's
+        // with a bare "5: Input/output error", so the hint comes from the plist.
+        const wanted = { gui: "Aqua", user: "Background" }[domain], sessions = plistSessions(definition.path);
+        if (sessions && !sessions.includes(wanted))
+          error.message += `. The plist at ${definition.path} is limited to the ${sessions.join(", ")} session${sessions.length > 1 ? "s" : ""}, and ${target} is the ${wanted} session`;
+      }
       throw error;
     }
   } else {
