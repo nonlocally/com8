@@ -108,20 +108,56 @@ export async function withInstallLock(action) {
         (!recorded || readJson(path.join(lock, "owner.json")).token === owner.token)) fs.rmSync(lock, { recursive: true });
   }
 }
+// An executable regular file (or a link to one); a folder with the name is not.
+const isExecutableFile = (file) => { try { return fs.statSync(file).isFile() && (fs.accessSync(file, fs.constants.X_OK), true); } catch { return false; } };
 export function executable(name) {
   if (name.includes(path.sep)) return name;
   for (const dir of (process.env.PATH || "").split(path.delimiter)) {
     const candidate = path.join(dir, name);
-    try { fs.accessSync(candidate, fs.constants.X_OK); return candidate; } catch {}
+    if (isExecutableFile(candidate)) return candidate;
   }
   return null;
 }
-export function python() {
-  const candidate = executable(process.env.COM8_PYTHON || "python3");
-  if (!candidate || spawnSync(candidate, ["-B", "-c", "import sys; assert sys.version_info >= (3,9)"], { stdio: "ignore", timeout: 10000 }).status !== 0)
-    throw new Error("COM8 requires Python 3.9 or later; set COM8_PYTHON to its executable");
-  return candidate;
+// The service's Python. COM8_PYTHON is an explicit choice and is used as given.
+// Otherwise the first python3 on PATH that no other account could change; a
+// copy another account could change is never chosen silently, so with only
+// such copies setup refuses and names COM8_PYTHON as the way to accept one.
+// Accepting one is remembered in the service record (`accepted`): later runs
+// without COM8_PYTHON keep it while it is the same file and no Python of this
+// account's own is on PATH, and say so. One of your own always wins.
+const pythonIdentity = (file) => { const real = fs.realpathSync(file); return { path: file, real, sha256: hash(fs.readFileSync(real)) }; };
+const PYTHON_CHANGE = "To change it, install your own Python 3.9 or later, which setup then prefers, or set COM8_PYTHON to another Python.";
+export function servicePython({ searchPath = pathEntries(), check = untrustedPath, accepted } = {}) {
+  const works = (file) => spawnSync(file, ["-B", "-c", "import sys; assert sys.version_info >= (3,9)"], { stdio: "ignore", timeout: 10000 }).status === 0;
+  if (process.env.COM8_PYTHON) {
+    const chosen = executable(process.env.COM8_PYTHON);
+    if (!chosen || !works(chosen)) throw new Error("COM8 requires Python 3.9 or later; set COM8_PYTHON to its executable");
+    const problem = check(path.dirname(chosen)) || check(chosen);
+    if (!problem) return { file: chosen };
+    return { file: chosen, accepted: pythonIdentity(chosen),
+      note: `the service's daemon runs ${chosen}, as COM8_PYTHON says, although ${problem.path} ${problem.why}; its folder stays off the service PATH. ` +
+        `Setup remembers this choice for later updates and rollbacks. ${PYTHON_CHANGE}` };
+  }
+  const found = candidates("python3", searchPath, check);
+  const usable = found.find((entry) => !entry.problem && works(entry.file));
+  if (usable) return { file: usable.file,
+    note: accepted ? `the service now uses ${usable.file}, which no other account can change, instead of ${accepted.path}, accepted earlier through COM8_PYTHON` : undefined };
+  if (accepted) {
+    let now = null;
+    try { now = pythonIdentity(accepted.path); } catch {}
+    if (!now) throw new Error(`The Python accepted earlier through COM8_PYTHON, ${accepted.path}, no longer exists. ` +
+      "Install your own Python 3.9 or later, or set COM8_PYTHON to the Python to use.");
+    if (now.real !== accepted.real || now.sha256 !== accepted.sha256) throw new Error(`The Python accepted earlier through COM8_PYTHON, ${accepted.path}, ` +
+      `is no longer the same file. Set COM8_PYTHON=${accepted.path} again to accept the one there now, or install your own Python 3.9 or later.`);
+    if (!works(accepted.path)) throw new Error(`The Python accepted earlier through COM8_PYTHON, ${accepted.path}, no longer runs as Python 3.9 or later. ${PYTHON_CHANGE}`);
+    return { file: accepted.path, accepted, note: `the service keeps ${accepted.path}, accepted earlier through COM8_PYTHON, although another account can change it. ${PYTHON_CHANGE}` };
+  }
+  const other = found.find((entry) => entry.problem);
+  if (other) throw new Error(`The service needs a Python 3.9 or later that no other account can change. The python3 at ${other.file} ` +
+    `on PATH is not one: ${other.problem.path} ${other.problem.why}. Install your own Python, or set COM8_PYTHON=${other.file} to accept it.`);
+  throw new Error("COM8 requires Python 3.9 or later; set COM8_PYTHON to its executable");
 }
+export const python = (options) => servicePython(options).file;
 const xml = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 const unit = (s) => '"' + String(s).replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%").replaceAll("\n", "\\n") + '"';
 const INHERITABLE = ["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET"];
@@ -138,11 +174,128 @@ function serviceScope() {
     scope.state === path.join(accountHome, ".local/state/communicate");
   return { ...scope, standard, suffix: standard ? "" : hash(JSON.stringify(scope)).slice(0, 12) };
 }
+// The service PATH is built from where setup found the programs the daemon
+// runs, not from the invoking shell's whole PATH: the selected Python, then the
+// directories of node, tmux, bash, claude and codex as this setup resolves them
+// (a version manager's shims included), then the platform's shared package
+// prefixes for anything installed later, then the system directories. A folder
+// or program that another account could change (see untrustedPath) is left out
+// and reported; --service-inherit=PATH remains the explicit way to accept the
+// shell's PATH. The same tools in the same places give the same bytes, and a
+// saved PATH is replayed unchanged.
+const SERVICE_TOOLS = ["node", "tmux", "bash", "claude", "codex"];
+const SHARED_BIN = { darwin: ["/opt/homebrew/bin", "/usr/local/bin"], linux: ["/usr/local/bin"] };
+const SYSTEM_BIN = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+let groupNames;
+function groupName(gid) {
+  if (!groupNames) {
+    groupNames = new Map();
+    try {
+      for (const line of fs.readFileSync("/etc/group", "utf8").split("\n")) {
+        const [name, , id] = line.split(":");
+        if (name && /^\d+$/.test(id || "")) groupNames.set(Number(id), name);
+      }
+    } catch {}
+  }
+  return groupNames.get(gid);
+}
+// A group whose members can already act as root (wheel, admin, sudo), or this
+// user's own private group. Homebrew leaves its bin folder writable by admin.
+const vouchedGroup = (gid) => gid === 0 || ["wheel", "admin", "sudo", "root", os.userInfo().username].includes(groupName(gid));
+// Whether an account other than this user or root could change what runs from
+// `target`: null when none can, else the folder or file that lets it, and why.
+// Links are resolved first, then the real path and every folder above it are
+// checked. Each must belong to this user or root and must not be writable by
+// other accounts; a sticky folder above (such as /tmp) protects what this user
+// or root owns inside it, but a sticky folder is no protection as the target,
+// where anyone could add a program. A missing path runs nothing and passes.
+export function untrustedPath(target) {
+  let current;
+  try { current = fs.realpathSync(target); } catch { return null; }
+  for (let first = true; ; first = false) {
+    const stat = fs.statSync(current);
+    if (stat.uid !== process.getuid() && stat.uid !== 0)
+      return { path: current, uid: stat.uid, why: `belongs to another account (uid ${stat.uid})` };
+    const mode = stat.mode & 0o7777;
+    if (((mode & 0o002) || ((mode & 0o020) && !vouchedGroup(stat.gid))) && (first || !(mode & 0o1000)))
+      return { path: current, mode, why: `other accounts can change it (mode ${mode.toString(8)})` };
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+const pathEntries = () => (process.env.PATH || "").split(path.delimiter);
+// Every executable `name` in the PATH folders, in order, with what (if
+// anything) another account could change about its folder or the program.
+function candidates(name, searchPath, check) {
+  const found = [];
+  for (const [index, dir] of searchPath.entries()) {
+    const file = path.join(dir, name);
+    if (path.isAbsolute(dir) && isExecutableFile(file)) found.push({ file, dir, index, problem: check(dir) || check(file) });
+  }
+  return found;
+}
+// The folders keep the order they have on setup's PATH, so the service finds
+// each program where setup found it and no folder shadows a later one. A folder
+// that holds a program (of those above) another account could change is left
+// out entirely, so no copy of it can come first.
+export function servicePathEntries(py, { platform = process.platform, searchPath = pathEntries(), check = untrustedPath, shared = SHARED_BIN[platform] || [] } = {}) {
+  const dropped = new Map();
+  const drop = (dir, problem, tool) => dropped.set(dir, { dir, problem: dropped.get(dir)?.problem || problem, tools: [...new Set([...(dropped.get(dir)?.tools || []), tool])] });
+  const found = Object.fromEntries([...SERVICE_TOOLS, "python3"].map((tool) => [tool, candidates(tool, searchPath, check)]));
+  for (const [tool, list] of Object.entries(found)) for (const entry of list) if (entry.problem) drop(entry.dir, entry.problem, tool);
+  const pyDir = path.dirname(py), pyProblem = check(pyDir) || check(py);
+  if (pyProblem) drop(pyDir, pyProblem, "python3");
+  const kept = new Map(); // folder -> its place on setup's PATH
+  for (const tool of SERVICE_TOOLS) {
+    const pick = found[tool].find((entry) => !dropped.has(entry.dir));
+    if (pick) kept.set(pick.dir, Math.min(kept.get(pick.dir) ?? Infinity, pick.index));
+  }
+  // A Python named outside PATH comes after every folder setup found on it.
+  if (!dropped.has(pyDir) && !kept.has(pyDir)) kept.set(pyDir, searchPath.indexOf(pyDir) === -1 ? searchPath.length : searchPath.indexOf(pyDir));
+  const entries = [...kept].sort((a, b) => a[1] - b[1]).map(([dir]) => dir);
+  // Only shared folders that exist now: a missing one passes the account check
+  // (nothing runs from it) and could later be created by another account.
+  for (const dir of shared) {
+    if (entries.includes(dir) || dropped.has(dir) || !fs.existsSync(dir)) continue;
+    const problem = check(dir);
+    if (problem) drop(dir, problem, null); else entries.push(dir);
+  }
+  return { entries: [...new Set([...entries, ...SYSTEM_BIN])], dropped: [...dropped.values()].map((entry) => ({ ...entry, tools: entry.tools.filter(Boolean) })) };
+}
+// What setup says about the service PATH. A composed PATH names what it left
+// out. A saved or inherited PATH is kept as it is, so its bytes do not change,
+// but every folder in it is checked again each time, including a shared folder
+// that did not exist when it was saved, and each one another account could
+// change is named.
+const NEW_PATH_HINT = "run com8 setup --service --service-new-path to compose a new PATH from where setup finds the programs now";
+function servicePathNotes(py, definition, source = "composed") {
+  const named = definition.environment.PATH.split(path.delimiter);
+  const notes = servicePathEntries(py, { platform: definition.platform }).dropped.filter(({ dir }) => !named.includes(dir)).map(({ dir, problem, tools }) =>
+    `service PATH leaves out ${dir}${tools.length ? ` (${tools.join(", ")} there)` : ""}: ${problem.path} ${problem.why}. ` +
+    "Install your own copy, or pass --service-inherit=PATH to give the service this shell's PATH.");
+  for (const { dir, problem } of servicePathProblems(definition.environment.PATH))
+    notes.push(`the service PATH ${source === "inherited" ? "taken from this shell (--service-inherit=PATH)" : "saved for this service"} names ${dir}: ${problem.path} ${problem.why}; ` +
+      (source === "inherited" ? "the daemon may run that account's programs" : NEW_PATH_HINT));
+  return notes;
+}
+const servicePathProblems = (value) => String(value || "").split(path.delimiter).filter((dir) => path.isAbsolute(dir))
+  .map((dir) => ({ dir, problem: untrustedPath(dir) })).filter(({ problem }) => problem);
+// One line for doctor: whether any folder of the recorded service PATH is one
+// another account could change. Read-only; never throws.
+export function servicePathReport(record) {
+  if (!record?.environment?.PATH) return null;
+  try {
+    const problems = servicePathProblems(record.environment.PATH);
+    return problems.length ? problems.map(({ dir, problem }) => `names ${dir} (${problem.path} ${problem.why})`).join("; ") + `; ${NEW_PATH_HINT}`
+      : "no folder that another account could change";
+  } catch (error) { return `not verified: ${error.message}`; }
+}
 export function serviceDefinition(platform, py, device, options = {}) {
   const daemon = path.join(currentLink(), "vendor/lib/com8.py");
   const scope = serviceScope();
   let vars = { HOME: home(), COMM_STATE: stateRoot(), COM8_SELF: device,
-    PATH: [...new Set([path.dirname(py), "/opt/homebrew/bin", "/usr/local/bin", path.join(home(), ".local/bin"), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(path.delimiter) };
+    PATH: servicePathEntries(py, { platform }).entries.join(path.delimiter) };
   for (const name of INHERITABLE) if (options.environment?.[name] !== undefined) vars[name] = options.environment[name];
   for (const name of options.inherit || []) {
     if (!INHERITABLE.includes(name)) throw new Error(`Unsupported inherited service variable: ${name}`);
@@ -154,11 +307,21 @@ export function serviceDefinition(platform, py, device, options = {}) {
   vars = Object.fromEntries(Object.keys(vars).sort().map((name) => [name, vars[name]]));
   const macLabel = "com.communicate.com8" + (scope.suffix ? "." + scope.suffix : "");
   const linuxLabel = "communicate-com8" + (scope.suffix ? "-" + scope.suffix : "") + ".service";
+  if (platform === "darwin" && ![undefined, ...LAUNCHD_DOMAINS].includes(options.domain))
+    throw new Error(`Unsupported launchd domain: ${options.domain}`);
+  // A plist without LimitLoadToSessionType is an Aqua agent (TN2083), which
+  // launchd loads only at a GUI login (launchctl(1), legacy load -S); user/<uid>
+  // reports session Background. launchd.plist(5): the key limits a plist to the
+  // session types it names, so Background alone is meant to keep a later
+  // console login from loading it into gui/<uid> beside the running copy (shown
+  // with the fake launchctl only so far). A gui plist keeps 0.7.0's bytes.
+  const session = options.domain === "user" ? "<key>LimitLoadToSessionType</key><string>Background</string>\n" : "";
   if (platform === "darwin") return { platform, label: macLabel, scope, environment: vars, python: py,
+    ...(options.domain ? { domain: options.domain } : {}),
     path: path.join(home(), "Library/LaunchAgents", macLabel + ".plist"),
     content: `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>
 <key>Label</key><string>${macLabel}</string>
-<key>ProgramArguments</key><array><string>${xml(py)}</string><string>${xml(daemon)}</string><string>daemon</string></array>
+${session}<key>ProgramArguments</key><array><string>${xml(py)}</string><string>${xml(daemon)}</string><string>daemon</string></array>
 <key>EnvironmentVariables</key><dict>${Object.entries(vars).map(([k,v]) => `<key>${xml(k)}</key><string>${xml(v)}</string>`).join("")}</dict>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ProcessType</key><string>Interactive</string>
 <key>StandardOutPath</key><string>${xml(path.join(stateRoot(), "com8/launchd.log"))}</string>
@@ -174,14 +337,137 @@ function serviceRun(command, args, allowFailure = false) {
   if (!allowFailure && (result.error || result.status !== 0))
     throw new Error(`${command} ${args.join(" ")} failed: ${(result.stderr || result.error?.message || "").trim()}`);
 }
+// launchctl(1): gui/<uid> is the user-login domain, which exists only while
+// this user is logged in at the console. user/<uid> "may exist independently of
+// a logged-in user"; sshd's pam_launchd places an ssh login there. The two hold
+// separate services under one label, so ownership is checked in both.
+export const LAUNCHD_DOMAINS = ["gui", "user"];
+export const launchdTarget = (domain, label) => `${domain}/${process.getuid()}${label ? "/" + label : ""}`;
+const NOT_LOADED = /could not find service|not found|not loaded|does not exist/i;
+// launchctl error 112: "Could not find specified domain"; 125: "Domain does
+// not support specified action", what gui/<uid> answers with no console login.
+const DOMAIN_MISSING = /could not find (specified )?domain|domain does not support specified action/i;
+function launchdLookup(domain, label) {
+  const result = spawnSync("launchctl", ["print", launchdTarget(domain, label)], { encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "pipe"] });
+  if (result.error) throw new Error(`Could not inspect service ownership: ${result.error.message}`);
+  const text = ((result.stderr || "") + (result.stdout || "")).trim();
+  if (result.status === 0) return { available: true, loaded: true, path: result.stdout.match(/^\s*path = (.+)$/m)?.[1]?.trim() };
+  if (NOT_LOADED.test(text)) return { available: true, loaded: false };
+  // No such domain means no job of ours can be loaded in it, and none can be.
+  if (result.status === 112 || result.status === 125 || DOMAIN_MISSING.test(text))
+    return { available: false, loaded: false, reason: text || `launchctl exited ${result.status}` };
+  throw new Error(`Could not verify service ownership in ${launchdTarget(domain)}: ${text || "unknown manager error"}`);
+}
+const noLaunchdDomain = (domains) => `launchd offers this account neither ${launchdTarget("gui")} nor ${launchdTarget("user")} ` +
+  `(gui: ${domains.gui.reason}; user: ${domains.user.reason}). ${launchdTarget("gui")} exists only while this user is logged in at the console, ` +
+  `and an ssh login normally creates ${launchdTarget("user")}: run this from a console or ssh login of this account, ` +
+  "or use com8 start for a daemon that launchd does not manage.";
+function launchdState(definition) {
+  const domains = Object.fromEntries(LAUNCHD_DOMAINS.map((domain) => [domain, launchdLookup(domain, definition.label)]));
+  const available = LAUNCHD_DOMAINS.filter((domain) => domains[domain].available);
+  // Nothing can be verified, loaded or removed; ownership stays as recorded.
+  if (!available.length) throw new Error(noLaunchdDomain(domains));
+  const loaded = LAUNCHD_DOMAINS.filter((domain) => domains[domain].loaded);
+  for (const domain of loaded) {
+    const activePath = domains[domain].path;
+    if (!activePath || canonical(activePath) !== canonical(definition.path))
+      throw new Error(`Refusing to replace a loaded service from another/unknown unit: ${activePath || launchdTarget(domain, definition.label)}`);
+  }
+  if (!loaded.length) return { active: false, enabled: false, loaded, available };
+  return { active: true, enabled: true, path: domains[loaded[0]].path, domain: loaded[0], loaded, available };
+}
+// Where a darwin service is (re)installed. --service-domain=gui|user is obeyed,
+// even for a running job, and is remembered in the record (`choice`); auto
+// clears that. Otherwise a running job stays where it is loaded; one that is
+// not loaded goes to the remembered domain while it exists, else gui/<uid>
+// when it exists, as earlier releases did, else user/<uid>. setup says when
+// this moves a service from the domain recorded for it (launchdMoveNote).
+function chooseLaunchdDomain(status, requested, choice) {
+  if (requested && requested !== "auto") return requestedDomain(requested, status.available);
+  if (status.domain && status.available.includes(status.domain)) return status.domain;
+  const kept = requested === "auto" ? undefined : choice;
+  return kept && status.available.includes(kept) ? kept : status.available[0];
+}
+// A domain asked for with --service-domain must exist now.
+function requestedDomain(requested, available) {
+  if (available.includes(requested)) return requested;
+  throw new Error(`${launchdTarget(requested)} does not exist now` + (requested === "gui"
+    ? ": it exists while this user is logged in at the console, so log in there first and run this again." : "."));
+}
+// The plist of a user-domain service names only the Background session, so a
+// console login is not expected to load it (a gui domain refused such a plist on
+// a test Mac; loading at login time was not observed).
+// The remembered --service-domain choice for a new record: gui or user as asked,
+// none after auto, otherwise whatever the previous record remembered.
+const domainChoice = (prior, requested) => {
+  const choice = requested ? (requested === "auto" ? undefined : requested) : prior?.domainChoice;
+  return choice ? { domainChoice: choice } : {};
+};
+const domainChoiceNote = (requested, domain) => requested === "auto"
+  ? "cleared the domain choice: setup keeps a running service where it runs, and otherwise uses gui/<uid> when it exists, else user/<uid>."
+  : `the service stays in ${launchdTarget(domain)} on later setups while that domain exists; com8 setup --service-domain=auto clears this choice.`;
+function launchdMoveNote(from, to, asked) {
+  if (from === to) return null;
+  const moved = `moved the service from ${launchdTarget(from)} to ${launchdTarget(to)}` + (asked ? ", as --service-domain asked" : "");
+  return to === "user"
+    ? `${moved}${asked ? "" : `: ${launchdTarget("gui")} does not exist now (no console login for this account)`}. A console login is not expected to start it; ` +
+      "com8 setup --service-domain=gui, run while this user is logged in at the console, moves it back."
+    : `${moved}${asked ? "" : `: it was not loaded and ${launchdTarget("gui")} exists now`}. It runs while this user is logged in at the console and stops at logout; ` +
+      `com8 setup --service-domain=user moves it back to ${launchdTarget("user")}.`;
+}
+// Only what is shown or documented: setup checks that the daemon answers after
+// launchd starts it, and the plist's KeepAlive asks launchd to restart it.
+// Surviving the end of the last ssh session, or a restart, is not shown yet.
+const USER_DOMAIN_UNKNOWN = "whether it keeps running after your last ssh session ends, or after a restart, is not established";
+// Before setup changes anything: the domain a service would go in, and why, or
+// the reason no domain can hold it. Read-only.
+export function launchdPreflight(priorRecord, requested) {
+  if (process.platform !== "darwin") return null;
+  const label = serviceDefinition("darwin", "python3", "preflight").label;
+  const domains = Object.fromEntries(LAUNCHD_DOMAINS.map((domain) => [domain, launchdLookup(domain, label)]));
+  const available = LAUNCHD_DOMAINS.filter((domain) => domains[domain].available);
+  if (!available.length) throw new Error(noLaunchdDomain(domains));
+  const domain = chooseLaunchdDomain({ available, domain: LAUNCHD_DOMAINS.find((d) => domains[d].loaded) }, requested, priorRecord?.domainChoice);
+  return { domain, note: domains.gui.available ? undefined
+    : `no console login for this account (${launchdTarget("gui")}: ${domains.gui.reason}), so the service goes in ${launchdTarget("user")}. ` +
+      `For a service there, ${USER_DOMAIN_UNKNOWN}; com8 doctor shows whether it is loaded` };
+}
+// One line for doctor and setup: the domain, whether the job is loaded now, and
+// what launchd does with it. Read-only; never throws.
+export function serviceDomainReport(record) {
+  const report = launchdReport(record);
+  if (!report || !record.domainChoice) return report;
+  const chosen = launchdTarget(record.domainChoice), where = launchdTarget(record.domain || "gui");
+  // After a fallback the service is not where the choice says; say where it is and when the choice applies again.
+  const fallback = record.domainChoice !== (record.domain || "gui")
+    ? `; it is in ${where} because ${chosen} did not exist; setup moves it once it is not running and ${chosen} exists, ` +
+      `or now with --service-domain=${record.domainChoice}` : "";
+  return `${report}. chosen domain ${chosen} (--service-domain)${fallback}; com8 setup --service-domain=auto clears the choice`;
+}
+function launchdReport(record) {
+  if (record?.platform !== "darwin") return null;
+  const recorded = record.domain || "gui", target = launchdTarget(recorded);
+  let status;
+  try { status = serviceState(record); }
+  catch (error) { return `${target}, not verified: ${error.message}`; }
+  const elsewhere = status.loaded.length && (status.loaded.length > 1 || status.domain !== recorded);
+  const loaded = !status.loaded.length ? "not loaded" : elsewhere ? `loaded in ${status.loaded.map((d) => launchdTarget(d)).join(" and ")}` : "loaded";
+  if (recorded === "gui" && !status.loaded.length && !status.available.includes("gui"))
+    return `${target}, not loaded: ${target} does not exist now (no console login for this account). launchd loads it at this user's next console login; ` +
+      `com8 setup --service run now would move it to ${launchdTarget("user")}, where a console login is not expected to start it`;
+  if (recorded === "gui") return `${target}, ${loaded}: launchd loads it when this user logs in at the console and stops it at logout` +
+    (status.loaded.length ? "" : "; run com8 setup --service to load it now");
+  return `${target}, ${loaded}: ` + (status.loaded.length
+    ? `its plist asks launchd to restart it if it exits (KeepAlive). ${USER_DOMAIN_UNKNOWN[0].toUpperCase() + USER_DOMAIN_UNKNOWN.slice(1)}; check this line again after either`
+    : "run com8 setup --service from a console or ssh login of this account to load it");
+}
 function serviceState(definition) {
   const expected = serviceDefinition(definition.platform, definition.python || "python3", "scope-check");
   if (definition.label !== expected.label || canonical(definition.path) !== canonical(expected.path))
     throw new Error("Service ownership belongs to another HOME/state scope; refusing service-manager action");
   assertManagedPath(definition.path);
-  const result = definition.platform === "darwin"
-    ? spawnSync("launchctl", ["print", `gui/${process.getuid()}/${definition.label}`], { encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "pipe"] })
-    : spawnSync("systemctl", ["--user", "show", definition.label, "--property=FragmentPath", "--property=ActiveState", "--property=UnitFileState"], { encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "pipe"] });
+  if (definition.platform === "darwin") return launchdState(definition);
+  const result = spawnSync("systemctl", ["--user", "show", definition.label, "--property=FragmentPath", "--property=ActiveState", "--property=UnitFileState"], { encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "pipe"] });
   if (result.error) throw new Error(`Could not inspect service ownership: ${result.error.message}`);
   if (result.status !== 0) {
     if (/could not find service|not found|not loaded|does not exist/i.test((result.stderr || "") + (result.stdout || ""))) return { active: false, enabled: false };
@@ -209,7 +495,8 @@ function serviceState(definition) {
 export function unloadService(definition) {
   const status = serviceState(definition);
   if (definition.platform === "darwin") {
-    if (status.active) serviceRun("launchctl", ["bootout", `gui/${process.getuid()}/${definition.label}`]);
+    // Every domain holding our job; a copy left in either would keep running.
+    for (const domain of status.loaded) serviceRun("launchctl", ["bootout", launchdTarget(domain, definition.label)]);
   } else if (status.active || status.enabled) serviceRun("systemctl", ["--user", "disable", ...(status.unitFileState === "enabled-runtime" ? ["--runtime"] : []), "--now", definition.label]);
   // launchd can accept bootout before the job disappears from its domain.
   // Poll only inspection, checking the owned path every time; a successful
@@ -225,10 +512,34 @@ export function unloadService(definition) {
     Atomics.wait(sleeper, 0, 0, Math.min(100, remaining));
   }
 }
+// The session types a plist names (LimitLoadToSessionType); Aqua when it names
+// none (TN2083). Null when the file cannot be read.
+function plistSessions(file) {
+  let text;
+  try { text = fs.readFileSync(file, "utf8"); } catch { return null; }
+  const match = text.match(/<key>LimitLoadToSessionType<\/key>\s*(?:<string>([^<]*)<\/string>|<array>([\s\S]*?)<\/array>)/);
+  if (!match) return ["Aqua"];
+  return match[1] !== undefined ? [match[1]] : [...match[2].matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1]);
+}
 export function loadService(definition, activation = { active: true, enabled: true }) {
   serviceState(definition); // A colliding manager label is never ours to replace.
   if (definition.platform === "darwin") {
-    if (activation.active !== false) serviceRun("launchctl", ["bootstrap", `gui/${process.getuid()}`, definition.path]);
+    if (activation.active === false) return;
+    // A restored unit goes back where it was loaded; records from 0.7.0 and
+    // earlier name no domain, and those releases loaded only into gui/<uid>.
+    const domain = activation.domain || definition.domain || "gui", target = launchdTarget(domain);
+    try { serviceRun("launchctl", ["bootstrap", target, definition.path]); }
+    catch (error) {
+      if (DOMAIN_MISSING.test(error.message)) error.message += `. ${target} does not exist now; gui/<uid> exists only while this user is logged in at the console`;
+      else {
+        // launchd refuses a plist whose session types leave out the domain's
+        // with a bare "5: Input/output error", so the hint comes from the plist.
+        const wanted = { gui: "Aqua", user: "Background" }[domain], sessions = plistSessions(definition.path);
+        if (sessions && !sessions.includes(wanted))
+          error.message += `. The plist at ${definition.path} is limited to the ${sessions.join(", ")} session${sessions.length > 1 ? "s" : ""}, and ${target} is the ${wanted} session`;
+      }
+      throw error;
+    }
   } else {
     serviceRun("systemctl", ["--user", "daemon-reload"]);
     // Starting and enabling are independent. An original manually started
@@ -355,18 +666,36 @@ function originalBytes(original) {
   return bytes;
 }
 export async function installService(dry = false, beforeRestore = () => {}, priorRecord = null, options = {}) {
-  const py = python();
+  const chosenPython = servicePython({ accepted: priorRecord?.pythonAccepted }), py = chosenPython.file;
   assertManagedPath(stateRoot());
   const incumbent = dry ? null : await daemonRequest("status", 3000, true);
   // Who answered, and who the pid file names, while they run: later, either pid could name another process.
   const incumbentDaemon = dry ? null : daemonIdentity(incumbent?.self?.pid);
   const filedDaemon = dry ? null : daemonIdentity(filedPid());
   const device = process.env.COM8_SELF || incumbent?.self?.device || os.hostname().split(".")[0].toLowerCase();
-  const definition = serviceDefinition(process.platform, py, device, { ...options, environment: priorRecord?.environment });
+  // --service-new-path composes the PATH again instead of replaying the saved one.
+  const saved = priorRecord?.environment && options.newPath ? { ...priorRecord.environment, PATH: undefined } : priorRecord?.environment;
+  const pathSource = options.inherit?.includes("PATH") ? "inherited" : saved?.PATH !== undefined ? "saved" : "composed";
+  let definition = serviceDefinition(process.platform, py, device, { ...options, environment: saved });
   assertManagedPath(definition.path);
   const receipt = { label: definition.label, scope: definition.scope, path: definition.path, python: py, environment: definition.environment };
-  if (dry) { console.log(`[dry-run] would verify/update service ${JSON.stringify(receipt)}`); return null; }
+  if (dry) {
+    const placement = launchdPreflight(priorRecord, options.serviceDomain);
+    if (placement) receipt.domain = launchdTarget(placement.domain);
+    console.log(`[dry-run] would verify/update service ${JSON.stringify(receipt)}`);
+    if (chosenPython.note) console.log(`[dry-run] ${chosenPython.note}`);
+    if (placement?.note) console.log(`[dry-run] ${placement.note}`);
+    for (const line of servicePathNotes(py, definition, pathSource)) console.log(`[dry-run] ${line}`);
+    return null;
+  }
   const active = serviceState(definition); // Inspect BEFORE bootout/stop or writes.
+  if (process.platform === "darwin") {
+    // --service-domain moves even a running job: unloadService below boots it out
+    // of every domain and waits before the plist is loaded where it was asked.
+    const domain = chooseLaunchdDomain(active, options.serviceDomain, priorRecord?.domainChoice);
+    definition = serviceDefinition(process.platform, py, device, { ...options, environment: saved, domain });
+    receipt.domain = launchdTarget(domain);
+  }
   if (priorRecord && (priorRecord.path !== definition.path || priorRecord.label !== definition.label))
     throw new Error("Recorded service belongs to another HOME/state scope; migrate it explicitly");
   if (priorRecord && fs.existsSync(definition.path) && hash(fs.readFileSync(definition.path)) !== priorRecord.hash)
@@ -374,8 +703,20 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
   let original = originalService(priorRecord);
   if (original !== undefined) originalBytes(original);
   const expectedSource = fs.realpathSync(path.join(currentLink(), "vendor/lib/com8.py"));
-  if (priorRecord && fs.existsSync(definition.path) && active.active && hash(definition.content) === priorRecord.hash && incumbent?.ok && incumbent.self?.source_file === expectedSource) {
+  // An unchanged darwin job counts only where it belongs, and only once.
+  const placed = process.platform !== "darwin" || (active.domain === definition.domain && active.loaded.length === 1);
+  if (priorRecord && fs.existsSync(definition.path) && active.active && placed && hash(definition.content) === priorRecord.hash && incumbent?.ok && incumbent.self?.source_file === expectedSource) {
     console.log(`daemon unchanged (release and unit unchanged): ${JSON.stringify(receipt)}`);
+    for (const line of servicePathNotes(py, definition, pathSource)) console.log(line);
+    // Record-only changes go into the same record object, so callers still see
+    // an unchanged service (nothing to restore) and save it with the ledger.
+    if (chosenPython.accepted) priorRecord.pythonAccepted = chosenPython.accepted;
+    else delete priorRecord.pythonAccepted;
+    if (options.serviceDomain) {
+      delete priorRecord.domainChoice;
+      Object.assign(priorRecord, domainChoice(null, options.serviceDomain));
+      console.log(domainChoiceNote(options.serviceDomain, definition.domain));
+    }
     return priorRecord;
   }
   fs.mkdirSync(path.join(stateRoot(), "com8"), { recursive: true, mode: 0o700 });
@@ -393,7 +734,8 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
   }
   if (original === undefined && before === null) original = null;
   else if (original === undefined) {
-    original = { backup, hash: hash(before), mode: beforeMode, active: active.active, enabled: active.enabled, unitFileState: active.unitFileState };
+    original = { backup, hash: hash(before), mode: beforeMode, active: active.active, enabled: active.enabled, unitFileState: active.unitFileState,
+      ...(active.domain ? { domain: active.domain } : {}) };
   }
   unloadService(definition);
   const stopped = await daemonRequest("stop", 3000, true);
@@ -412,7 +754,16 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
       const status = await daemonRequest("status", 3000, true);
       if (status?.ok && status.self?.source_file === expectedSource) {
         console.log(`managed service: ${JSON.stringify(receipt)}`);
-        return { ...definition, hash: hash(definition.content), original, backup, previousActive: active.active, previousEnabled: active.enabled, previousUnitFileState: active.unitFileState, previousMode: beforeMode, state: stateRoot() };
+        const record = { ...definition, hash: hash(definition.content), original, backup, previousActive: active.active, previousEnabled: active.enabled, previousUnitFileState: active.unitFileState,
+          ...(active.domain ? { previousDomain: active.domain } : {}), previousMode: beforeMode, state: stateRoot(),
+          ...(chosenPython.accepted ? { pythonAccepted: chosenPython.accepted } : {}), ...domainChoice(priorRecord, options.serviceDomain) };
+        // A record from 0.7.0 or earlier names no domain; those releases used gui/<uid>.
+        const moved = priorRecord && launchdMoveNote(priorRecord.domain || "gui", definition.domain, !!options.serviceDomain && options.serviceDomain !== "auto");
+        if (moved) console.log(moved);
+        if (options.serviceDomain) console.log(domainChoiceNote(options.serviceDomain, definition.domain));
+        if (definition.domain === "user") console.log(`service domain: ${serviceDomainReport(record)}`);
+        for (const line of servicePathNotes(py, definition, pathSource)) console.log(line);
+        return record;
       }
       await new Promise((r) => setTimeout(r, 200));
     }

@@ -116,6 +116,8 @@ downloads. `update` remains the explicit release activation command.
 | `--service` | Also install the per-user daemon service (launchd or systemd `--user`). |
 | `--no-service` | Leave an existing managed service untouched during an update. |
 | `--service-inherit=NAME` | Add an allowed variable to the service environment, such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Repeat for each variable. |
+| `--service-new-path` | Compose the service PATH again from where setup finds the programs now, instead of reusing the saved one. Implies `--service`. Refused together with `--service-inherit=PATH`, which copies this shell's PATH instead. |
+| `--service-domain=gui\|user\|auto` | macOS: move the service to that launchd domain, even while it runs, and keep it there on later setups while that domain exists. The domain must exist now. `auto` clears the choice. Implies `--service`. |
 | `--dry-run` | Print the selected setup/dependency plan and change nothing. Use `com8 profile preview` for the exact profile paths and conflicts. |
 
 ### Choosing a model
@@ -358,12 +360,125 @@ installs a managed one:
 - Linux: `~/.config/systemd/user/communicate-com8.service`
 
 The service runs the installed release with an explicit environment: your home,
-the state directory, the device name, and a PATH containing the selected Python
-and standard executable directories. Use `--service-inherit=PATH` to pass your
-current PATH explicitly. An installation in
-an isolated home gets a scoped service name, so a qualification install can
-never replace your real service. A previous definition under the same name is
-backed up before replacement. Only one daemon owns a state root at a time.
+the state directory, the device name, and a PATH that setup builds from where it
+found the daemon's programs. It takes the folders on your PATH where it found
+`python3`, `node`, `tmux`, `bash`, `claude` and `codex`, including a version
+manager's shims or wrappers. They keep the order they have on your PATH, so the
+service finds each program where setup found it. A Python named by
+`COM8_PYTHON` outside your PATH comes after them. Then come the shared package
+folders (`/opt/homebrew/bin` and `/usr/local/bin` on macOS, `/usr/local/bin` on
+Linux) that exist when setup runs, and last whichever of
+`/usr/bin:/bin:/usr/sbin:/sbin` are not already named.
+
+Setup leaves out, and names, any folder or program that another account could
+change. That is one that belongs to another account, sits inside a folder that
+does, or can be written by other accounts. Setup follows links to where they
+lead before it checks. A group whose members can already act as root (`wheel`,
+`admin`, `sudo`) does not count as another account, nor does your own private
+group, so Homebrew's `admin`-writable `bin` folder is yours. The cost of that
+exception: another admin account can write to your own Homebrew `bin` folder
+without a password, while changing a root-owned folder needs one. A folder
+that holds such a program is left out whole, so no copy of it can come first.
+The usual case is the console owner's Homebrew on a shared Mac. The service's
+Python is the first `python3` on your PATH that no other account can change. If
+the only one is another account's, setup refuses before it changes anything:
+install your own Python 3.9 or later, or set `COM8_PYTHON` to that Python to
+accept it. Its folder still stays off the service PATH. Setup saves that
+acceptance in the service record. Later updates and rollbacks then keep that
+Python without `COM8_PYTHON`, and say so each time, as long as it is the same
+file. If the file there changes or goes away, setup refuses until you accept a
+Python again. Setup checks an accepted Python only when setup runs; launchd
+(or systemd) starts whatever is at that path each time it starts the daemon, so
+accepting another account's Python means trusting that account. The check
+covers only the file the path leads to, not the libraries that Python loads. To
+change or revoke the choice, install your own Python 3.9 or later, which setup
+then prefers, or set `COM8_PYTHON` to another Python.
+
+Use `--service-inherit=PATH` to give the service your current PATH instead. The
+first installation saves the PATH, and later setups reuse it, so an unchanged
+service is not rewritten. A service installed by an earlier release keeps the
+PATH it saved. Every setup and `com8 doctor` check each folder of the saved
+PATH again, including one that did not exist when it was saved, and name any
+folder that another account could change. To replace a saved PATH with a newly
+composed one without uninstalling, run `com8 setup --service --service-new-path`.
+
+An installation in an isolated home gets a scoped service name, so a
+qualification install can never replace your real service. A previous
+definition under the same name is backed up before replacement. Only one daemon
+owns a state root at a time: a second daemon started on the same state exits
+without serving.
+
+### macOS: the launchd domain
+
+launchd holds a user's agents in two domains:
+
+- `gui/<uid>` is created when you log in at the Mac's console (`man launchctl`).
+  Setup uses it when it exists, as earlier releases did. Apple's Daemons and
+  Services Programming Guide says launchd loads the agents in
+  `~/Library/LaunchAgents` when you log in and stops them when you log out.
+- `user/<uid>` "may exist independently of a logged-in user" (`man launchctl`).
+  sshd moves an ssh login into the user's launchd namespace (`pam_launchd` in
+  `/etc/pam.d/sshd`, `man pam_launchd`). On a Mac whose console belongs to
+  another account, or a Mac you reach only over ssh, `gui/<uid>` does not
+  exist: `launchctl print gui/<uid>` answers `125: Domain does not support
+  specified action`. Setup then installs the service in `user/<uid>`, with
+  `LimitLoadToSessionType` set to `Background`. A plist without that key is an
+  Aqua agent (Apple's TN2083), and `man launchctl` says Aqua agents load only
+  at a console login. `man launchd.plist` says the key limits a plist to the
+  session types it names. The key is there so that a later console login does
+  not load a second copy into `gui/<uid>`.
+
+Setup does not move a running service on its own. A service that is not loaded
+goes to `gui/<uid>` when that exists, otherwise to `user/<uid>`, and setup says
+when this moves it. Say a `gui/<uid>` service is updated over ssh while you are
+not logged in at the console: it moves to `user/<uid>`, and a console login is
+not expected to start it. `com8 doctor` says beforehand when a `gui/<uid>`
+service would move. To move a service yourself, even while it runs, use
+`com8 setup --service-domain=gui` or `--service-domain=user`. Setup stops the
+service, loads it in the other domain and says so. Setup remembers the choice:
+a later setup that finds the service not running (after a restart, say) loads it
+in the chosen domain whenever that domain exists. If the chosen domain is missing
+when setup runs, setup uses the other one; it moves the service back once it is
+not running and the chosen domain exists, or at once with `--service-domain`.
+`com8 doctor` shows the choice and where the service is.
+`com8 setup --service-domain=auto` clears the choice. `gui/<uid>` exists only
+while you are logged in at the console, so run the `gui` move from there.
+Uninstall, rollback and a failed activation find the service and remove it in
+either domain. If your account has neither domain, setup stops before it changes
+anything and says why. Until then, `com8 start` runs the daemon until it is
+stopped or the Mac restarts.
+
+What is shown, and what is not, for a service in `user/<uid>`: setup checks that
+the daemon answers from the installed release after launchd starts it there. Its
+plist asks launchd to restart it if it exits (`KeepAlive`, `man launchd.plist`).
+On a test Mac without a GUI login, a test job (not COM8) whose plist sets
+`LimitLoadToSessionType` to `Background` loaded into `user/<uid>`, kept running
+after the ssh session that loaded it ended (80 s observed, other user processes
+present), and was restarted by launchd after a kill. On a Mac with a GUI login,
+`gui/<uid>` refused the same plist. COM8's own service has not been run that way
+yet. Not established: whether it keeps running for longer, or when no other
+process of yours is left, and whether macOS loads it again after a restart.
+`man launchctl` says that a user domain "may exist independently of a logged-in
+user" and that "Background agents may be loaded independently of a GUI login".
+It does not say when launchd creates `user/<uid>`, or which agents from
+`~/Library/LaunchAgents` it loads into it then. After you log out of ssh, or
+after a restart, read the `service domain` line of `com8 doctor`. If it says
+`not loaded`, run `com8 setup --service` from an ssh login, or `com8 start` for
+a daemon that launchd does not manage. Starting at boot
+with no login at all needs a system LaunchDaemon installed by root (`UserName`
+applies only in the system domain, `man launchd.plist`). COM8 does not install
+one.
+
+### Linux: lingering
+
+A systemd user service runs under your user manager, `user@<uid>.service`.
+systemd starts that manager at your first login. Unless lingering is enabled,
+it stops the manager, and the COM8 service with it, shortly after your last
+session ends (`UserStopDelaySec` in `logind.conf`, 10 seconds by default). The
+service then starts again at your next login, not at boot. On a machine you
+reach over ssh, `loginctl enable-linger` starts your user manager at boot and
+keeps it after you log out (`man loginctl`). Depending on the system's policy,
+an administrator may have to run it for you. COM8 does not change lingering.
 
 ## Update, roll back, uninstall
 

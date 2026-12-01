@@ -8,7 +8,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { copyRuntimeDependencies, hasRuntimeDependencies } from "./runtime-deps.mjs";
 import { home, dataRoot, currentLink, ledgerPath, readJson, writeJson, hash, linkTarget, switchCurrent,
-  withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus } from "./lifecycle.mjs";
+  withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus, serviceDomainReport, launchdPreflight, servicePathReport, servicePython } from "./lifecycle.mjs";
 import { communicateCli } from "./paths.mjs";
 import { buildIntegration, removeIntegration } from "./integration.mjs";
 import { readCodexSettings, writeCodexSettings } from "./codex-settings.mjs";
@@ -28,7 +28,7 @@ const clientExec = (command, args) => spawnSync(command, args, { encoding: "utf8
 const hasCodex = () => clientExec("codex", ["--version"]).status === 0;
 
 function parseFlags(argv) {
-  const f = { claude: false, codex: false, antigravity: false, dryRun: false, uninstall: false, purge: false, yes: false, service: false, noClients: false, serviceInherit: [] };
+  const f = { claude: false, codex: false, antigravity: false, dryRun: false, uninstall: false, purge: false, yes: false, service: false, noClients: false, serviceInherit: [], serviceNewPath: false };
   for (const a of argv) {
     if (a === "--claude") f.claude = true;
     else if (a === "--codex") f.codex = true;
@@ -39,6 +39,15 @@ function parseFlags(argv) {
     else if (a === "--service") f.service = true;
     else if (a === "--no-service") { f.service = false; f.noService = true; }
     else if (a === "--no-clients") f.noClients = true;
+    // Compose the service PATH again rather than replay the saved one; implies --service.
+    else if (a === "--service-new-path") { f.serviceNewPath = true; f.service = true; }
+    // Move the launchd service to this domain, even while it runs, and keep it
+    // there on later setups; auto clears that choice. Implies --service.
+    else if (a.startsWith("--service-domain=")) {
+      f.serviceDomain = a.slice("--service-domain=".length);
+      if (!["gui", "user", "auto"].includes(f.serviceDomain)) throw new Error("--service-domain takes gui, user or auto");
+      f.service = true;
+    }
     else if (a.startsWith("--service-inherit=")) {
       const name = a.slice("--service-inherit=".length);
       if (!["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET"].includes(name))
@@ -49,6 +58,11 @@ function parseFlags(argv) {
     else throw new Error(`unknown flag: ${a}`);
   }
   if (f.noClients && (f.claude || f.codex || f.antigravity)) throw new Error("--no-clients cannot be combined with --claude, --codex or --antigravity");
+  if (f.serviceNewPath && f.noService) throw new Error("--service-new-path and --no-service cannot be combined");
+  if (f.serviceDomain && f.noService) throw new Error("--service-domain and --no-service cannot be combined");
+  if (f.serviceNewPath && f.serviceInherit.includes("PATH"))
+    throw new Error("--service-new-path composes the service PATH and --service-inherit=PATH copies this shell's; choose one");
+  if (f.serviceDomain && process.platform !== "darwin") throw new Error("--service-domain applies to macOS launchd services only");
   if (f.service && f.noService) throw new Error("--service and --no-service cannot be combined");
   f.selective = f.claude || f.codex || f.antigravity;
   if (f.purge && f.selective) throw new Error("--purge requires full uninstall; do not combine it with --claude, --codex or --antigravity");
@@ -431,7 +445,7 @@ function restoreService(record) {
     cpSync(record.backup, record.path);
     if (record.previousMode !== undefined) chmodSync(record.path, record.previousMode);
     loadService(record, { active: record.previousActive ?? true, enabled: record.previousEnabled ?? true,
-      unitFileState: record.previousUnitFileState });
+      unitFileState: record.previousUnitFileState, domain: record.previousDomain });
   } else rmSync(record.path, { force: true });
 }
 
@@ -489,7 +503,7 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       if (f.claude) claudeInstall(true, integration);
       if (f.codex) await codexInstall(true, integration);
       if (antigravity) antigravityPlan(integration, saved.clients?.antigravity, { named: f.antigravity, log });
-      if (!f.noService && (f.service || saved.service)) await installService(true, undefined, saved.service, { inherit: f.serviceInherit });
+      if (!f.noService && (f.service || saved.service)) await installService(true, undefined, saved.service, { inherit: f.serviceInherit, newPath: f.serviceNewPath, serviceDomain: f.serviceDomain });
     }
     return;
   }
@@ -574,6 +588,9 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       if (!f.selective) for (const line of remainingAfterUninstall()) log(line);
       return;
     }
+    // The service's Python and, on a Mac, its launchd domain are checked here,
+    // before setup stages or changes anything, so a refusal changes nothing.
+    if (!f.noService && (f.service || saved.service)) servicePreflight(saved.service, f.serviceDomain);
     const previous = linkTarget();
     const claudeBefore = f.claude ? snapshotClaude() : null;
     const before = claudeBefore?.settings || {};
@@ -643,7 +660,7 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
         symlinkSync(next.links[file], file);
       }
       if (!f.noService && (f.service || saved.service)) {
-        next.service = await installService(false, () => switchCurrent(previous), saved.service, { inherit: f.serviceInherit });
+        next.service = await installService(false, () => switchCurrent(previous), saved.service, { inherit: f.serviceInherit, newPath: f.serviceNewPath, serviceDomain: f.serviceDomain });
         serviceChanged = next.service !== saved.service;
       }
       next.current = dest;
@@ -688,6 +705,13 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
   });
 }
 
+function servicePreflight(record, serviceDomain) {
+  const chosen = servicePython({ accepted: record?.pythonAccepted });
+  if (chosen.note) log(chosen.note);
+  const placement = launchdPreflight(record, serviceDomain);
+  if (placement?.note) log(placement.note);
+}
+
 export async function runRollback(argv = []) {
   if (argv.some((a) => a !== "--dry-run")) throw new Error("usage: com8 rollback [--dry-run]");
   const saved = readJson(ledgerPath());
@@ -702,6 +726,7 @@ export async function runRollback(argv = []) {
   if (legacy && saved.service) throw new Error("Legacy rollback requires restoring or removing the managed daemon service first; the old package has no durable kernel. No pointer or client changes made. Keep the retained new archive for lifecycle commands.");
   if (argv.includes("--dry-run")) { log(`[dry-run] would restore ${saved.previous}; identities and mail stay at ${stateRoot()}`); return; }
   await withInstallLock(async () => {
+    if (saved.service) servicePreflight(saved.service);
     const from = linkTarget();
     const claudeBefore = saved.clients?.claude ? snapshotClaude() : null;
     if (claudeBefore) checkClaudeOwnership(saved.clients.claude, claudeBefore);
@@ -860,6 +885,10 @@ export async function runDoctor() {
     rows.push(["MCP runtime paths", JSON.stringify(ledger.integration.environment)]);
   }
   rows.push(["managed service", ledger.service?.path || "none installed by this setup"]);
+  const serviceDomain = serviceDomainReport(ledger.service);
+  if (serviceDomain) rows.push(["service domain", serviceDomain]);
+  const servicePath = servicePathReport(ledger.service);
+  if (servicePath) rows.push(["service PATH", servicePath]);
   for (const bin of ["bash", "python3", "node", "tmux", "ssh", "gh", "tailscale"]) rows.push([bin, executable(bin) || "unavailable (capability requires it)"]);
   rows.push(["client activation", "start fresh client sessions to load refreshed integrations; cached files do not prove a running client loaded them"]);
   for (const [k, v] of rows) console.log(`  ${k.padEnd(24)} ${v}`);
