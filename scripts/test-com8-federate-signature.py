@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,6 +67,9 @@ def _setup_environment():
         "COM8_TMUX_SOCKET": "c8sig-test",
         "COM8_SELF": "alpha",
         "COM8_TICK": "1",
+        # routes.json is rewritten every probe interval; keep it out of the
+        # refusal listings' window (the daemon writes it on its own schedule).
+        "COM8_PROBE": "3600",
         "FAKE_SSH_LOG": str(T / "argv.jsonl"),
         "PYTHONDONTWRITEBYTECODE": "1",
     })
@@ -370,6 +374,10 @@ class AcceptPetnameGuards(CardFixture):
         card = signed_card(fleet="peer\n", user="peer\n")
         rc, out, keys, record = self.accept("peer\n", card)
         self.assertEqual(rc, 1, out)
+        self.assertTrue("bad peer-fleet name" in out or "control character" in out, out)
+        # A clean card typed under a newline petname: the petname check itself.
+        rc, out, keys, record = self.accept("peer\n", signed_card(fleet="peer", user="peer"))
+        self.assertEqual(rc, 1, out)
         self.assertIn("bad peer-fleet name", out)
         self.assertEqual(keys, "")
         self.assertIsNone(record)
@@ -402,36 +410,52 @@ class CardFieldsAreShownSafely(CardFixture):
     ESC_DEVICE = "\x1b[2J\x1b[31mevil\nFAKE: signature VERIFIED (v2)\x9b31m\x7f"
     ESC_NAME = "\x1b]0;owned\x07\nFAKE: fingerprint SHA256:trustme"
 
-    def assertNoRawControls(self, out):
-        lines = out.split("\n")
-        for line in lines:
+    # Text a card may carry and still be accepted: not a control character,
+    # but unprintable all the same (a bidi override, a line separator).
+    BIDI_DEVICE = "evil\u202e\u2028FAKE: signature VERIFIED (v2)"
+    BIDI_NAME = "x\u202eevil\u2028FAKE: fingerprint SHA256:trustme"
+
+    def assertNoRawControls(self, out, marked=True):
+        for line in out.split("\n"):
             for c in line:
-                self.assertFalse(ord(c) < 32 or 127 <= ord(c) < 160,
-                                 "raw control %r reached the screen: %r" % (c, out))
+                self.assertTrue(c.isprintable() or c == "\t",
+                                "unprintable %r reached the screen: %r" % (c, out))
             self.assertFalse(line.startswith("FAKE:"), "a card broke the line: %r" % out)
-        self.assertIn("[non-printable characters shown escaped]", out)
-        self.assertIn("\\x1b", out)
+        if marked:
+            self.assertIn("[non-printable characters shown escaped]", out)
+
+    def test_control_characters_in_text_fields_are_refused_up_front(self):
+        for verb in (self.accept, self.connect):
+            for field in ("fleet", "user", "device", "fingerprint"):
+                name = "%s-ctl-%s" % (verb.__name__[0], field[:3])
+                fields = {"fleet": name, "user": name, field: self.ESC_DEVICE}
+                rc, out, keys, record = verb(name, signed_card(**fields))
+                self.assertEqual(rc, 1, (name, out))
+                self.assertIn("contains a control character", out, (name, out))
+                self.assertNoRawControls(out, marked=False)
+                self.assertEqual((keys, record), ("", None), name)
 
     def test_accept_shows_card_fields_escaped(self):
         # Without --yes: everything is printed, nothing is written.
-        card = signed_card(fleet="show-a", user="show-a", device=self.ESC_DEVICE)
+        card = signed_card(fleet="show-a", user="show-a", device=self.BIDI_DEVICE)
         rc, out, keys, record = self.run_verb(
             "show-a", [com8._cli_federate, "accept", "show-a", "--card",
                        com8._encode_card(card)])
         self.assertEqual(rc, 1, out)
         self.assertIn("re-run with --yes", out)
         self.assertNoRawControls(out)
+        self.assertIn("\\u202e", out)
         self.assertEqual((keys, record), ("", None))
 
     def test_accept_refusal_shows_the_cards_names_escaped(self):
-        card = signed_card(fleet=self.ESC_NAME, user=self.ESC_NAME)
+        card = signed_card(fleet=self.BIDI_NAME, user=self.BIDI_NAME)
         rc, out, keys, record = self.accept("show-b", card)
         self.assertEqual(rc, 1, out)
         self.assertIn("names itself", out)
         self.assertNoRawControls(out)
 
     def test_connect_shows_card_fields_escaped(self):
-        card = signed_card(fleet="show-c", user="show-c", device=self.ESC_DEVICE)
+        card = signed_card(fleet="show-c", user="show-c", device=self.BIDI_DEVICE)
         rc, out, keys, record = self.run_verb(
             "show-c", [com8._cli_connect, "@show-c", "--code",
                        "com8v1." + com8._encode_card(card)])
@@ -440,7 +464,7 @@ class CardFieldsAreShownSafely(CardFixture):
         self.assertEqual((keys, record), ("", None))
 
     def test_connect_refusal_shows_the_cards_name_escaped(self):
-        card = signed_card(fleet="x", user=self.ESC_NAME)
+        card = signed_card(fleet="x", user=self.BIDI_NAME)
         rc, out, keys, record = self.connect("show-d", card)
         self.assertEqual(rc, 1, out)
         self.assertIn("it belongs to", out)
@@ -505,6 +529,210 @@ class CardFieldsAreShownSafely(CardFixture):
             self.assertEqual(rc, 1, out)
             self.assertIn("refusing card: address", out)
             self.assertNoRawControls(out)
+
+
+class EveryRefusalWritesNothing(CardFixture):
+    """Every refusal path of `connect` and `federate accept`, each checked
+    against a listing of the whole temporary root (every file and folder,
+    with its size and mtime): authorized_keys, links.json, grants, cards,
+    keys, the daemon's state and log. A refusal leaves all of it as it was.
+    (An idle fixture daemon rewrites nothing, so any change is the verb's.)"""
+
+    KEY2 = make_key("stranger")
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.home = T / "home-refusals"
+        cls.home.mkdir(mode=0o700)
+        # The state the guards protect: one of this user's device links, and
+        # a peer bound to its key. The fleet key exists already (a link made).
+        assert call({"op": "link", "device": "studio2", "addr": "me@studio.example"}).get("ok")
+        old = os.environ["HOME"]
+        os.environ["HOME"] = str(cls.home)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = com8._cli_federate(["accept", "bob2", "--card", com8._encode_card(
+                    signed_card(fleet="bob2", user="bob2")), "--yes"])
+        finally:
+            os.environ["HOME"] = old
+        assert rc == 0
+
+    @staticmethod
+    def listing():
+        out = {}
+        for p in sorted(T.rglob("*")):
+            if p.name == "daemon.out":
+                continue
+            try:
+                st = p.lstat()
+            except FileNotFoundError:
+                continue
+            out[str(p.relative_to(T))] = (st.st_mode >> 12, st.st_size, st.st_mtime_ns)
+        return out
+
+    def refused(self, label, fn, argv, *patches, why=None):
+        with self.subTest(label):
+            self._refused(label, fn, argv, *patches, why=why)
+
+    def _refused(self, label, fn, argv, *patches, why=None):
+        before = self.listing()
+        out = io.StringIO()
+        old = os.environ["HOME"]
+        os.environ["HOME"] = str(self.home)
+        try:
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                stack.enter_context(contextlib.redirect_stdout(out))
+                stack.enter_context(contextlib.redirect_stderr(out))
+                rc = fn(argv)
+        finally:
+            os.environ["HOME"] = old
+        after = self.listing()
+        changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+        self.assertEqual(changed, [], "%s wrote: %s\n%s" % (label, changed, out.getvalue()))
+        self.assertEqual(rc, 1, (label, out.getvalue()))
+        if why:
+            self.assertIn(why, out.getvalue(), label)
+
+    def connect_argv(self, handle, card, *flags):
+        return ["@" + handle, "--code", "com8v1." + com8._encode_card(card), "--yes"] + list(flags)
+
+    def accept_argv(self, petname, card, *flags):
+        return ["accept", petname, "--card", com8._encode_card(card), "--yes"] + list(flags)
+
+    # A trailing newline (or a wrong type) in each card field.
+    FIELD_CASES = (
+        ("addr", "peer@peerbox.example\n", "whitespace"),
+        ("inbound_dir", "/far/state/com8/in\n", "control character"),
+        ("pubkey", PUB + "\n", "pubkey"),
+        ("tailscale_ip", "100.64.0.9\n", "not an IP"),
+        ("fleet", None, "control character"),
+        ("user", None, "control character"),
+        ("device", "peerbox\n", "control character"),
+        ("fingerprint", "SHA256:x\n", "control character"),
+        ("kind", "com8-card\n", "com8-card"),
+        ("v", "2\n", "version is not a number"),
+    )
+
+    def field_card(self, name, field, value):
+        """The bad value signed in, so the signature cannot be what refuses it."""
+        fields = {"fleet": name, "user": name}
+        fields[field] = (name + "\n") if value is None else value
+        return signed_card(**fields)
+
+    def test_connect_refusals(self):
+        c = com8._cli_connect
+        good = signed_card(fleet="cpeer", user="cpeer")
+        self.refused("usage", c, [], why="usage")
+        self.refused("bad handle", c, ["@Bad_Handle", "--code", "x"], why="bad handle")
+        self.refused("handle with newline", c, ["@cpeer\n", "--code", "x"], why="bad handle")
+        self.refused("no code", c, ["@cpeer"], why="--code")
+        self.refused("garbage code", c, ["@cpeer", "--code", "com8v1.!!!"], why="bad code")
+        self.refused("not a card", c, self.connect_argv("cpeer", {"kind": "other"}), why="bad code")
+        self.refused("direct hook", c, self.connect_argv("cpeer", good, "--direct"), why="test hook")
+        for field, value, why in self.FIELD_CASES:
+            name = "c-" + field[:4]  # each case its own name: one leak cannot mask another
+            self.refused("field " + field, c, self.connect_argv(name, self.field_card(name, field, value)),
+                         why=why)
+        tampered = dict(good, addr="peer@elsewhere.example")
+        self.refused("tampered", c, self.connect_argv("cpeer", tampered), why="signature does not verify")
+        self.refused("no sig", c, self.connect_argv("cpeer", {k: v for k, v in good.items() if k != "sig"}),
+                     why="card is unsigned")
+        self.refused("v1 unflagged", c, self.connect_argv("cpeer", unsigned_card(fleet="cpeer", user="cpeer")),
+                     why="UNSIGNED")
+        self.refused("fp claim", c, self.connect_argv("cpeer", signed_card(fleet="cpeer", user="cpeer",
+                                                                           fingerprint="SHA256:other")),
+                     why="claimed fingerprint")
+        self.refused("wrong handle", c, self.connect_argv("other", good), why="it belongs to")
+        self.refused("names unreadable", c, self.connect_argv("cpeer", good),
+                     mock.patch.object(com8, "_own_names", lambda: None), why="cannot read")
+        self.refused("no own handle", c, self.connect_argv("cpeer", good),
+                     mock.patch.object(com8, "_own_names",
+                                       lambda: {"user": None, "fleet": "x", "device": "alpha"}),
+                     why="claim a handle first")
+        self.refused("own handle", c, self.connect_argv("me", signed_card(fleet="me", user="me")),
+                     why="YOUR OWN")
+        self.refused("own device", c, self.connect_argv("alpha", signed_card(fleet="alpha", user="alpha")),
+                     why="one of your device names")
+        self.refused("device link", c, self.connect_argv("studio2", signed_card(fleet="studio2", user="studio2")),
+                     why="already a device link")
+        self.refused("re-key", c, self.connect_argv("bob2", signed_card(key=self.KEY2, fleet="bob2", user="bob2")),
+                     why="different key")
+        self.refused("no --yes", c, ["@cpeer", "--code", "com8v1." + com8._encode_card(good)],
+                     mock.patch.object(sys, "stdin", io.StringIO()), why="re-run with --yes")
+        real_call = com8._call
+        self.refused("link refused", c, self.connect_argv("c-link", signed_card(fleet="c-link", user="c-link")),
+                     mock.patch.object(com8, "_call", lambda req, timeout=10.0: (
+                         {"ok": False, "err": "fixture: link refused"} if req.get("op") == "link"
+                         else real_call(req, timeout=timeout))),
+                     why="link refused")
+
+    def test_accept_refusals(self):
+        f = com8._cli_federate
+        good = signed_card(fleet="apeer", user="apeer")
+        self.refused("usage", f, ["accept"], why="usage")
+        self.refused("no card", f, ["accept", "apeer", "--yes"], why="--card")
+        self.refused("garbage card", f, ["accept", "apeer", "--card", "!!!", "--yes"], why="bad card")
+        self.refused("not a card", f, self.accept_argv("apeer", {"kind": "other"}), why="not a com8-card")
+        self.refused("not an object", f, ["accept", "apeer", "--card",
+                                          com8._encode_card(["a list"]), "--yes"], why="not a com8-card")
+        for field, value, why in self.FIELD_CASES:
+            if field == "kind":
+                why = "not a com8-card"
+            name = "a-" + field[:4]
+            self.refused("field " + field, f, self.accept_argv(name, self.field_card(name, field, value)),
+                         why=why)
+        tampered = dict(good, addr="peer@elsewhere.example")
+        self.refused("tampered", f, self.accept_argv("apeer", tampered), why="signature does not verify")
+        self.refused("no sig", f, self.accept_argv("apeer", {k: v for k, v in good.items() if k != "sig"}),
+                     why="card is unsigned")
+        self.refused("v1 unflagged", f, self.accept_argv("apeer", unsigned_card(fleet="apeer", user="apeer")),
+                     why="UNSIGNED")
+        self.refused("bad petname", f, self.accept_argv("Bad Name", good), why="bad peer-fleet name")
+        self.refused("petname newline", f, self.accept_argv("apeer\n", good), why="bad peer-fleet name")
+        self.refused("name binding", f, self.accept_argv("someone", good), why="names itself")
+        self.refused("fp claim", f, self.accept_argv("apeer", signed_card(fleet="apeer", user="apeer",
+                                                                          fingerprint="SHA256:other")),
+                     why="claimed fingerprint")
+        self.refused("names unreadable", f, self.accept_argv("apeer", good),
+                     mock.patch.object(com8, "_own_names", lambda: None), why="cannot read")
+        self.refused("own handle", f, self.accept_argv("me", signed_card(fleet="me", user="me")), why="YOUR OWN")
+        self.refused("own device", f, self.accept_argv("alpha", signed_card(fleet="alpha", user="alpha")),
+                     why="one of your device names")
+        self.refused("device link", f, self.accept_argv("studio2", signed_card(fleet="studio2", user="studio2")),
+                     why="already a device link")
+        self.refused("re-key", f, self.accept_argv("bob2", signed_card(key=self.KEY2, fleet="bob2", user="bob2")),
+                     why="different key")
+        self.refused("no --yes", f, ["accept", "apeer", "--card", com8._encode_card(good)], why="--yes")
+        real_call = com8._call
+        self.refused("link refused", f, self.accept_argv("a-link", signed_card(fleet="a-link", user="a-link")),
+                     mock.patch.object(com8, "_call", lambda req, timeout=10.0: (
+                         {"ok": False, "err": "fixture: link refused"} if req.get("op") == "link"
+                         else real_call(req, timeout=timeout))),
+                     why="link refused")
+
+    def test_a_key_write_that_fails_after_the_link_undoes_the_link(self):
+        # Unreachable in practice (the key's fields are checked first; only an
+        # OS error writing ~/.ssh could do it), but never a half-made link.
+        def broken(*a, **k):
+            raise OSError("fixture: cannot write authorized_keys")
+        for verb, argv in ((com8._cli_connect, self.connect_argv("crb", signed_card(fleet="crb", user="crb"))),
+                           (com8._cli_federate, self.accept_argv("arb", signed_card(fleet="arb", user="arb")))):
+            out = io.StringIO()
+            old = os.environ["HOME"]
+            os.environ["HOME"] = str(self.home)
+            try:
+                with mock.patch.object(com8, "_authkeys_add", broken), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = verb(argv)
+            finally:
+                os.environ["HOME"] = old
+            self.assertEqual(rc, 1, out.getvalue())
+            self.assertIn("the link was not kept", out.getvalue())
+            links = json.loads((STATE / "com8" / "links.json").read_text())
+            self.assertNotIn(argv[0].lstrip("@") if verb is com8._cli_connect else argv[1], links)
 
 
 def tearDownModule():

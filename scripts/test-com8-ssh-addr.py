@@ -358,6 +358,9 @@ class CardEntry(Checks):
 
         def near_daemon(req, timeout=10.0):
             reqs.append(req)
+            if req.get("op") == "user":
+                return {"ok": True, "user": {"handle": "me"}, "effective": "me",
+                        "device": "mybox"}
             if req.get("op") == "card" and not req.get("signed"):
                 return {"ok": True, "card": {"fleet": "me", "user": "me",
                                              "device": "mybox"}}

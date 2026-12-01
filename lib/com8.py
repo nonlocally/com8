@@ -4132,15 +4132,31 @@ def _card_fields_error(card, addr="required"):
     if not idir.startswith("/"):
         return "refusing card: its inbound_dir %s is not an absolute path" % _quoted(idir)
     pub = card.get("pubkey")
-    if pub is not None and (not isinstance(pub, str) or not _PUBKEY_RE.match(pub.strip())):
+    if pub is not None and (not isinstance(pub, str) or not _PUBKEY_RE.match(pub)):
         return "refusing card: its pubkey is not a single well-formed ssh key"
     ip = card.get("tailscale_ip")
     if ip not in (None, "") and (not isinstance(ip, str) or not _IP_RE.match(ip)):
         return "refusing card: its tailscale_ip is not an IP"
-    for name in ("fleet", "user", "device", "fingerprint", "sig"):
-        if card.get(name) is not None and not isinstance(card.get(name), str):
+    for name in ("fleet", "user", "device", "fingerprint"):
+        value = card.get(name)
+        if value is not None and not isinstance(value, str):
             return "refusing card: its %s is not text" % name
+        if value and _has_control(value):
+            return "refusing card: its %s contains a control character" % name
+    if card.get("sig") is not None and not isinstance(card.get("sig"), str):
+        return "refusing card: its sig is not text"  # armored text: lines are expected
     return None
+
+
+def _card_version(card):
+    """A card's version as an int (absent or 0 means 1), or None when it is
+    anything but a JSON integer: `int("2\n")` would quietly read 2."""
+    v = card.get("v")
+    if v in (None, 0):
+        return 1
+    if isinstance(v, bool) or not isinstance(v, int):
+        return None
+    return v
 
 
 def _fleet_petname_error(name, fp, mine):
@@ -4938,6 +4954,25 @@ def _cli_pair(args):
     return fail
 
 
+def _own_names():
+    """This device's own names for the card checks (handle, fleet name,
+    device), read from the daemon without writing anything; None if the
+    daemon cannot say."""
+    me = _call({"op": "user"})
+    if not me.get("ok"):
+        return None
+    return {"user": (me.get("user") or {}).get("handle"),
+            "fleet": me.get("effective"), "device": me.get("device")}
+
+
+def _ensure_fleet_key():
+    """Make sure this device's fleet key exists once a fleet link is made
+    (the link dials with it; a `card` call mints it on first use): None when
+    it does, else why not."""
+    r = _call({"op": "card"})
+    return None if r.get("ok") else "fleet key: %s" % r.get("err")
+
+
 def _cli_connect(args):
     """com8 connect — cross-USER linking by handle, on signed cards.
 
@@ -5001,7 +5036,9 @@ def _cli_connect(args):
         card = _decode_card(blob)
         if not isinstance(card, dict) or card.get("kind") != "com8-card":
             raise ValueError("not a com8-card")
-        v = int(card.get("v") or 1)
+        v = _card_version(card)
+        if v is None:
+            raise ValueError("its version is not a number")
     except Exception as e:
         # A malformed code is a refusal, never a traceback.
         sys.stderr.write("bad code: %s\n" % e)
@@ -5033,16 +5070,18 @@ def _cli_connect(args):
                          "check with the sender.\n" % (_shown(card_user), handle))
         return 1
 
-    mine = _call({"op": "card"})
-    if not mine.get("ok"):
-        sys.stderr.write("cannot read own card: %s\n" % mine.get("err"))
+    # This device's own names, read without writing anything (a `card` call
+    # would mint this device's fleet key on first use, before a refusal).
+    mine = _own_names()
+    if mine is None:
+        sys.stderr.write("cannot read this device's names from the daemon\n")
         return 1
-    my_name = mine["card"].get("user")
+    my_name = mine.get("user")
     if not my_name:
         sys.stderr.write("claim a handle first (the link's return address is "
                          "your handle): communicate com8 init\n")
         return 1
-    err, already = _fleet_petname_error(handle, fp, mine["card"])
+    err, already = _fleet_petname_error(handle, fp, mine)
     if err:
         sys.stderr.write(err + "\n")
         return 1
@@ -5070,16 +5109,9 @@ def _cli_connect(args):
             sys.stderr.write("re-run with --yes to link.\n")
             return 1
 
-    if "--no-authkey" not in rest and card.get("pubkey"):
-        try:
-            st = _authkeys_add(card["pubkey"], handle, card.get("tailscale_ip"))
-        except ValueError as e:
-            sys.stderr.write(str(e) + "\n")
-            return 1
-        print("• authorized_keys: %s (restrict, port-forwarding only%s)"
-              % (st, (", from=" + _shown(card["tailscale_ip"]))
-                 if card.get("tailscale_ip") else ""))
-
+    # Every check has passed. The link goes first: a refused link writes
+    # nothing, while the key line is the write that cannot be refused once
+    # its fields are checked; should it fail anyway, a new link is undone.
     remote_in = os.path.join(card["inbound_dir"], my_name + ".sock")  # checked above
     req = {"op": "link", "device": handle, "fleet": True,
            "remote_in": remote_in,
@@ -5093,6 +5125,21 @@ def _cli_connect(args):
     if not r.get("ok"):
         sys.stderr.write((r.get("err") or "link failed") + "\n")
         return 1
+    bad = _ensure_fleet_key()
+    if not bad and "--no-authkey" not in rest and card.get("pubkey"):
+        try:
+            st = _authkeys_add(card["pubkey"], handle, card.get("tailscale_ip"))
+        except (ValueError, OSError) as e:
+            bad = str(e)
+    if bad:
+        if not already:
+            _call({"op": "unlink", "device": handle})
+        sys.stderr.write("%s (the link was not kept)\n" % bad)
+        return 1
+    if "--no-authkey" not in rest and card.get("pubkey"):
+        print("• authorized_keys: %s (restrict, port-forwarding only%s)"
+              % (st, (", from=" + _shown(card["tailscale_ip"]))
+                 if card.get("tailscale_ip") else ""))
     print("• fleet link '%s' %s — petname is their handle; grants: deny-by-default"
           % (handle, "re-verified" if already else "created"))
 
@@ -5188,9 +5235,8 @@ def _cli_federate(args):
         if not isinstance(peer, dict) or peer.get("kind") != "com8-card":
             sys.stderr.write("not a com8-card\n")
             return 1
-        try:
-            v = int(peer.get("v") or 1)
-        except (TypeError, ValueError):
+        v = _card_version(peer)
+        if v is None:
             sys.stderr.write("bad card: its version is not a number\n")
             return 1
         # Every field first, then the same signature gate as connect, before
@@ -5224,14 +5270,15 @@ def _cli_federate(args):
             sys.stderr.write("refusing card: its claimed fingerprint does not "
                              "match its key (tampering?)\n")
             return 1
-        mine = _call({"op": "card"})
-        if not mine.get("ok"):
-            sys.stderr.write("cannot read own card: %s\n" % mine.get("err"))
+        # This device's own names, read without writing anything.
+        mine = _own_names()
+        if mine is None:
+            sys.stderr.write("cannot read this device's names from the daemon\n")
             return 1
-        my_fleet = mine["card"]["fleet"]
+        my_fleet = mine["fleet"]
         # connect's collision guards, here too and before any write: never one
         # of your own names, never over a device link, never a silent re-key.
-        err, already = _fleet_petname_error(peer_fleet, real_fp, mine["card"])
+        err, already = _fleet_petname_error(peer_fleet, real_fp, mine)
         if err:
             sys.stderr.write(err + "\n")
             return 1
@@ -5247,28 +5294,35 @@ def _cli_federate(args):
         if "--yes" not in rest:
             sys.stderr.write("re-run with --yes to install the key + link.\n")
             return 1
-        if "--no-authkey" not in rest and peer.get("pubkey"):
-            try:
-                st = _authkeys_add(peer["pubkey"], peer_fleet, peer.get("tailscale_ip"))
-            except ValueError as e:
-                sys.stderr.write(str(e) + "\n")
-                return 1
-            sys.stderr.write("authorized_keys: %s\n" % st)
-        # Link outbound to them: our mail lands on THEIR in/<my_fleet>.sock
-        # (inbound_dir was checked with every other field, up front).
+        # Every check has passed. Link outbound to them first (our mail lands
+        # on THEIR in/<my_fleet>.sock; inbound_dir was checked up front): a
+        # refused link writes nothing. Then the key line; should it fail
+        # anyway, a new link is undone, as connect does.
         remote_in = os.path.join(peer["inbound_dir"], my_fleet + ".sock")
         req = {"op": "link", "device": peer_fleet, "fleet": True,
                "addr": peer.get("addr"), "remote_in": remote_in,
                "identity_file": os.path.join(state_root(), "keys", "fleet_ed25519"),
                "key_fp": real_fp}
         r = _call(req)
-        if r.get("ok"):
-            print("federated with %s (fleet link%s). Grant identities with: "
-                  "communicate com8 grant %s <name>"
-                  % (peer_fleet, ", re-verified" if already else "", peer_fleet))
-            return 0
-        sys.stderr.write((r.get("err") or "link failed") + "\n")
-        return 1
+        if not r.get("ok"):
+            sys.stderr.write((r.get("err") or "link failed") + "\n")
+            return 1
+        bad = _ensure_fleet_key()
+        if not bad and "--no-authkey" not in rest and peer.get("pubkey"):
+            try:
+                st = _authkeys_add(peer["pubkey"], peer_fleet, peer.get("tailscale_ip"))
+                sys.stderr.write("authorized_keys: %s\n" % st)
+            except (ValueError, OSError) as e:
+                bad = str(e)
+        if bad:
+            if not already:
+                _call({"op": "unlink", "device": peer_fleet})
+            sys.stderr.write("%s (the link was not kept)\n" % bad)
+            return 1
+        print("federated with %s (fleet link%s). Grant identities with: "
+              "communicate com8 grant %s <name>"
+              % (peer_fleet, ", re-verified" if already else "", peer_fleet))
+        return 0
     if sub == "revoke":
         if not rest:
             sys.stderr.write("usage: communicate com8 federate revoke <peer-fleet>\n")
