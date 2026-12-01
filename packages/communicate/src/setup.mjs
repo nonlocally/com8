@@ -27,6 +27,40 @@ const log = (s) => console.log(s);
 const clientExec = (command, args) => spawnSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30000 });
 const hasCodex = () => clientExec("codex", ["--version"]).status === 0;
 
+// -h/--help is answered before any flag is read, so it never changes or inspects anything.
+export const wantsHelp = (argv) => argv.some((a) => a === "-h" || a === "--help");
+const HELP = {
+  setup: `Usage: com8 setup [options]
+       com8 update [options]
+Install or refresh COM8 from this release, make it current, and register clients. update takes the same options.
+  --claude, --codex, --antigravity  register only the named clients (default: Claude Code and Codex)
+  --no-clients                      install COM8 without registering a client
+  --service | --no-service          install or refresh the per-user daemon service, or leave it as it is
+  --service-inherit=NAME            pass NAME from this shell to the service (PATH, COM8_SOCK_DIR,
+                                    COM8_SESSIONS_DIR, CLAUDE_CONFIG_DIR, CODEX_HOME, COM8_TMUX_SOCKET)
+  --dry-run                         print the plan and change nothing
+  -y, --yes                         apply without asking
+  -h, --help                        show this help
+Guided setup: com8 setup --guided, or --install-missing [--terminal] [--mesh] [--ghostty] [--model]
+  [--login-claude] [--login-codex] [--bus=local|HTTPS_ORIGIN | --bus-invite-file=FILE]. See docs/INSTALL.md.`,
+  uninstall: `Usage: com8 uninstall [--claude|--codex|--antigravity] [--purge] [--dry-run]
+Remove what setup installed and still owns: client registrations, executable links and the managed service.
+Identities, mail, credentials and configuration are kept.
+  --claude, --codex, --antigravity  remove only that client's registration
+  --purge                           also delete the retained release payloads (full uninstall only)
+  --dry-run                         print what would be removed and change nothing
+  -h, --help                        show this help`,
+  rollback: `Usage: com8 rollback [--dry-run]
+Make the retained previous release current again, with its client registrations and service.
+  --dry-run   print what would be restored and change nothing
+  -h, --help  show this help`,
+  doctor: `Usage: com8 doctor
+Report the installed release, client registrations, the daemon, the service, the bus and the tools COM8 uses.
+It changes nothing and never starts a daemon.
+  -h, --help  show this help`,
+};
+export const printHelp = (command) => log(HELP[command]);
+
 function parseFlags(argv) {
   const f = { claude: false, codex: false, antigravity: false, dryRun: false, uninstall: false, purge: false, yes: false, service: false, noClients: false, serviceInherit: [] };
   for (const a of argv) {
@@ -469,6 +503,7 @@ function showDefaultPlan(f) {
 }
 
 export async function runSetup(argv, { narratePlan = false } = {}) {
+  if (wantsHelp(argv)) return printHelp(argv.includes("--uninstall") ? "uninstall" : "setup");
   const f = parseFlags(argv);
   if (!f.uninstall && f.claude) assertManagedPath(settingsPath());
   if (!f.uninstall && f.codex) assertManagedPath(path.join(codexHome(), "config.toml"));
@@ -689,6 +724,7 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
 }
 
 export async function runRollback(argv = []) {
+  if (wantsHelp(argv)) return printHelp("rollback");
   if (argv.some((a) => a !== "--dry-run")) throw new Error("usage: com8 rollback [--dry-run]");
   const saved = readJson(ledgerPath());
   if (!saved.previous) throw new Error("No retained previous release to roll back to");
@@ -783,7 +819,8 @@ export async function runRollback(argv = []) {
   });
 }
 
-export async function runDoctor() {
+export async function runDoctor(argv = []) {
+  if (wantsHelp(argv)) return printHelp("doctor");
   const rows = [];
   const cur = currentLink();
   const payloadOk = existsSync(cur) && existsSync(path.join(cur, "vendor", "bin", "communicate"));

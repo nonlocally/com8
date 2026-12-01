@@ -140,7 +140,12 @@ const TOOLS = [
 
 ];
 
-export async function runServe() {
+export async function runServe(argv = []) {
+  // A client starts this server with no arguments. Help must not start it: it would wait on stdin for a client.
+  if (argv.some((a) => a === "-h" || a === "--help")) {
+    console.log("Usage: com8 serve\nRun COM8's MCP server on stdin/stdout. Claude Code, Codex and Antigravity CLI start it from the\nCOM8 plugin; it is not an interactive command.\n  -h, --help  show this help");
+    return;
+  }
   const server = new McpServer({ name: "communicate", version: packageVersion }, { instructions: INSTRUCTIONS });
   for (const t of TOOLS) {
     server.registerTool(t.name, { description: t.desc, inputSchema: t.schema }, async (args, extra) => {

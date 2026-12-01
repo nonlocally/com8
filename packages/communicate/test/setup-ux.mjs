@@ -1,0 +1,137 @@
+#!/usr/bin/env node
+// What a person sees from setup, update and doctor on an ordinary or shared machine: help that answers without
+// acting, plans and refusals that say what happens and what to do next, and checks that report and go on.
+// Isolated homes with their own client settings, state, data and session folders; fixture clients only.
+// Run: node --test --test-concurrency=4 test/setup-ux.mjs
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const pkg = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+const repo = path.resolve(pkg, "../..");
+const com8 = path.join(pkg, "src/com8.mjs");
+const temp = fs.mkdtempSync(path.join(os.tmpdir(), "com8-setup-ux-"));
+after(() => fs.rmSync(temp, { recursive: true, force: true }));
+
+const onPath = (name, PATH = process.env.PATH) => PATH.split(path.delimiter).map((dir) => path.join(dir, name)).find((file) => {
+  try { fs.accessSync(file, fs.constants.X_OK); return true; } catch { return false; }
+});
+
+// The system's tools without any client CLI and without node: a case adds what it needs. On Linux a client or node
+// can live in /usr/bin, where setup would find it.
+const LEFT_OUT = ["claude", "codex", "agy", "node", "nodejs"];
+const systemBin = path.join(temp, "system-bin");
+fs.mkdirSync(systemBin);
+for (const dir of ["/usr/bin", "/bin"]) {
+  for (const name of fs.readdirSync(dir)) {
+    const link = path.join(systemBin, name);
+    if (LEFT_OUT.includes(name) || fs.lstatSync(link, { throwIfNoEntry: false })) continue;
+    fs.symlinkSync(path.join(dir, name), link);
+  }
+}
+
+// A client CLI that only writes down how it was called, and fails: a dry run or doctor must never run it.
+const RECORDER = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.calls\"\nexit 1\n";
+// Enough of Claude Code's plugin commands for registration and restoration. It edits settings.json as Claude Code
+// does, through the file's path.
+const FAKE_CLAUDE = `#!/usr/bin/env node
+const fs=require('node:fs'),path=require('node:path'),a=process.argv.slice(2),h=process.env.HOME,id='communicate@communicate';
+fs.appendFileSync(__filename+'.calls',a.join(' ')+'\\n');
+const p=path.join(process.env.CLAUDE_CONFIG_DIR,'settings.json'), cache=path.join(h,'claude-cache.json');
+let s=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)):{}, c=fs.existsSync(cache)?JSON.parse(fs.readFileSync(cache)):null;
+const save=()=>{
+ if(fs.existsSync(path.join(h,'claude-replaces-link'))){fs.rmSync(p);}
+ fs.writeFileSync(p,JSON.stringify(s,null,2)+'\\n');if(c)fs.writeFileSync(cache,JSON.stringify(c));else fs.rmSync(cache,{force:true});};
+if(a[0]==='--version'){console.log('2.1.0 (Claude Code fixture)');process.exit(0);}
+if(a[0]!=='plugin')process.exit(7);
+if(a[1]==='list'){console.log(JSON.stringify(c?[{id,scope:'user',version:c.version,enabled:s.enabledPlugins?.[id]!==false}]:[]));process.exit(0);}
+if(a[1]==='marketplace'){
+ s.extraKnownMarketplaces??={};
+ if(a[2]==='add')s.extraKnownMarketplaces.communicate={source:{source:'directory',path:a[3]}};
+ else if(a[2]==='remove')delete s.extraKnownMarketplaces.communicate;
+ else process.exit(8);
+}else if(['install','update'].includes(a[1])){
+ const root=s.extraKnownMarketplaces?.communicate?.source?.path;
+ if(fs.existsSync(path.join(h,'fail-activation')))process.exit(9);
+ c={version:JSON.parse(fs.readFileSync(path.join(root,'communicate/.claude-plugin/plugin.json'))).version};
+ s.enabledPlugins??={};s.enabledPlugins[id]=true;
+}else if(a[1]==='uninstall'){c=null;if(s.enabledPlugins)delete s.enabledPlugins[id];}
+else if(['enable','disable'].includes(a[1])){s.enabledPlugins??={};s.enabledPlugins[id]=a[1]==='enable';}
+else process.exit(10);
+save();
+`;
+
+let boxes = 0;
+// One isolated machine: its own HOME, client configuration folders, COM8 data, state, sockets and session folder.
+// The environment is built from nothing, so nothing of the machine running the test reaches it.
+function sandbox({ claude = "fake", codex = "recorder", node = true } = {}) {
+  const home = path.join(temp, `home-${++boxes}`), bin = path.join(home, "bin");
+  fs.mkdirSync(path.join(home, ".claude/sessions"), { recursive: true });
+  fs.mkdirSync(bin);
+  if (node) fs.symlinkSync(process.execPath, path.join(bin, "node"));
+  for (const tool of ["python3", "bash"]) fs.symlinkSync(onPath(tool), path.join(bin, tool));
+  if (claude === "fake") fs.writeFileSync(path.join(bin, "claude"), FAKE_CLAUDE, { mode: 0o755 });
+  else if (claude === "recorder") fs.writeFileSync(path.join(bin, "claude"), RECORDER, { mode: 0o755 });
+  if (codex === "recorder") fs.writeFileSync(path.join(bin, "codex"), RECORDER, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "agy"), RECORDER, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "tailscale"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const env = { HOME: home, PATH: [bin, systemBin].join(path.delimiter), TMPDIR: os.tmpdir(), SHELL: "/bin/sh", LANG: "C",
+    COMMUNICATE_DATA: path.join(home, "data"), COMM_STATE: path.join(home, "state"),
+    CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex"),
+    XDG_CONFIG_HOME: path.join(home, ".config"), XDG_RUNTIME_DIR: path.join(home, "runtime"),
+    COM8_SOCK_DIR: path.join(home, "sockets"), COM8_SESSIONS_DIR: path.join(home, ".claude/sessions"), COMM_BUS_PORT: "0" };
+  const run = (args, { ok = true, entry = com8, input = "" } = {}) => {
+    const command = entry.endsWith(".mjs") ? [process.execPath, entry] : [entry];
+    const result = spawnSync(command[0], [...command.slice(1), ...args], { env, input, encoding: "utf8", timeout: 90000 });
+    if (ok !== null) assert.equal(result.status === 0, ok, `com8 ${args.join(" ")} exited ${result.status}\n${result.stdout}${result.stderr}`);
+    return result;
+  };
+  const calls = (name) => {
+    const file = path.join(bin, `${name}.calls`);
+    return fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean) : [];
+  };
+  return { home, bin, env, run, calls, settings: path.join(home, ".claude/settings.json"), data: env.COMMUNICATE_DATA,
+    ledger: path.join(env.COMMUNICATE_DATA, "install.json") };
+}
+
+// ---- Help answers without acting ----
+
+test("package commands answer -h and --help with their usage and change nothing", () => {
+  const box = sandbox();
+  for (const [args, usage] of [[["setup", "--help"], "Usage: com8 setup"], [["setup", "-h"], "Usage: com8 setup"],
+    [["setup", "--guided", "--help"], "Usage: com8 setup"], [["setup", "--claude", "--dry-run", "--help"], "Usage: com8 setup"],
+    [["update", "--help"], "com8 update"], [["uninstall", "--help"], "Usage: com8 uninstall"],
+    [["rollback", "-h"], "Usage: com8 rollback"], [["doctor", "--help"], "Usage: com8 doctor"],
+    [["serve", "--help"], "Usage: com8 serve"]]) {
+    const { stdout, stderr } = box.run(args);
+    assert(stdout.includes(usage), `com8 ${args.join(" ")} printed no usage\n${stdout}${stderr}`);
+    assert.equal(stderr, "", `com8 ${args.join(" ")} wrote an error\n${stderr}`);
+  }
+  assert(!fs.existsSync(box.data), "a help request created COM8 data");
+  assert.deepEqual([...box.calls("codex"), ...box.calls("claude"), ...box.calls("agy")], [], "a help request ran a client CLI");
+});
+
+test("daemon commands answer -h and --help without running", () => {
+  const box = sandbox();
+  const entry = path.join(repo, "bin/com8");
+  try {
+    for (const args of [["claim", "--help"], ["send", "someone", "-h"], ["stop", "--help"], ["start", "--help"], ["daemon", "stop", "--help"]]) {
+      const { stdout } = box.run(args, { entry });
+      assert(stdout.includes("Nothing was run"), `com8 ${args.join(" ")} did not answer with help\n${stdout}`);
+      assert(stdout.includes(`com8 ${args[0]}`), `com8 ${args.join(" ")} did not name its command\n${stdout}`);
+    }
+    assert(box.run(["claim", "--help"], { entry }).stdout.includes("assign a durable identity"), "claim's help line is missing");
+    assert(!fs.existsSync(path.join(box.env.COMM_STATE, "com8/daemon.pid")), "a help request started a daemon");
+    // After a literal --, -h is text, as it always was: the command runs (here it finds no daemon).
+    const literal = box.run(["send", "someone", "--", "-h"], { entry, ok: false });
+    assert(!literal.stdout.includes("Nothing was run"), "a literal -h after -- was taken as a help request");
+  } finally {
+    // A start that ignored --help would have left a daemon in this home: stop it by the pid it wrote.
+    const pidFile = path.join(box.env.COMM_STATE, "com8/daemon.pid");
+    if (fs.existsSync(pidFile)) try { process.kill(Number(fs.readFileSync(pidFile, "utf8").trim()), "SIGTERM"); } catch {}
+  }
+});

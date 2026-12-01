@@ -52,10 +52,10 @@ if (!["setup", "update", "uninstall", "rollback", "doctor"].includes(cmd) &&
     await (await import("./setup.mjs")).runRollback(rest);
     break;
   case "doctor":
-    await (await import("./setup.mjs")).runDoctor();
+    await (await import("./setup.mjs")).runDoctor(rest);
     break;
   case "serve":
-    await (await import("./serve.mjs")).runServe();
+    await (await import("./serve.mjs")).runServe(rest);
     break;
   default: {
     if (!existsSync(communicateCli)) {
