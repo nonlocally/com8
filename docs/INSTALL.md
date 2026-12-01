@@ -555,17 +555,18 @@ It shows `com8 on PATH release` when the first `com8` on PATH is another copy,
 such as a Homebrew keg or an archive (and `communicate on PATH release` for
 `communicate`). It reads that copy's version from the package files beside it
 and never runs it. `com8 on PATH warning` follows unless the copy is newer than
-the active release, or the same version and your own. Until that copy is upgraded or removed from
-PATH, run `setup`, `update`, `uninstall`, `rollback` and `doctor` by the full
-path of the active release's launcher, which the warning prints (normally
+the active release, or the same version and your own. When the copy is older
+than the active release, until it is upgraded or removed from PATH, run `setup`,
+`update`, `uninstall`, `rollback` and `doctor` by the full path of the active
+release's launcher, which the warning prints (normally
 `~/.local/share/communicate/bin/com8`). A copy that belongs to another account,
-such as that account's Homebrew, can only be upgraded or removed by that account.
-To make COM8's own launcher the first, add the line that `com8 on PATH fix`
-prints to your shell startup file, or create the link that `com8 on PATH link`
-offers in a directory of your own that comes earlier on PATH. COM8 makes neither
-change itself: setup does not change your shell or its PATH. The active
-release's `setup` prints the same findings for `com8` (not `communicate`) when
-it finishes.
+such as that account's Homebrew, can only be upgraded or removed by that
+account. To make COM8's own launcher the first, add the line that
+`com8 on PATH fix` prints to your shell startup file, or create the link that
+`com8 on PATH link` offers in a directory of your own that comes earlier on
+PATH. COM8 makes neither change itself: setup does not change your shell or its
+PATH. The active release's `setup` prints the same findings for `com8` (not
+`communicate`) when it finishes.
 
 `com8 version` prints the active release first, since everyday commands run it.
 When the launcher you ran belongs to another copy (an archive before its setup,
