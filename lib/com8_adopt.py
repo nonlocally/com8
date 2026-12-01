@@ -30,6 +30,7 @@ import subprocess
 import time
 
 from com8_payload import KERNEL_FILES
+from com8_text import shown  # far text (probe facts, replies) is shown, never raw
 
 _FAR_PATH = "/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
 
@@ -308,8 +309,8 @@ def plan(facts, local):
                     "shell (%s) does not read that file — so the daemon I "
                     "just started has no fabric identity. Move the export "
                     "into %s and re-run adopt"
-                    % (", ".join(stray),
-                       os.path.basename(facts.get("login_shell") or "sh"),
+                    % (", ".join(shown(f) for f in stray),
+                       shown(os.path.basename(facts.get("login_shell") or "sh")),
                        ", ".join(sorted(mine))))
             else:
                 checklist.append(
@@ -667,7 +668,7 @@ def spawn(addr, name, facts, fardev, ssh=_run_ssh, say=print, ask=None,
         okd, reply = ask("%s@%s" % (name, fardev),
                          "reply exactly: %s-adopted" % name)
         say("  spawn: round trip        %s"
-            % (("verified (%s)" % reply) if okd else "no reply yet — "
+            % (("verified (%s)" % shown(reply, 300)) if okd else "no reply yet — "
                "if claude needs /login it will answer after"))
         return okd
     return registered

@@ -56,6 +56,7 @@ import zlib
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cc_peer  # deliver, _sidecar_obj, _read_line, _extract_text, _addr_from
+import com8_text  # how text from another machine is shown (one module, shared)
 import com8_seat  # the seat plane (tmux driver); imported lazily-usable, no tmux at import
 import com8_workspace  # the workspace axis (git interrogation, worktrees)
 from com8_payload import KERNEL_FILES
@@ -3914,47 +3915,13 @@ _PUBKEY_RE = re.compile(
 _IP_RE = re.compile(r"^[0-9a-fA-F:.]{3,45}\Z")  # \Z: `$` would pass a trailing newline
 
 
-def _shown(value, limit=120):
-    """Peer-written text (a card field, a far daemon's error) made safe to
-    print. Never raw bytes: control characters (C0, DEL, C1) and anything
-    else unprintable (bidi and other format characters, odd spaces, line
-    separators) become visible \\xNN / \\uNNNN escapes, a backslash is
-    doubled so nothing can pose as one, a value past `limit` is cut, and an
-    altered value says so. A non-text value shows only its type."""
-    text, marker = _escaped(value, limit)
-    return text + marker
-
-
-def _escaped(value, limit, quote=None):
-    """_shown's two halves: the escaped text, and the marker that says it
-    was altered. `quote`, when given, is escaped too, so a value can never
-    close the quotes it is shown in."""
-    if value is None:
-        return "(none)", ""
-    if not isinstance(value, str):
-        return "(not text: %s)" % type(value).__name__, ""
-    out, escaped = [], False
-    for c in value[:limit]:
-        if c == "\\" or c == quote:
-            out.append("\\" + c)
-        elif c.isprintable():
-            out.append(c)
-        else:
-            escaped = True
-            o = ord(c)
-            out.append("\\x%02x" % o if o < 0x100 else
-                       "\\u%04x" % o if o < 0x10000 else "\\U%08x" % o)
-    text = "".join(out)
-    if len(value) > limit:
-        text += "...(+%d more)" % (len(value) - limit)
-    return text, (" [non-printable characters shown escaped]" if escaped else "")
-
-
-def _quoted(value):
-    """A peer's value in single quotes, unambiguously: a quote inside it is
-    escaped, and the altered-text marker goes after the closing quote."""
-    text, marker = _escaped(value, 300, quote="'")
-    return "'%s'%s" % (text, marker)
+# Text written on another machine is shown only through com8_text: _shown for
+# a one-line value, _shown_body / _framed for a message body or a screen.
+_shown = com8_text.shown
+_escaped = com8_text.escaped
+_quoted = com8_text.quoted
+_shown_body = com8_text.shown_body
+_framed = com8_text.framed
 
 
 _SSH_ADDR_CHARS = re.compile(r"[A-Za-z0-9_.@:%+/\[\]-]{1,255}\Z")
@@ -4636,7 +4603,7 @@ def _cli_pair(args):
                   % (far_state or "~/.local/state/communicate", addr))
             return 1
         print("  [2/7] far daemon            installed release (was stopped) -> started "
-              "via its own CLI, v%s" % (_ver_of(far_status_raw) or "unversioned"))
+              "via its own CLI, v%s" % _shown(_ver_of(far_status_raw) or "unversioned"))
     elif far_status_raw is None:
         if no_install:
             print("  [2/7] far daemon            ABSENT (--no-install given)")
@@ -5472,10 +5439,12 @@ def _cli_move(args):
     r = _move_run(lambda req: _call(req, timeout=60.0), name, dev, addr=addr,
                   as_name=as_name, spawn=spawn, fork=fork, dry=dry,
                   allow_missing_workspace=allow_missing_ws)
+    # The report carries text the far host wrote (paths under its $HOME, its
+    # arrive counts, its seat's answer): every line is shown, never raw.
     for ln in r.get("lines") or []:
-        print(ln)
+        print(_shown_body(ln))
     if not r.get("ok"):
-        sys.stderr.write((r.get("err") or "move failed") + "\n")
+        sys.stderr.write(_shown_body(r.get("err") or "move failed").rstrip("\n") + "\n")
         return 1
     return 0
 
@@ -5682,7 +5651,7 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
     if ws_note:
         report.append("  " + ws_note)
     report.append("  mailbox   : +%s delivered, +%s undelivered (deduped)"
-          % (merged.get("merged_delivered"), merged.get("merged_undelivered")))
+          % (_shown("%s" % merged.get("merged_delivered")), _shown("%s" % merged.get("merged_undelivered"))))
     if not fork:
         report.append("  address   : %s now proxies here -> %s (mail keeps flowing)" % (name, dev))
 
@@ -5693,10 +5662,10 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
                    "cwd": rproj if transcript else None,
                    "device": dev, "name": target_name})
         if r.get("ok"):
-            report.append("  seat      : resumed in %s" % r.get("seat"))
+            report.append("  seat      : resumed in %s" % _shown(r.get("seat")))
         else:
             report.append("  seat      : not spawned (%s) — resume there: claude --resume %s"
-                  % (r.get("err"), sid))
+                  % (_shown(r.get("err"), 300), sid))
     elif sid:
         report.append("  resume    : (on %s) cd %s && claude --resume %s"
               % (dev, rproj if transcript else "~", sid))
@@ -5955,7 +5924,7 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
                 # could not carry would fail every pull, unacknowledged, and
                 # hold back all the mail behind it.
                 sys.stdout.write(_printable("".join(
-                    "%s: %s\n" % (m.get("from_name") or "?", m.get("text", ""))
+                    "%s:\n%s\n" % (_shown(m.get("from_name") or "?"), _framed(m.get("text", "")))
                     for m in reply.get("messages", [])), sys.stdout))
             sys.stdout.flush()
         except (AttributeError, OSError, ValueError) as e:
@@ -6072,8 +6041,10 @@ def cli_call(argv):
         if "--json" in args:
             print(json.dumps(r))
         elif r.get("ok"):
+            # Each body escaped and set apart from COM8's own lines.
             for m in r.get("messages", []):
-                print("%s: %s" % (m.get("from_name") or "?", m.get("text", "")))
+                print("%s:" % _shown(m.get("from_name") or "?"))
+                print(_framed(m.get("text", "")))
         else:
             sys.stderr.write((r.get("err") or "timeout") + "\n")
         return 0 if r.get("ok") else 1
@@ -6204,9 +6175,12 @@ def cli_call(argv):
         if want_json:
             print(json.dumps(r))
         elif r.get("ok"):
-            print(r.get("reply", ""))
+            # The reply is the answerer's text: escaped, and set apart from
+            # COM8's own lines so none of it can pass for one.
+            print("reply from %s:" % _shown(r.get("from") or rest[0]))
+            print(_framed(r.get("reply", "")))
         else:
-            sys.stderr.write((r.get("err") or "failed") + "\n")
+            sys.stderr.write(_shown(r.get("err") or "failed", 500) + "\n")
         return 0 if r.get("ok") else 1
     if op == "reply":
         literal = []
@@ -6358,7 +6332,7 @@ def cli_call(argv):
                    "text": " ".join(rest), "timeout": timeout, "adopt": adopt}
             r = _call(req, timeout=timeout + 30)
             print(json.dumps(r) if want_json
-                  else (r.get("reply", "") if r.get("ok") else (r.get("err") or "failed")))
+                  else (_framed(r.get("reply", "")) if r.get("ok") else (r.get("err") or "failed")))
             return 0 if r.get("ok") else 1
     if op == "statepath":
         print(state_root())
@@ -6424,7 +6398,9 @@ def cli_call(argv):
                 print(json.dumps(r))
             else:
                 for s in (r.get("seats") or []):
-                    print("%-7s %-12s %s" % (s["seat"], s["cmd"], s["title"]))
+                    # A pane's title is whatever its program set (a far host's
+                    # session included): shown, never raw.
+                    print("%-7s %-12s %s" % (_shown(s["seat"]), _shown(s["cmd"]), _shown(s["title"])))
             return 0 if r.get("ok") else 1
         if sub == "spawn":
             cwd = winname = dev = None
@@ -6481,8 +6457,15 @@ def cli_call(argv):
                       and a != str(lines)][0] if sargs else ""
             req.update({"seat": seatid, "lines": lines, "raw": raw})
             r = _call(req)
+            if "--json" in sargs:
+                print(json.dumps(r))
+                return 0 if r.get("ok") else 1
             if r.get("ok"):
-                print(r.get("screen", ""))
+                # A screen can hold what a capture keeps (C1 controls such as
+                # U+009B and U+0085, bidi controls), and a far daemon writes the
+                # whole string: always escaped. --raw only turns off redaction;
+                # --json is how a tool takes the content.
+                print(_shown_body(r.get("screen", "")))
                 return 0
             sys.stderr.write(_shown(r.get("err") or "failed", 500) + "\n")
             return 1

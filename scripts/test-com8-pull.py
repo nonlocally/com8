@@ -1345,22 +1345,30 @@ class PullTest(unittest.TestCase):
 
     # -- a pull in words prints whatever a message holds, and says why when it cannot print --
 
+    MARK = "  | [non-printable characters shown escaped]\n"
+
+    @staticmethod
+    def messages_in_words(stdout):
+        """In words, a message is its sender's line followed by its framed body."""
+        return sum(1 for line in stdout.splitlines() if not line.startswith("  | "))
+
     def test_a_lone_surrogate_is_printed_as_its_escape_and_the_mail_after_it_flows(self):
         self.send_long("\ud800 hello")  # as a raw send to the control socket, or a peer's, can store it
-        self.assertEqual(self.pull_in_words(), (0, "writer: \\ud800 hello\n", ""))
+        # In words, each body sits behind COM8's frame, escaped (com8_text.framed).
+        self.assertEqual(self.pull_in_words(), (0, "writer:\n  | \\ud800 hello\n%s" % self.MARK, ""))
         self.assertEqual(self.undelivered(), 0)
         self.send("after it")
-        self.assertEqual(self.pull_in_words(), (0, "writer: after it\n", ""))
+        self.assertEqual(self.pull_in_words(), (0, "writer:\n  | after it\n", ""))
 
     def test_latin_1_bytes_given_to_send_are_printed_as_escapes_and_the_mail_after_them_flows(self):
         # Bytes that are not UTF-8 arrive as the surrogates that stand for them.
         sent = subprocess.run([COMM, "com8", "send", "reader", b"caf\xe9", "--from", "writer"], env=self.env,
                               capture_output=True, timeout=30)
         self.assertEqual(sent.returncode, 0, sent.stderr)
-        self.assertEqual(self.pull_in_words(), (0, "writer: caf\\udce9\n", ""))
+        self.assertEqual(self.pull_in_words(), (0, "writer:\n  | caf\\udce9\n%s" % self.MARK, ""))
         self.assertEqual(self.undelivered(), 0)
         self.send("after them")
-        self.assertEqual(self.pull_in_words(), (0, "writer: after them\n", ""))
+        self.assertEqual(self.pull_in_words(), (0, "writer:\n  | after them\n", ""))
 
     def test_a_pull_that_cannot_print_its_mail_says_why_and_takes_nothing(self):
         self.send("one")
@@ -1400,7 +1408,7 @@ class PullTest(unittest.TestCase):
                                               timeout=40)
                     finally:
                         os.close(writing)
-                self.assertEqual((proc.returncode, len(proc.stdout.splitlines())), (0, 100))
+                self.assertEqual((proc.returncode, self.messages_in_words(proc.stdout)), (0, 100))
                 self.assertEqual(self.undelivered(), left)
 
     def test_a_pull_run_by_an_interpreter_started_with_no_stderr_still_acknowledges_what_it_printed(self):
@@ -1413,7 +1421,7 @@ class PullTest(unittest.TestCase):
         for printed, left in ((100, 50), (50, 0)):
             proc = subprocess.run(["bash", "-c", 'exec "$@" 2>&-', "bash", *pull], env=self.env,
                                   stdout=subprocess.PIPE, text=True, timeout=40)
-            self.assertEqual((proc.returncode, len(proc.stdout.splitlines())), (0, printed))
+            self.assertEqual((proc.returncode, self.messages_in_words(proc.stdout)), (0, printed))
             self.assertEqual(self.undelivered(), left)
 
     # -- a plain wait is the one it was --

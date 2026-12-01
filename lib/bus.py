@@ -701,6 +701,13 @@ def register(args):
             if ident["kind"] == "codex" else "Registered existing session; socket connection verified."}
 
 
+def _shown(value, limit=300):
+    """Text a hub (or any other machine) wrote, for a terminal or the worker
+    log: com8_text's one rule, imported, never copied."""
+    from com8_text import shown
+    return shown(value, limit)
+
+
 def worker_note(text):
     """A dated line on stderr, which for a detached worker is its log."""
     print("%s worker %d %s" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), os.getpid(), text),
@@ -724,7 +731,7 @@ def current_status(record):
             UNMEASURED.add(key)
         if not said:
             worker_note("registration %s: status cannot be measured (%s: %s); reported offline"
-                        % (key, type(exc).__name__, " ".join(str(exc).split())[:200]))
+                        % (_shown(key, 80), type(exc).__name__, _shown(" ".join(str(exc).split()), 200)))
         return "offline"
 
 
@@ -883,7 +890,7 @@ def worker_main():
     try:
         result = worker()
     except BaseException as exc:
-        worker_note("stopped by %s: %s" % (type(exc).__name__, " ".join(str(exc).split())[:300]))
+        worker_note("stopped by %s: %s" % (type(exc).__name__, _shown(" ".join(str(exc).split()), 300)))
         raise
     # Asked to stop, or it gave way at once to a worker that already held the lock.
     worker_note("stopped without an error")
@@ -1401,7 +1408,7 @@ def run(args):
         try:
             note = revive_worker()
         except Exception as exc:
-            note = "the outbound worker is not running and could not be started: %s" % " ".join(str(exc).split())[:200]
+            note = "the outbound worker is not running and could not be started: %s" % _shown(" ".join(str(exc).split()), 200)
         if note:
             print("communicate bus: " + note, file=sys.stderr)
     return result
@@ -1674,7 +1681,7 @@ def run_command(args):
                 start_worker()
             except (BusError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 print("communicate bus: message accepted; local worker maintenance failed: %s"
-                      % " ".join(str(exc).split())[:200], file=sys.stderr)
+                      % _shown(" ".join(str(exc).split()), 200), file=sys.stderr)
             return None
     if cmd == "receipt":
         return request(conn, "receipt", id=args.id)
@@ -1723,7 +1730,7 @@ def main():
         if result is not None:
             print(result if isinstance(result, str) else json.dumps(result, indent=2))
     except (BusError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        print("communicate bus: %s" % exc, file=sys.stderr)
+        print("communicate bus: %s" % _shown(str(exc), 500), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130
