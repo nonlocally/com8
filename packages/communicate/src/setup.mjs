@@ -8,7 +8,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { copyRuntimeDependencies, hasRuntimeDependencies } from "./runtime-deps.mjs";
 import { home, dataRoot, currentLink, ledgerPath, readJson, writeJson, hash, linkTarget, switchCurrent,
-  withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus } from "./lifecycle.mjs";
+  withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus, serviceDomainReport, launchdPreflight } from "./lifecycle.mjs";
 import { communicateCli } from "./paths.mjs";
 import { buildIntegration, removeIntegration } from "./integration.mjs";
 import { readCodexSettings, writeCodexSettings } from "./codex-settings.mjs";
@@ -431,7 +431,7 @@ function restoreService(record) {
     cpSync(record.backup, record.path);
     if (record.previousMode !== undefined) chmodSync(record.path, record.previousMode);
     loadService(record, { active: record.previousActive ?? true, enabled: record.previousEnabled ?? true,
-      unitFileState: record.previousUnitFileState });
+      unitFileState: record.previousUnitFileState, domain: record.previousDomain });
   } else rmSync(record.path, { force: true });
 }
 
@@ -573,6 +573,12 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       if (!f.purge) log(`release payloads retained at ${dataRoot()} for rollback/reinstall`);
       if (!f.selective) for (const line of remainingAfterUninstall()) log(line);
       return;
+    }
+    // A Mac with no launchd domain for this account fails here, before setup
+    // stages or changes anything, with the reason and com8 start as the interim.
+    if (!f.noService && (f.service || saved.service)) {
+      const placement = launchdPreflight(saved.service);
+      if (placement?.note) log(placement.note);
     }
     const previous = linkTarget();
     const claudeBefore = f.claude ? snapshotClaude() : null;
@@ -860,6 +866,8 @@ export async function runDoctor() {
     rows.push(["MCP runtime paths", JSON.stringify(ledger.integration.environment)]);
   }
   rows.push(["managed service", ledger.service?.path || "none installed by this setup"]);
+  const serviceDomain = serviceDomainReport(ledger.service);
+  if (serviceDomain) rows.push(["service domain", serviceDomain]);
   for (const bin of ["bash", "python3", "node", "tmux", "ssh", "gh", "tailscale"]) rows.push([bin, executable(bin) || "unavailable (capability requires it)"]);
   rows.push(["client activation", "start fresh client sessions to load refreshed integrations; cached files do not prove a running client loaded them"]);
   for (const [k, v] of rows) console.log(`  ${k.padEnd(24)} ${v}`);

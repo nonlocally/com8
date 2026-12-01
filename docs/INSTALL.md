@@ -358,12 +358,72 @@ installs a managed one:
 - Linux: `~/.config/systemd/user/communicate-com8.service`
 
 The service runs the installed release with an explicit environment: your home,
-the state directory, the device name, and a PATH containing the selected Python
-and standard executable directories. Use `--service-inherit=PATH` to pass your
-current PATH explicitly. An installation in
-an isolated home gets a scoped service name, so a qualification install can
-never replace your real service. A previous definition under the same name is
-backed up before replacement. Only one daemon owns a state root at a time.
+the state directory, the device name, and a PATH that setup builds from where it
+found the daemon's programs. The selected Python comes first. Then come the
+directories where `node`, `tmux`, `bash`, `claude` and `codex` resolve on your
+PATH, including a version manager's shims or wrappers. Then come the shared
+package directories (`/opt/homebrew/bin` and `/usr/local/bin` on macOS,
+`/usr/local/bin` on Linux), and last `/usr/bin:/bin:/usr/sbin:/sbin`. A
+directory that belongs to another account, or sits inside one, is left out, and
+setup names it. The usual case is the console owner's Homebrew on a shared Mac.
+Use `--service-inherit=PATH` to give the service your current PATH instead. The
+first installation saves the PATH, and later setups reuse it, so an unchanged
+service is not rewritten. A service installed by an earlier release keeps the
+PATH it saved.
+
+An installation in an isolated home gets a scoped service name, so a
+qualification install can never replace your real service. A previous
+definition under the same name is backed up before replacement. Only one daemon
+owns a state root at a time: a second daemon started on the same state exits
+without serving.
+
+### macOS: the launchd domain
+
+launchd holds a user's agents in two domains (`man launchctl`):
+
+- `gui/<uid>` exists only while you are logged in at the Mac's console. Setup
+  uses it when it exists, as earlier releases did. launchd loads the plist from
+  `~/Library/LaunchAgents` when you log in at the console and stops it when you
+  log out.
+- `user/<uid>` "may exist independently of a logged-in user", and an ssh login
+  is placed in it. On a Mac whose console belongs to another account, or a Mac
+  you reach only over ssh, `gui/<uid>` does not exist: `launchctl print
+  gui/<uid>` answers `125: Domain does not support specified action`. Setup
+  then installs the service in `user/<uid>`. That plist sets
+  `LimitLoadToSessionType` to `Background`. A plist without that key is an
+  Aqua agent, which launchd loads only at a console login. The key also stops
+  a later console login from loading a second copy into `gui/<uid>`.
+
+A service stays in the domain it was installed in while that domain exists.
+Uninstall, rollback and a failed activation find it and remove it in either
+domain. If your account has neither domain, setup stops before it changes
+anything and says why. Until then, `com8 start` runs the daemon until it is
+stopped or the Mac restarts.
+
+What is known about `user/<uid>`: launchd runs the service there apart from the
+ssh session that installed it, and restarts it if it exits (`KeepAlive`). It is
+not known whether macOS loads the service again after a restart when nobody
+logs in at the console. Apple's documentation describes user agents as loaded
+when the user logs in. `man launchctl` says Aqua agents load only at a console
+login and that "Background agents may be loaded independently of a GUI login".
+It does not say whether launchd loads a Background agent from
+`~/Library/LaunchAgents` when it creates `user/<uid>` after a restart. After a
+restart, read the `service domain` line of `com8 doctor`. If it says
+`not loaded`, run `com8 setup --service` from an ssh login. Starting at boot
+with no login at all needs a system LaunchDaemon installed by root (`UserName`
+applies only in the system domain, `man launchd.plist`). COM8 does not install
+one.
+
+### Linux: lingering
+
+A systemd user service runs under your user manager, `user@<uid>.service`.
+systemd starts that manager at your first login. Unless lingering is enabled,
+it stops the manager, and the COM8 service with it, shortly after your last
+session ends (`UserStopDelaySec` in `logind.conf`, 10 seconds by default). The
+service then starts again at your next login, not at boot. On a machine you
+reach over ssh, `loginctl enable-linger` starts your user manager at boot and
+keeps it after you log out (`man loginctl`). Depending on the system's policy,
+an administrator may have to run it for you. COM8 does not change lingering.
 
 ## Update, roll back, uninstall
 

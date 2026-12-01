@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import net from "node:net";
 import { once } from "node:events";
-import { serviceDefinition, installService, uninstallService, assertManagedPath, withInstallLock, writeJson, daemonRequest, hash } from "../src/lifecycle.mjs";
+import { serviceDefinition, installService, uninstallService, assertManagedPath, withInstallLock, writeJson, daemonRequest, hash, servicePathEntries } from "../src/lifecycle.mjs";
 
 // Exercise the actual Linux command branch on macOS without a Linux manager.
 if (process.argv.includes("--linux-fixture")) Object.defineProperty(process, "platform", { value: "linux" });
@@ -28,8 +28,11 @@ try {
   const standardLinux = serviceDefinition("linux", "/usr/bin/python3", "fixture");
   assert.equal(standardMac.label, "com.communicate.com8");
   assert.equal(standardLinux.label, "communicate-com8.service");
+  // A directory on the invoking PATH that holds none of the daemon's programs.
+  const ambient = path.join(temp, "ambient-bin");
+  fs.mkdirSync(ambient); fs.writeFileSync(path.join(ambient, "unrelated-tool"), "#!/bin/sh\n", { mode: 0o755 });
   Object.assign(process.env, { HOME: home, COMMUNICATE_DATA: data, COMM_STATE: state,
-    XDG_CONFIG_HOME: path.join(home, ".config"), PATH: bin + path.delimiter + priorEnv.PATH,
+    XDG_CONFIG_HOME: path.join(home, ".config"), PATH: bin + path.delimiter + ambient + path.delimiter + priorEnv.PATH,
     COM8_SELF: "fixture", COM8_SOCK: path.join(temp, "never-contact-this.sock"),
     CODEX_HOME: path.join(temp, "ambient-private-account"), SERVICE_REGISTRY: registry, SERVICE_CALLS: calls });
   fs.mkdirSync(bin, { recursive: true });
@@ -53,9 +56,9 @@ try {
 const fs=require('node:fs'),path=require('node:path'),a=process.argv.slice(2),file=process.env.SERVICE_REGISTRY;
 const jobs=JSON.parse(fs.readFileSync(file));
 fs.appendFileSync(process.env.SERVICE_CALLS,JSON.stringify(a)+'\\n');
-let label, op;
-if(a[0]==='print'||a[0]==='bootout'){op=a[0];label=a[1].split('/').at(-1);}
-else if(a[0]==='bootstrap'){op='load';label=path.basename(a[2],'.plist');}
+let label, op, domain;
+if(a[0]==='print'||a[0]==='bootout'){op=a[0];label=a[1].split('/').at(-1);domain=a[1].split('/')[0];}
+else if(a[0]==='bootstrap'){op='load';label=path.basename(a[2],'.plist');domain=a[1].split('/')[0];}
 else if(a.includes('show')){op='print';label=a[a.indexOf('show')+1];}
 else if(a.includes('disable')){op='bootout';label=a.at(-1);}
 else if(a.includes('enable')){op='enable';label=a.at(-1);}
@@ -63,7 +66,8 @@ else if(a.includes('start')){op='load';label=a.at(-1);}
 else if(a.includes('daemon-reload'))process.exit(0);
 if(op==='print'){
  if(process.env.FAIL_INSPECT==='1'){console.error('manager unavailable');process.exit(9);}
- const job=jobs[label];
+ // launchd keeps a separate set of services in each domain (gui/<uid>, user/<uid>).
+ const job=a[0]==='print'&&(jobs[label]?.domain||'gui')!==domain?undefined:jobs[label];
  if(job?.unloadPolls){
   if(process.env.FAIL_PENDING_INSPECT==='1'){console.error('manager unavailable during removal');process.exit(9);}
   if(process.env.FOREIGN_PENDING_UNIT==='1')job.path+='.foreign';
@@ -77,7 +81,7 @@ if(op==='print'){
 if(op==='bootout'){
  if(process.env.FAIL_UNLOAD==='1'){console.error('manager refused unload');process.exit(9);}
  if(process.env.NOOP_UNLOAD==='1')process.exit(0);
- if(jobs[label]){
+ if(jobs[label]&&(a[0]!=='bootout'||(jobs[label].domain||'gui')===domain)){
   if(process.env.DELAY_UNLOAD_POLLS)jobs[label].unloadPolls=Number(process.env.DELAY_UNLOAD_POLLS);
   else{jobs[label].active=false;if(a[0]!=='bootout')jobs[label].enabled=false;}
  }
@@ -91,7 +95,7 @@ if(op==='load'){
  const text=fs.readFileSync(unit,'utf8');
  if(process.env.FAIL_ORIGINAL==='1'&&text.startsWith('# original'))process.exit(9);
  if(process.env.FAIL_CURRENT==='1'&&!text.startsWith('# original'))process.exit(9);
- jobs[label]={...jobs[label],active:true,path:unit,source:text.startsWith('# original')?'/legacy/daemon.py':fs.realpathSync(path.join(process.env.COMMUNICATE_DATA,'current/vendor/lib/com8.py'))};
+ jobs[label]={...jobs[label],...(domain?{domain}:{}),active:true,path:unit,source:text.startsWith('# original')?'/legacy/daemon.py':fs.realpathSync(path.join(process.env.COMMUNICATE_DATA,'current/vendor/lib/com8.py'))};
 }
 fs.writeFileSync(file,JSON.stringify(jobs));
 `;
@@ -128,7 +132,9 @@ fs.writeFileSync(file,JSON.stringify(jobs));
   assert.equal(fs.readFileSync(record.original.backup, "utf8"), original);
   assert.equal(fs.statSync(record.original.backup).mode & 0o077, 0);
   assert(!record.environment.CODEX_HOME, "ambient account home leaked into service");
-  assert(!record.environment.PATH.includes(bin), "invoking agent PATH leaked into service");
+  // Only the directories where the daemon's programs resolve, never the rest of the invoking PATH.
+  assert.equal(record.environment.PATH, servicePathEntries(record.python).entries.join(path.delimiter));
+  assert(!record.environment.PATH.split(path.delimiter).includes(ambient), "invoking agent PATH leaked into service");
   const oldCalls = fs.readFileSync(calls, "utf8").split("\n").filter((s) => s.includes("bootout") || s.includes("bootstrap") || s.includes("disable") || s.includes("enable") || s.includes('"start"'));
   assert.equal(await installService(false, () => {}, record), record, "same release restarted its daemon");
   const newCalls = fs.readFileSync(calls, "utf8").split("\n").filter((s) => s.includes("bootout") || s.includes("bootstrap") || s.includes("disable") || s.includes("enable") || s.includes('"start"'));
@@ -288,7 +294,8 @@ fs.writeFileSync(file,JSON.stringify(jobs));
   assert(unloadIndex >= 0);
   assert.equal(delayedCalls.filter((a) => a.includes("bootout") || a.includes("disable")).length, 1,
     "asynchronous removal repeated a manager mutation");
-  assert.equal(delayedCalls.slice(unloadIndex + 1).filter((a) => a.includes("print") || a.includes("show")).length, 3,
+  // Each darwin inspection reads both launchd domains; count the job's own.
+  assert.equal(delayedCalls.slice(unloadIndex + 1).filter((a) => a.includes("show") || (a[0] === "print" && a[1].startsWith("gui/"))).length, 3,
     "ownership released before the manager confirmed removal");
   assert.deepEqual(readRegistry()[standard.label], production);
 
