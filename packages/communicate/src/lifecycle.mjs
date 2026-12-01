@@ -108,11 +108,13 @@ export async function withInstallLock(action) {
         (!recorded || readJson(path.join(lock, "owner.json")).token === owner.token)) fs.rmSync(lock, { recursive: true });
   }
 }
+// An executable regular file (or a link to one); a folder with the name is not.
+const isExecutableFile = (file) => { try { return fs.statSync(file).isFile() && (fs.accessSync(file, fs.constants.X_OK), true); } catch { return false; } };
 export function executable(name) {
   if (name.includes(path.sep)) return name;
   for (const dir of (process.env.PATH || "").split(path.delimiter)) {
     const candidate = path.join(dir, name);
-    try { fs.accessSync(candidate, fs.constants.X_OK); return candidate; } catch {}
+    if (isExecutableFile(candidate)) return candidate;
   }
   return null;
 }
