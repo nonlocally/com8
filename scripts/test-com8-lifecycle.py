@@ -286,17 +286,45 @@ else:
         self.wait_for(lambda: not (self.state / "daemon.pid").exists(), "owned daemon did not exit")
 
 
+# The start of a fake daemon's script: it answers one request on the control
+# socket with its own pid, as the daemon answers stop, before the rest of the
+# script runs. Its socket comes in the environment, so that its command shows
+# only the arguments a case gives it.
+FAKE_DAEMON = """import json, os, socket
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(os.environ["FIXTURE_SOCK"])
+srv.listen(1)
+print("listening", flush=True)
+conn = srv.accept()[0]
+request = b""
+while b"\\n" not in request:
+    part = conn.recv(65536)
+    if not part:
+        break
+    request += part
+conn.sendall((json.dumps({"ok": True, "stopping": True, "pid": os.getpid()}) + "\\n").encode())
+conn.close()
+srv.close()
+os.unlink(os.environ["FIXTURE_SOCK"])
+"""
+
+
 class StopPathsTest(unittest.TestCase):
-    """The wait of `com8 stop` against real processes, with the control socket
-    replaced: the reply to stop and whether the socket answers are set here.
-    The daemon's lock is there, as it is while a daemon runs, so a stop that
-    fell back to the lock would wait to its bound: a case that expects a
-    quick stop passes only by the process it named."""
+    """The wait of `com8 stop` against real processes. A fake daemon answers
+    the stop on the real control socket, and only then is its identity read,
+    as for a real daemon. (A framework build of Python executes itself again
+    just after it starts, and until then its command shows no arguments: a
+    read before the answer could find no "com8".) Whether the socket answers
+    after that is set by each case. The daemon's lock is there, as it is
+    while a daemon runs, so a stop that fell back to the lock would wait to
+    its bound: a case that expects a quick stop passes only by the process
+    it named."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="com8-stop-", dir="/tmp")
         self.root = Path(self.temp.name)
         (self.root / "state/com8/daemon.lock").mkdir(parents=True)
+        self.sock = str(self.root / "state/com8/com8.sock")
         self.env = mock.patch.dict(os.environ, {
             "HOME": str(self.root / "home"), "COMM_STATE": str(self.root / "state"),
             "CLAUDE_CONFIG_DIR": str(self.root / "home/.claude"), "CODEX_HOME": str(self.root / "home/.codex"),
@@ -314,39 +342,44 @@ class StopPathsTest(unittest.TestCase):
             child.stdout.close()
         self.temp.cleanup()
 
-    def child(self, script, *args):
-        """A Python child that runs its script by the time this returns. A
-        framework build of Python executes itself again just after it starts,
-        and until then its command shows no arguments, so no "com8". A daemon
-        that has answered its control socket is long past that; a child that
-        has printed its first line is too."""
-        child = subprocess.Popen([sys.executable, "-c", "print('running', flush=True)\n" + script, *args],
-                                 stdout=subprocess.PIPE, text=True)
+    def daemon(self, script, *args):
+        """A fake daemon listening on the control socket, which then runs
+        `script` once it has answered."""
+        child = subprocess.Popen([sys.executable, "-c", FAKE_DAEMON + script, *args], stdout=subprocess.PIPE,
+                                 text=True, env=dict(os.environ, FIXTURE_SOCK=self.sock))
         self.children.append(child)
         ready = select.select([child.stdout], [], [], 10)[0]
-        self.assertTrue(ready and child.stdout.readline() == "running\n", "the child did not start")
+        self.assertTrue(ready and child.stdout.readline() == "listening\n", "the fake daemon did not listen")
         return child
 
-    def stop(self, reply, answers, args=("--timeout", "5")):
-        out, err = io.StringIO(), io.StringIO()
-        started = time.monotonic()
-        with mock.patch.object(com8, "_call", return_value=reply), \
-                mock.patch.object(com8, "probe", return_value="live" if answers else "dead"), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = com8._cli_stop(list(args))
-        return code, out.getvalue(), err.getvalue(), time.monotonic() - started
-
-    def zombie(self, child):
-        # Exited and not reaped: this process never waits on it before the check.
+    def exited(self, *args):
+        """A child that has exited and that this process has not reaped (a zombie)."""
+        child = subprocess.Popen([sys.executable, "-c", "pass", *args], stdout=subprocess.PIPE, text=True)
+        self.children.append(child)
         deadline = time.monotonic() + 10
         while not subprocess.run(["ps", "-o", "stat=", "-p", str(child.pid)], capture_output=True,
                                  text=True).stdout.strip().startswith("Z"):
             self.assertLess(time.monotonic(), deadline, "the child did not exit")
             time.sleep(0.02)
+        return child
+
+    def stop(self, answers, args=("--timeout", "5"), reply=None):
+        """`com8 stop`, sent on the real control socket unless `reply` is
+        given; `answers` is whether the socket answers once it has replied."""
+        out, err = io.StringIO(), io.StringIO()
+        started = time.monotonic()
+        with contextlib.ExitStack() as stack:
+            if reply is not None:
+                stack.enter_context(mock.patch.object(com8, "_call", return_value=reply))
+            stack.enter_context(mock.patch.object(com8, "probe", return_value="live" if answers else "dead"))
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(contextlib.redirect_stderr(err))
+            code = com8._cli_stop(list(args))
+        return code, out.getvalue(), err.getvalue(), time.monotonic() - started
 
     def test_another_daemon_answers_once_the_stopped_one_has_exited(self):
-        daemon = self.child("import time; time.sleep(0.4)", "com8-fixture-daemon")
-        code, out, err, took = self.stop({"ok": True, "pid": daemon.pid}, answers=True)
+        daemon = self.daemon("import time; time.sleep(0.4)", "com8-fixture-daemon")
+        code, out, err, took = self.stop(answers=True)
         self.assertEqual(code, 0, out + err)
         self.assertIn("stopped (pid %d); another com8 daemon now answers at " % daemon.pid, out)
         self.assertLess(took, 4)
@@ -354,66 +387,64 @@ class StopPathsTest(unittest.TestCase):
     def test_a_pid_that_runs_something_else_is_not_waited_on(self):
         # No daemon holds the lock: what the stop falls back to has gone.
         (self.root / "state/com8/daemon.lock").rmdir()
-        other = self.child("import time; time.sleep(30)")
-        code, out, err, took = self.stop({"ok": True, "pid": other.pid}, answers=False)
+        other = self.daemon("import time; time.sleep(30)")
+        code, out, err, took = self.stop(answers=False)
         self.assertEqual((code, out), (0, "stopped\n"), err)
         self.assertLess(took, 2)
         self.assertIsNone(other.poll(), "the other process was signalled")
 
     def test_a_daemon_that_exits_as_a_zombie_counts_as_exited(self):
         # It exits while stop waits, and this process, its parent, does not reap it.
-        daemon = self.child("import time; time.sleep(0.4)", "com8-fixture-daemon")
-        code, out, err, took = self.stop({"ok": True, "pid": daemon.pid}, answers=False)
+        daemon = self.daemon("import time; time.sleep(0.4)", "com8-fixture-daemon")
+        code, out, err, took = self.stop(answers=False)
         self.assertEqual((code, out), (0, "stopped\n"), err)
         self.assertLess(took, 4)
-        self.zombie(daemon)
+        self.assertIsNone(com8._process_identity(daemon.pid), "the fake daemon is not a zombie")
 
     def test_a_zombie_by_the_time_of_the_reply_counts_as_exited(self):
-        daemon = self.child("pass", "com8-fixture-daemon")
-        self.zombie(daemon)
-        code, out, err, took = self.stop({"ok": True, "pid": daemon.pid}, answers=False)
+        # A reply that names a process which has exited by then: no daemon can answer from a zombie, so the reply is set.
+        gone = self.exited("com8-fixture-daemon")
+        code, out, err, took = self.stop(answers=False, reply={"ok": True, "pid": gone.pid})
         self.assertEqual((code, out), (0, "stopped\n"), err)
         self.assertLess(took, 2)
 
     def test_a_later_process_given_the_daemons_pid_is_not_the_daemon(self):
         # The daemon's pid now names a later process with "com8" in its command: its start differs.
-        daemon = self.child("import time; time.sleep(30)", "com8-fixture-daemon")
-        first = com8._process_identity(daemon.pid)
-        self.assertTrue(first and "com8-fixture-daemon" in first[2], first)
-        later = (first[0] + " later", first[1], "python3 com8-reused-pid")
+        daemon = self.daemon("import time; time.sleep(30)", "com8-fixture-daemon")
+        real = com8._process_identity
         calls = []
         def identity(pid):
             calls.append(pid)
-            return first if len(calls) == 1 else later
+            first = real(pid)
+            return first if len(calls) == 1 else (first[0] + " later", first[1], "python3 com8-reused-pid")
         with mock.patch.object(com8, "_process_identity", side_effect=identity):
-            code, out, err, took = self.stop({"ok": True, "pid": daemon.pid}, answers=False)
+            code, out, err, took = self.stop(answers=False)
         self.assertEqual((code, out), (0, "stopped\n"), err)
         self.assertLess(took, 2)
+        self.assertGreaterEqual(len(calls), 2)
         self.assertIsNone(daemon.poll(), "the process was signalled")
 
     def test_the_same_process_is_waited_on_to_the_bound(self):
-        daemon = self.child("import time; time.sleep(30)", "com8-fixture-daemon")
-        code, out, err, took = self.stop({"ok": True, "pid": daemon.pid}, answers=True, args=("--timeout", "1"))
+        daemon = self.daemon("import time; time.sleep(30)", "com8-fixture-daemon")
+        code, out, err, took = self.stop(answers=True, args=("--timeout", "1"))
         self.assertEqual(code, 1, out + err)
         self.assertIn("the daemon (pid %d) was asked to stop and has not exited after 1s" % daemon.pid, err)
         self.assertGreaterEqual(took, 1)
         self.assertIsNone(daemon.poll(), "the daemon was signalled")
 
     def test_process_identity_reads_this_system(self):
-        daemon = self.child("import time; time.sleep(30)", "com8-fixture-daemon")
+        daemon = self.daemon("import time; time.sleep(30)", "com8-fixture-daemon")
+        self.assertEqual(com8._call({"op": "status"}), {"ok": True, "stopping": True, "pid": daemon.pid})
         ident = com8._process_identity(daemon.pid)
         self.assertTrue(ident, ident)
         self.assertEqual(ident[1], os.getuid())
         self.assertIn("com8-fixture-daemon", ident[2])
-        # The start tells processes apart; the command can change (an interpreter that execs itself).
         self.assertEqual(com8._process_identity(daemon.pid)[:2], ident[:2], "one process gave two starts")
         self.assertNotEqual(com8._process_identity(1)[0], ident[0], "two processes gave one start")
-        exited = self.child("pass", "com8-fixture-daemon")
-        self.zombie(exited)
-        self.assertIsNone(com8._process_identity(exited.pid), "a zombie was taken for a running process")
-        exited.wait()
-        self.assertIsNone(com8._process_identity(exited.pid))
-
+        gone = self.exited("com8-fixture-daemon")
+        self.assertIsNone(com8._process_identity(gone.pid), "a zombie was taken for a running process")
+        gone.wait()
+        self.assertIsNone(com8._process_identity(gone.pid))
 
 if __name__ == "__main__":
     unittest.main()

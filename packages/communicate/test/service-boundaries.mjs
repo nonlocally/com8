@@ -242,12 +242,12 @@ fs.writeFileSync(file,JSON.stringify(jobs));
   helper.kill(); await once(helper, "exit"); fs.rmSync(pidFile);
   // A process is told by its start as well as its pid: a recorded start that is not the running process's is that of an
   // earlier process given the same pid, which has exited, however much the later one looks like a daemon.
-  helper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", "com8-fixture-daemon"], { stdio: "ignore" });
-  let running = null;
-  for (let i = 0; !running?.command.includes("com8-fixture-daemon"); i++) {
-    assert(i < 200, "the fixture's process did not start"); running = processIdentity(helper.pid);
-    if (!running?.command.includes("com8-fixture-daemon")) await new Promise((resolve) => setTimeout(resolve, 25));
-  }
+  // The process says it runs before its identity is read, once, as a daemon has answered before an update reads it.
+  helper = spawn(process.execPath, ["-e", "console.log('running'); setTimeout(() => {}, 60000)", "com8-fixture-daemon"],
+    { stdio: ["ignore", "pipe", "ignore"] });
+  assert.equal(String((await once(helper.stdout, "data"))[0]).trim(), "running");
+  const running = processIdentity(helper.pid);
+  assert(running?.command.includes("com8-fixture-daemon"), "the fixture's process was not read: " + JSON.stringify(running));
   assert.equal(stillRunning({ pid: helper.pid, start: running.start }), true, "a running process was taken for an exited one");
   assert.equal(stillRunning({ pid: helper.pid, start: `${running.start}-earlier` }), false,
     "a later process given a recorded pid was taken for the one recorded");
