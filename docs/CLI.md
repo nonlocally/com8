@@ -67,7 +67,10 @@ typed in a shell binds nothing, also in a Claude Code session's Bash tool, and s
 do the claims that spawn, ask and arriving mail make. A live session that carries
 the name natively is pushed first. A name that another live session already
 receives is refused to a second session; it may have the name once the first
-releases it or ends. The binding ends when the name is released or moves to
+releases it or ends. A name bound to a worker's seat (by spawn or `seat bind`)
+belongs to the agent in that seat: its own claim from inside the seat is a plain
+claim, and a claim through any other MCP server is refused, exit status 4, after
+which that server neither reads nor pulls the name's mail. The binding ends when the name is released or moves to
 another device, when a seat is bound to it (spawn binds one), and when the
 session's process ends; while that process shows another conversation (`/clear`,
 `/resume`) the binding is set aside, and it holds again if that conversation

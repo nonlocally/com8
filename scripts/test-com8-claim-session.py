@@ -98,6 +98,55 @@ com8.Com8._drop_ask = late
 """
 
 
+# For start_changed_daemon: every seat reads as an idle agent, and what is typed into one is appended to the file
+# named here, one JSON line each (as test-com8-pull.py's RELAY_TO). No tmux.
+KEYBOARD_TO = """
+import json
+typed = %r
+class Keyboard:
+    def is_agent_seat(self, seat):
+        return True
+    def state(self, seat):
+        return "idle"
+    def send(self, seat, text):
+        with open(typed, "a") as f:
+            f.write(json.dumps(text) + "\\n")
+        return {"ok": True}
+    def _field(self, seat, fmt):
+        return ""
+    def measure(self, seat):
+        return {"driver": "tmux", "handle": seat, "state": "idle", "measured_at": time.time()}
+com8.Com8._seat_drv = lambda self: Keyboard()
+"""
+
+# An agent inside a worker's tmux seat: once the seat is bound to its name, it writes a session record as Claude Code
+# does and claims that name as its MCP server would, then writes what the claim said to a file and stays.
+IN_SEAT = r'''
+import json, os, socket, subprocess, sys, time
+sessions, sock_path, comm, name, out = sys.argv[1:6]
+deadline = time.time() + 30
+while time.time() < deadline:
+    status = subprocess.run([comm, "com8", "status", "--json"], capture_output=True, text=True)
+    try:
+        if (json.loads(status.stdout)["identities"].get(name) or {}).get("seat"):
+            break
+    except Exception:
+        pass
+    time.sleep(0.3)
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(sock_path)
+server.listen(4)
+with open(os.path.join(sessions, "%d.json" % os.getpid()), "w") as f:
+    json.dump({"pid": os.getpid(), "sessionId": "in-seat", "startedAt": int(time.time() * 1000), "version": "2.1.0",
+               "kind": "interactive", "messagingSocketPath": sock_path}, f)
+proc = subprocess.run([comm, "com8", "claim", name, "--mcp-session", str(os.getpid())], capture_output=True, text=True)
+with open(out + ".tmp", "w") as f:
+    json.dump({"rc": proc.returncode, "out": proc.stdout, "err": proc.stderr}, f)
+os.replace(out + ".tmp", out)
+time.sleep(120)
+'''
+
+
 class Session:
     """One stand-in session process and the file of what it was pushed."""
 
@@ -443,13 +492,55 @@ class ClaimSessionTest(unittest.TestCase):
         self.send("worker", "for the worker, not its coordinator")
         self.never_pushed(session, "for the worker, not its coordinator")
 
+    def seat_bound_claim(self, relay):
+        """A worker's seat is bound to `worker`, then a session claims `worker` through its MCP server."""
+        typed = self.temp / "typed.jsonl"
+        self.start_changed_daemon(KEYBOARD_TO % str(typed))
+        self.com8("claim", "worker")
+        self.com8("seat", "bind", "%7", "worker", *(["--relay"] if relay else []))
+        session = Session(self, "a")
+        refused = session.claim_through_mcp("worker")
+        self.assertEqual(refused["rc"], 4, refused)
+        self.assertIn("bound to a worker's seat (%7)", refused["err"])
+        self.assertIsNone(self.saved("worker").get("session"))
+        self.send("worker", "the worker's task")
+        return session, typed
+
+    def test_a_session_may_not_take_a_name_bound_to_a_workers_relay_seat(self):
+        session, typed = self.seat_bound_claim(relay=True)
+        self.wait_for(lambda: typed.exists() and "the worker's task" in typed.read_text(),
+                      "the worker's task was not typed into its seat")
+        self.never_pushed(session, "the worker's task", seconds=2)
+        answer = self.pull("worker")
+        self.assertFalse(answer["ok"], answer)
+        self.assertIn("seat relay", answer["err"])
+
+    def test_a_session_may_not_take_a_name_bound_to_a_workers_seat_without_relay(self):
+        session, typed = self.seat_bound_claim(relay=False)
+        self.never_pushed(session, "the worker's task")
+        self.assertFalse(typed.exists(), "a seat without relay is not typed into")
+        self.assertEqual(self.undelivered("worker"), 1)  # held for the worker
+
+    def test_the_agent_in_a_workers_seat_may_claim_its_own_name_without_a_binding(self):
+        if not shutil.which("tmux"):
+            self.skipTest("tmux is not installed")
+        out = self.temp / "in-seat.json"
+        (self.temp / "in-seat.py").write_text(IN_SEAT)
+        self.com8("spawn", "worker", "--cwd", str(self.temp), "--", sys.executable, str(self.temp / "in-seat.py"),
+                  str(self.temp / "sessions"), str(self.temp / "socks" / "in-seat.sock"), COMM, "worker", str(out))
+        self.wait_for(out.exists, "the agent in the seat did not claim its name", 40)
+        result = json.loads(out.read_text())
+        self.assertEqual(result["rc"], 0, result)
+        self.assertIn("runs in its seat", result["out"])
+        self.assertIsNone(self.saved("worker").get("session"))
+
     # -- two sessions, one name ----------------------------------------------------------------------------------
 
     def test_a_second_session_cannot_take_a_name_a_live_session_holds(self):
         first, second = Session(self, "a", session_id="one"), Session(self, "b", session_id="two")
         self.assertEqual(first.claim_through_mcp("alice")["rc"], 0)
         refused = second.claim_through_mcp("alice")
-        self.assertEqual(refused["rc"], 1, refused)
+        self.assertEqual(refused["rc"], 4, refused)  # held by another receiver
         self.assertIn("bound to another live Claude Code session (pid %d)" % first.pid, refused["err"])
         self.assertEqual(self.saved("alice")["session"]["pid"], first.pid)
         self.send("alice", "still the first one's")
@@ -468,7 +559,7 @@ class ClaimSessionTest(unittest.TestCase):
         self.com8("claim", "alice")
         claimer = Session(self, "b", session_id="two")
         refused = claimer.claim_through_mcp("alice")
-        self.assertEqual(refused["rc"], 1, refused)
+        self.assertEqual(refused["rc"], 4, refused)  # held by another receiver
         self.assertIn("carried natively by another live session (pid %d)" % native.pid, refused["err"])
         self.send("alice", "for the native one")
         self.pushed(native, "for the native one")

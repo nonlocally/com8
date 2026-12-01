@@ -865,7 +865,13 @@ class Com8:
         with self.mu:
             ent = self.identities.get(name)
             b = ent.get("session") if ent else None
+            seat = ent.get("seat") if ent else None
         if not b:
+            return None
+        if seat:
+            # A seat is the name's execution (seat bind ends a binding, and a
+            # claim of a seated name never makes one): never the session.
+            self._end_binding(name, b, "seat %s is bound to the name" % seat)
             return None
         state, rec = self._binding_state(b)
         if state == "ended":
@@ -2305,6 +2311,20 @@ class Com8:
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
             return {"ok": False, "err": "invalid mcp_session (want the pid of the Claude Code "
                                         "process that runs this MCP server)"}
+        with self.mu:
+            ent = self.identities.get(name)
+            seat = ent.get("seat") if ent and ent.get("kind") == "local" else None
+        if seat:
+            # The name is a worker's: spawn or `seat bind` made that seat its
+            # execution. The agent in the seat may claim its own name (a Codex
+            # worker does, to pull its mail), as a plain claim. Anybody else is
+            # refused: a plain claim would open the worker's mail to its pull.
+            if not self._runs_in_seat(pid, seat):
+                return self._seat_refusal(name, seat)
+            r = self._do_claim(name, cwd=cwd, worktree=worktree)
+            return dict(r, bound=None, unbound=(
+                "%s runs in its seat %s, where this agent runs; its mail is not pushed to a "
+                "session" % (name, seat))) if r.get("ok") else r
         b, why = self._binding_for_pid(pid)
         if b is None:
             r = self._do_claim(name, cwd=cwd, worktree=worktree)
@@ -2312,7 +2332,7 @@ class Com8:
         refusal = self._bind_conflict(name, b)
         if refusal:
             return {"ok": False, "err": refusal + "; it keeps the name until it releases it or ends",
-                    "bound": None}
+                    "bound": None, "held": True}
         r = self._do_claim(name, cwd=cwd, worktree=worktree)
         if not r.get("ok"):
             return r
@@ -2321,15 +2341,21 @@ class Com8:
             refusal = self._bind_conflict(name, b, native=False)
             if refusal:
                 return {"ok": False, "err": refusal + "; it keeps the name until it releases it or ends",
-                        "bound": None, "already": True}
+                        "bound": None, "already": True, "held": True}
             with self.mu:
                 ent = self.identities.get(name)
                 if not ent or ent.get("kind") != "local" or ent.get("boxed"):
                     return {"ok": False, "err": "%s is not a local identity here" % name}
+                seat = ent.get("seat")
                 prev = ent.get("session")
                 same = bool(prev) and self._same_session(prev, b)
-                if not same:
+                if not seat and not same:
+                    # One hold of the lock with the seat check: `seat bind`
+                    # sets a seat and ends a binding under this lock too.
                     ent["session"] = b
+            if seat:
+                # A seat was bound to the name while this claim was made.
+                return self._seat_refusal(name, seat)
             if not same:
                 self._persist_identities()
         if same:
@@ -2341,6 +2367,27 @@ class Com8:
         threading.Thread(target=self._safe_deliver, args=(name,), daemon=True).start()
         return dict(r, bound={"pid": b["pid"], "sessionId": b.get("sessionId")},
                     moved_from=(prev.get("pid") if prev and not same else None))
+
+    @staticmethod
+    def _seat_refusal(name, seat):
+        return {"ok": False, "held": True, "bound": None,
+                "err": ("%s is bound to a worker's seat (%s): its mail goes to the agent there, so this "
+                        "session may not claim it, pull it or read it. Choose another name; if that worker "
+                        "is gone, release the name (com8 release %s) and claim it again"
+                        % (name, seat, name))}
+
+    def _runs_in_seat(self, pid, seat):
+        """Is process `pid` the process in `seat` (a pane of this daemon's own
+        tmux server), or one of its descendants? False whenever that cannot be
+        measured: a remote seat, no tmux, or an unreadable process table."""
+        if not re.match(r"%[0-9]+\Z", str(seat)):
+            return False
+        try:
+            pane = self._seat_drv()._field(seat, "#{pane_pid}")
+        except Exception:
+            return False
+        chain = _ancestor_pids(pid) if pane.isdigit() else None
+        return bool(chain) and int(pane) in chain
 
     def _workspace_of(self, name):
         with self.mu:
@@ -5611,9 +5658,10 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
             "as": as_name, "merged": merged}
 
 
-def _ancestor_pids():
-    """The pids of this process's parents, nearest first (ps, as `com8 adopt`
-    reads the process table); None when the table cannot be read."""
+def _ancestor_pids(pid=None):
+    """`pid` (default: this process's parent) and its parents, nearest first,
+    from the process table as `com8 adopt` reads it; None when the table cannot
+    be read."""
     try:
         out = subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True,
                              text=True, timeout=5, check=True).stdout
@@ -5624,7 +5672,7 @@ def _ancestor_pids():
         fields = line.split()
         if len(fields) == 2 and all(f.isdigit() for f in fields):
             parent[int(fields[0])] = int(fields[1])
-    chain, pid = [], os.getppid()
+    chain, pid = [], (os.getppid() if pid is None else pid)
     while pid > 1 and pid not in chain and len(chain) < 64:
         chain.append(pid)
         pid = parent.get(pid, 0)
@@ -6092,7 +6140,9 @@ def cli_call(argv):
                 print("%s %s" % (op + ("ed" if op == "claim" else "d"), args[0]))
             return 0
         sys.stderr.write((r.get("err") or "failed") + "\n")
-        return 1
+        # 4: another agent's execution holds the name. The MCP server then
+        # keeps this session from reading or pulling the name's mail.
+        return 4 if r.get("held") else 1
     if op == "describe":
         what = askfor = None
         if "--what" in args:

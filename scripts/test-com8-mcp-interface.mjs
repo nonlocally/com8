@@ -171,6 +171,21 @@ try {
     const answered = () => pushed.some((frame) => frame.message.content.includes("an answer after the cancel"));
     for (let i = 0; i < 100 && !answered(); i++) await pause(100);
     assert(answered(), "the reply to a cancelled ask is pushed to the asker's session");
+    // A name bound to a worker's seat is not this session's: its claim is refused, and the worker's mail is neither
+    // pushed here nor read or pulled through this server.
+    assert((await control({ op: "claim", name: "seated" })).ok);
+    await call("com8_seat_bind", { seat: "%9", name: "seated" });
+    const seated = (await rpc("tools/call", { name: "com8_claim", arguments: { name: "seated" } })).result;
+    assert(seated.isError && seated.content[0].text.includes("bound to a worker's seat (%9)"), seated.content[0].text);
+    await call("com8_send", { target: "seated", from: "alice", message: "for the seated worker" });
+    for (const [tool, args] of [["com8_inbox", { name: "seated" }], ["com8_wait", { name: "seated", unread: true, timeout: 2 }],
+      ["com8_wait", { name: "seated", timeout: 1 }]]) {
+      const closed = (await rpc("tools/call", { name: tool, arguments: args }, 30000)).result;
+      assert(closed.isError && /seated is not yours/.test(closed.content[0].text), `${tool}: ${closed.content[0].text}`);
+    }
+    await pause(2500);
+    assert(!pushed.some((frame) => frame.message.content.includes("for the seated worker")), "a seated worker's mail reached the session");
+    assert.equal(JSON.parse(await call("com8_status")).identities.seated.inbox.undelivered, 1, "the worker's mail is held for the worker");
     const notPulled = (await rpc("tools/call", { name: "com8_wait", arguments: { name: "frank", unread: true, timeout: 2 } }, 30000)).result;
     assert(notPulled.isError && /claimed it/.test(notPulled.content[0].text), "its mail is pushed, so it is not pulled");
   } finally {

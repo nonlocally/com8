@@ -50,7 +50,9 @@ it aside until that conversation returns: in a new conversation or a restarted
 session, claim the name again. A `com8 claim` in a shell, this session's Bash
 tool included, binds nothing. Under Codex or Antigravity nothing is bound; pull
 with `com8_wait` and `unread: true`. A worker's name comes from `com8_spawn`,
-never from your own `com8_claim`.
+never from your own `com8_claim`: a name bound to a worker's seat is refused to
+any session but the agent in that seat, and this session then neither reads nor
+pulls its mail.
 
 ## Complete an agent task
 
