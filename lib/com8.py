@@ -103,20 +103,129 @@ def ensure_dir_0700(d):
         raise RuntimeError("refusing dir %s: mode %o is not 700" % (d, stat.S_IMODE(st.st_mode)))
 
 
+# ---- the device name -----------------------------------------------------------
+#
+# A device name travels: it is the `device` in name@device addresses and reply
+# tokens, the key every peer files its link to this device under, and the
+# `device` of a card. It must not change underneath them, and by default it
+# must not carry a person's name. So it is chosen once and saved:
+#
+#   1. COM8_SELF, when set (an explicit name always wins);
+#   2. the name saved in <state>/device.json at an earlier start;
+#   3. the name an earlier daemon of this state root ran under, from its
+#      routes.json (an upgrade from a release that did not save the name keeps
+#      it, even a DHCP-looking hostname);
+#   4. otherwise the neutral default, default_device_name().
+#
+# The daemon saves the name it runs under at start. `com8.py selfname` only
+# reads, so a setup preview and doctor show the same answer without saving it.
+
+DEVICE_FILE = "device.json"
+_DEVICE_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+
+
+def _machine_identifier():
+    """This machine's own stable identifier, never shown or sent anywhere:
+    macOS's IOPlatformUUID, else systemd/dbus's machine-id. None if neither."""
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.run(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                                 capture_output=True, text=True, timeout=5,
+                                 stdin=subprocess.DEVNULL)
+            m = re.search(r'"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]{36})"', out.stdout or "")
+            if m:
+                return m.group(1).upper()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            with open(path, encoding="ascii", errors="replace") as f:
+                value = f.read().strip()
+            if value:
+                return value
+        except OSError:
+            pass
+    return None
+
+
+def default_device_name(identifier=None, uid=None, platform=None):
+    """The neutral default: "mac-" or "linux-" and six hex digits. It is
+    derived, not drawn at random: a salted hash of the machine's identifier and
+    this account's uid. So every computation gives the same name (a preview
+    shows the name a first start will save), two accounts on one machine get
+    different names, and the name reveals neither the hostname, the account
+    nor the identifier. Without an identifier, the hash takes a node id that
+    may vary; the first start saves whatever it got."""
+    import hashlib
+    identifier = identifier or _machine_identifier() or "node-%012x" % uuid.getnode()
+    uid = os.getuid() if uid is None else uid
+    digest = hashlib.sha256(("com8-device-name-v1\0%s\0%d" % (identifier, uid))
+                            .encode("utf-8")).hexdigest()[:6]
+    platform = platform or sys.platform
+    return "%s-%s" % ({"darwin": "mac", "linux": "linux"}.get(platform, "device"), digest)
+
+
+def _recorded_device(root):
+    """The device name an earlier daemon of this state root reported in its
+    routes.json, or None."""
+    routes = _read_json(os.path.join(root, "routes.json"), None)
+    me = routes.get("self") if isinstance(routes, dict) else None
+    name = me.get("device") if isinstance(me, dict) else None
+    return name if isinstance(name, str) and _DEVICE_RE.match(name) else None
+
+
+def resolve_device(root=None):
+    """The device name and where it came from: (name, source), source one of
+    "explicit", "saved", "recorded", "default". Reads only."""
+    explicit = os.environ.get("COM8_SELF")
+    if explicit:
+        return explicit, "explicit"
+    root = root or state_root()
+    saved = _read_json(os.path.join(root, DEVICE_FILE), None)
+    name = saved.get("device") if isinstance(saved, dict) else None
+    if isinstance(name, str) and _DEVICE_RE.match(name):
+        return name, "saved"
+    recorded = _recorded_device(root)
+    if recorded:
+        return recorded, "recorded"
+    return default_device_name(), "default"
+
+
+def save_device(root, name, source):
+    """Record the name this daemon runs under, so the next start without
+    COM8_SELF keeps it. Never records a name a peer would refuse."""
+    if not _DEVICE_RE.match(name or ""):
+        return False
+    saved = _read_json(os.path.join(root, DEVICE_FILE), None)
+    if isinstance(saved, dict) and saved.get("device") == name:
+        return True
+    _atomic_write(os.path.join(root, DEVICE_FILE),
+                  json.dumps({"device": name, "source": source,
+                              "saved_at": time.time()}, indent=1) + "\n")
+    return True
+
+
 def self_device():
-    n = os.environ.get("COM8_SELF")
-    if n:
-        return n
+    return resolve_device()[0]
+
+
+def self_dial_host(device=None):
+    """The host part a peer should ssh to when nothing better is known (a
+    card's addr, pair's and adopt's reverse leg). This is not the device name:
+    the Tailscale MagicDNS name when Tailscale is up, else the short hostname,
+    as earlier releases used for both. A device name that is not a hostname,
+    such as the neutral default, would never resolve."""
     try:
         out = subprocess.run(["tailscale", "status", "--json"],
-                             capture_output=True, text=True, timeout=5)
+                             capture_output=True, text=True, timeout=5,
+                             stdin=subprocess.DEVNULL)
         dns = (json.loads(out.stdout or "{}").get("Self") or {}).get("DNSName", "")
         if dns:
             return dns.split(".")[0]
     except Exception:
         pass
     import platform
-    return (platform.node().split(".")[0] or "localhost").lower()
+    return (platform.node().split(".")[0] or device or "localhost").lower()
 
 
 def getpass_user():
@@ -306,7 +415,7 @@ class Com8:
         self.root = state_root()
         self.sockdir = sock_dir()
         self.sessdir = sessions_dir()
-        self.device = self_device()
+        self.device, self.device_source = resolve_device(self.root)
         self.pid = os.getpid()
         self.tick_s = float(os.environ.get("COM8_TICK") or 2)
         self.probe_s = float(os.environ.get("COM8_PROBE") or 30)
@@ -2669,7 +2778,9 @@ class Com8:
         key (ssh-keygen -Y over the canonical sig-less bytes), so an acceptor
         can prove the handle inside belongs to the key inside — and pin a
         fingerprint recomputed from that key, never a claimed string."""
-        addr = "%s@%s" % (getpass_user(), self.device)
+        # How a peer dials us is the dial host, not the device name: the name
+        # may be the neutral default, which is no hostname.
+        addr = "%s@%s" % (getpass_user(), self_dial_host(self.device))
         try:
             priv, pub, fp = self._fleet_key()
         except Exception as e:
@@ -3471,7 +3582,8 @@ class Com8:
         with self.mu:
             u = self.user
         return {"ok": True,
-                "self": {"device": self.device, "pid": self.pid,
+                "self": {"device": self.device, "device_source": self.device_source,
+                         "pid": self.pid,
                          "user": ({"handle": u.get("handle"),
                                    "display": u.get("display")} if u else None),
                          "version": COM8_VERSION,
@@ -3806,8 +3918,14 @@ class Com8:
         # main thread may already hold (a handler calling it would deadlock).
         signal.signal(signal.SIGTERM, self._on_signal)
         signal.signal(signal.SIGINT, self._on_signal)
-        self.log("com8 starting: device=%s pid=%d root=%s sockdir=%s"
-                 % (self.device, self.pid, self.root, self.sockdir))
+        self.log("com8 starting: device=%s (%s) pid=%d root=%s sockdir=%s"
+                 % (self.device, self.device_source, self.pid, self.root, self.sockdir))
+        # Saved once the singleton is ours: a daemon that loses the race must
+        # not write, and the next start without COM8_SELF keeps this name.
+        try:
+            save_device(self.root, self.device, self.device_source)
+        except OSError as e:
+            self.log("device name not saved:", e)
         self.user = load_user(self.root)
         if self.user:
             self.log("user: @%s" % self.user.get("handle"))
@@ -4007,7 +4125,9 @@ def _cli_adopt(args):
         return 1
 
     mydev = self_device() or "?"
-    my_addr = "%s@%s" % (getpass_user(), mydev)
+    # The far device dials the hub at its dial host (pair uses the same
+    # default), never at a device name that may not be a hostname.
+    my_addr = "%s@%s" % (getpass_user(), self_dial_host(mydev))
     here_dir = os.path.dirname(os.path.abspath(__file__))
     missing = ha.hub_missing_files(here_dir)
     if missing:
@@ -4591,7 +4711,8 @@ def _cli_pair(args):
     # arrival line MY forward mail lands on. Skipping the far link when
     # reverse ssh failed previously left the forward path acking nothing. The reverse check only decides whether their link gets a
     # usable outbound addr; without one, there->here queues honestly.
-    my_addr = addr_me or ("%s@%s" % (getpass_user(), "localhost" if far_home else mydev))
+    my_addr = addr_me or ("%s@%s" % (getpass_user(),
+                                     "localhost" if far_home else self_dial_host(mydev)))
     if far_home:
         back = "--sock %s" % shlex.quote(os.path.join(state_root(), "in",
                                                       "%s.sock" % fardev))
@@ -6402,13 +6523,19 @@ def cli_retitle(argv):
 
 def main():
     if len(sys.argv) < 2:
-        sys.stderr.write("usage: com8.py {daemon|call|retitle|selfname} ...\n")
+        sys.stderr.write("usage: com8.py {daemon|call|retitle|selfname [--json]} ...\n")
         sys.exit(1)
     mode = sys.argv[1]
     if mode == "daemon":
         Com8().run()
     elif mode == "selfname":
-        print(self_device())
+        # Reads only: a setup preview and doctor show the name a start would
+        # take (or keep) without saving it.
+        name, source = resolve_device()
+        if "--json" in sys.argv[2:]:
+            print(json.dumps({"device": name, "source": source}))
+        else:
+            print(name)
     elif mode == "retitle":
         sys.exit(cli_retitle(sys.argv[2:]))
     elif mode == "call":

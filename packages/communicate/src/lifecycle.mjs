@@ -5,6 +5,7 @@ import path from "node:path";
 import net from "node:net";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { kernelFile } from "./paths.mjs";
 
 export const home = () => process.env.HOME || os.homedir();
 export const dataRoot = () => process.env.COMMUNICATE_DATA || path.join(home(), ".local/share/communicate");
@@ -116,6 +117,28 @@ export function executable(name) {
   }
   return null;
 }
+// One device-name resolver for the installer and the kernel, so `com8 start`
+// and `com8 setup --service` give one machine one name. An explicit COM8_SELF
+// wins; then a name this installation already records (the installed
+// service's COM8_SELF, then the running daemon's); then the kernel's own
+// resolver (its saved name, an earlier daemon's name, or the neutral default),
+// asked read-only, so a preview saves nothing. Never the hostname.
+export const DEVICE_SOURCES = {
+  explicit: "set by COM8_SELF", service: "kept from the installed service", running: "kept from the running daemon",
+  saved: "saved at an earlier start", recorded: "kept from an earlier daemon", default: "new neutral default; set COM8_SELF to choose another" };
+export function resolveDevice({ py, priorEnvironment, incumbent, kernel = kernelFile } = {}) {
+  if (process.env.COM8_SELF) return { device: process.env.COM8_SELF, source: "explicit" };
+  if (priorEnvironment?.COM8_SELF) return { device: priorEnvironment.COM8_SELF, source: "service" };
+  if (incumbent?.self?.device) return { device: incumbent.self.device, source: "running" };
+  const result = spawnSync(py || python(), ["-B", kernel, "selfname", "--json"],
+    { encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"] });
+  let answer = null;
+  try { answer = JSON.parse(result.stdout); } catch {}
+  if (result.status !== 0 || typeof answer?.device !== "string" || !answer.device)
+    throw new Error(`Could not resolve this device's name with ${kernel}: ${(result.stderr || result.error?.message || "no answer").trim()}`);
+  return { device: answer.device, source: answer.source || "default" };
+}
+export const describeDevice = ({ device, source }) => `${device} (${DEVICE_SOURCES[source] || source})`;
 export function python() {
   const candidate = executable(process.env.COM8_PYTHON || "python3");
   if (!candidate || spawnSync(candidate, ["-B", "-c", "import sys; assert sys.version_info >= (3,9)"], { stdio: "ignore", timeout: 10000 }).status !== 0)
@@ -294,7 +317,7 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
   const py = python();
   assertManagedPath(stateRoot());
   const incumbent = dry ? null : await daemonRequest("status", 3000, true);
-  const device = process.env.COM8_SELF || incumbent?.self?.device || os.hostname().split(".")[0].toLowerCase();
+  const device = resolveDevice({ py, priorEnvironment: priorRecord?.environment, incumbent }).device;
   const definition = serviceDefinition(process.platform, py, device, { ...options, environment: priorRecord?.environment });
   assertManagedPath(definition.path);
   const receipt = { label: definition.label, scope: definition.scope, path: definition.path, python: py, environment: definition.environment };

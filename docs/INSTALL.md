@@ -365,6 +365,43 @@ an isolated home gets a scoped service name, so a qualification install can
 never replace your real service. A previous definition under the same name is
 backed up before replacement. Only one daemon owns a state root at a time.
 
+### The device name
+
+The daemon calls this device by one name, and other devices file their links
+and `name@device` addresses under it, so the name must not change. COM8 picks
+it once, in this order, and the same rule serves `com8 start`, `com8 setup
+--service`, the setup preview and `com8 doctor`:
+
+1. `COM8_SELF`, when it is set;
+2. the name an existing installation already uses: the installed service's
+   `COM8_SELF`, the running daemon's name, the name saved in
+   `~/.local/state/communicate/com8/device.json`, or the name an earlier
+   release's daemon last ran under (an upgrade keeps it, even a
+   DHCP-assigned hostname);
+3. on a new installation, a neutral name such as `mac-3f9a2c`.
+
+The daemon saves the name it runs under in `device.json` at start. The neutral
+name is a hash of the machine's hardware or system identifier and your account's
+user ID: the same machine and account always get the same name, two accounts on
+one machine get different names, and the name shows neither the hostname, the
+account name nor the identifier. COM8 no longer defaults to the hostname or the
+Tailscale machine name: both change (a DHCP lease, a rename) and both often
+carry a person's name ("alices-mac-mini"), which would travel to every device
+and hub that addresses this one. To reach this machine over SSH, cards, `pair`
+and `adopt` still use the Tailscale name or the hostname, which a device name
+need not be.
+
+To choose the name yourself, set it where the daemon starts:
+
+```sh
+COM8_SELF=studio com8 start                      # an unmanaged daemon
+COM8_SELF=studio com8 setup --no-clients --service   # the managed service keeps it
+```
+
+`com8 setup --dry-run` and `com8 doctor` show the name and where it came from.
+Renaming a device that is already linked breaks the links other devices filed
+under the old name; pair them again afterwards.
+
 ## Update, roll back, uninstall
 
 If you installed optional profiles, remove their configuration separately with

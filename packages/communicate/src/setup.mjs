@@ -8,7 +8,8 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { copyRuntimeDependencies, hasRuntimeDependencies } from "./runtime-deps.mjs";
 import { home, dataRoot, currentLink, ledgerPath, readJson, writeJson, hash, linkTarget, switchCurrent,
-  withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus } from "./lifecycle.mjs";
+  withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus,
+  resolveDevice, describeDevice } from "./lifecycle.mjs";
 import { communicateCli } from "./paths.mjs";
 import { buildIntegration, removeIntegration } from "./integration.mjs";
 import { readCodexSettings, writeCodexSettings } from "./codex-settings.mjs";
@@ -26,6 +27,11 @@ const PLUGIN_ID = "communicate@communicate";
 const log = (s) => console.log(s);
 const clientExec = (command, args) => spawnSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30000 });
 const hasCodex = () => clientExec("codex", ["--version"]).status === 0;
+// The name this device's daemon runs (or will run) under, from the one shared resolver. Never fatal to a plan.
+const deviceLine = (priorEnvironment) => {
+  try { return describeDevice(resolveDevice({ priorEnvironment })); }
+  catch (error) { return `unknown (${error.message})`; }
+};
 
 function parseFlags(argv) {
   const f = { claude: false, codex: false, antigravity: false, dryRun: false, uninstall: false, purge: false, yes: false, service: false, noClients: false, serviceInherit: [] };
@@ -465,6 +471,7 @@ function showDefaultPlan(f) {
   if (f.codex) log(executable("codex") ? `  - register COM8 with Codex (${codexHome()})` : "  - skip Codex: its CLI is not on PATH");
   if (f.antigravity || saved.clients?.antigravity) log(executable("agy") ? `  - install the COM8 plugin in Antigravity CLI (${antigravityStore()})` : "  - skip Antigravity CLI: agy is not on PATH");
   log(!f.noService && (f.service || saved.service) ? "  - refresh the installed daemon service" : "  - leave the daemon service unchanged");
+  log(`  - this device's COM8 name: ${deviceLine(saved.service?.environment)}`);
   log("Preview without changes: com8 setup --dry-run. Choose clients with --claude, --codex, --antigravity or --no-clients, or run com8 setup in a terminal for guided setup.");
 }
 
@@ -490,6 +497,7 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       if (f.codex) await codexInstall(true, integration);
       if (antigravity) antigravityPlan(integration, saved.clients?.antigravity, { named: f.antigravity, log });
       if (!f.noService && (f.service || saved.service)) await installService(true, undefined, saved.service, { inherit: f.serviceInherit });
+      log(`[dry-run] this device's COM8 name: ${deviceLine(saved.service?.environment)}`);
     }
     return;
   }
@@ -660,6 +668,7 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       log(`current -> ${dest}`);
       log(`CLI: ${path.join(bins, "com8")} (add ${bins} to PATH if needed)`);
       log(serviceChanged ? "durable daemon service installed" : "daemon service unchanged; use com8 start or com8 setup --service when needed");
+      log(`this device's COM8 name: ${deviceLine(next.service?.environment)}`);
       log("done — run the installed com8 doctor; local operation needs no hosted invitation.");
     } catch (error) {
       switchCurrent(previous);
@@ -835,6 +844,10 @@ export async function runDoctor() {
   }
   const daemon = await daemonRequest();
   rows.push(["running daemon", daemon?.ok ? `pid=${daemon.self?.pid} kernel=${daemon.self?.version} release=${daemon.self?.release || "unreported"} state=${daemon.self?.state_root}` : "not running (not started by doctor)"]);
+  const ledgerService = readJson(ledgerPath()).service;
+  rows.push(["device name", daemon?.ok && daemon.self?.device
+    ? describeDevice({ device: daemon.self.device, source: daemon.self.device_source || "running" })
+    : `${deviceLine(ledgerService?.environment)}; the daemon is not running`]);
   if (daemon?.self?.source_file) rows.push(["daemon loaded source", daemon.self.source_file]);
   if (daemon?.self?.source_commit) rows.push(["daemon loaded commit", daemon.self.source_commit]);
   if (daemon?.self?.user?.handle) rows.push(["user claimed", `@${daemon.self.user.handle}`]);
