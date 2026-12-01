@@ -70,8 +70,10 @@ one: a command in a session's Bash tool that passes `--mcp-session` with that
 session's pid binds it, and the daemon's control socket trusts any process of the
 same user, as it does for pulls, reads and releases.
 
-A live Claude Code session that carries the name natively is pushed first, then
-the session the claim bound. A name that another live session already receives is
+A live Claude Code session that carries the name natively is pushed first, ahead
+of any sidecar another program planted under the name whatever their start times
+(the collision rule chooses only among Claude Code sessions), then the session the
+claim bound, and only then a planted sidecar. A name that another live session already receives is
 refused to a second session, exit status 4; it may have the name once the first
 releases it or ends. So is a name another agent is pulling, while its
 `com8 wait --unread` runs (between two pulls the name looks free). A name bound to

@@ -926,13 +926,22 @@ class Com8:
         the name (as 0.7.0 pushed there): a plant never displaces a binding."""
         if smap is None:
             smap = self._scan_sidecars()
-        native = self._choose_session(smap.get(name) or [], measured)
-        if native and self._genuine_session(native):
+        genuine, planted = self._native_split(smap.get(name) or [])
+        native = self._choose_session(genuine, measured)
+        if native:
             return native, "native"
         bound = self._bound_session(name)
         if bound:
             return bound, "bound"
-        return (native, "native") if native else (None, None)
+        plant = self._choose_session(planted, measured)
+        return (plant, "native") if plant else (None, None)
+
+    def _native_split(self, cands):
+        """(sidecars Claude Code wrote, sidecars another program planted) of
+        a name's candidates. A genuine session beats any plant, whatever their
+        start times; the collision rule chooses within each kind only."""
+        genuine = [d for d in cands if self._genuine_session(d)]
+        return genuine, [d for d in cands if not self._genuine_session(d)]
 
     def _session_for(self, name, smap=None, measured=None):
         """Where `name`'s mail is pushed (see `_route`), or None."""
@@ -953,8 +962,9 @@ class Com8:
             # pull is seen: between two pulls the name looks free.
             return ("%s is being pulled by another agent (a com8 wait --unread is running for it), "
                     "which receives its mail" % name)
-        native = native and self._choose_session(self._scan_sidecars().get(name) or [])
-        if native and self._genuine_session(native) and native.get("pid") != b["pid"]:
+        native = native and self._choose_session(
+            self._native_split(self._scan_sidecars().get(name) or [])[0])
+        if native and native.get("pid") != b["pid"]:
             return ("%s is carried natively by another live session (pid %s), "
                     "which receives its mail" % (name, native.get("pid")))
         with self.mu:
@@ -2393,8 +2403,9 @@ class Com8:
         if refusal:
             return {"ok": False, "err": refusal + "; it keeps the name until it releases it or ends",
                     "bound": None, "held": True}
-        plant = self._choose_session(self._scan_sidecars().get(name) or [])
-        if plant and not self._genuine_session(plant):
+        genuine, planted = self._native_split(self._scan_sidecars().get(name) or [])
+        plant = None if genuine else self._choose_session(planted)
+        if plant:
             # Another program planted a sidecar under the name (an older daemon,
             # HOMI, writes `communicate-homi`; a bridge `communicate-peer`).
             # Claimed as 0.7.0 claimed it, plainly, and bound to no session. A
@@ -3771,10 +3782,14 @@ class Com8:
                 }
                 continue
             cands = smap.get(n) or []
-            sess = self._choose_session(cands, measured)
+            # As `_route`: a genuine native session, then the bound one, then a plant.
+            genuine, planted = self._native_split(cands)
+            sess = self._choose_session(genuine, measured)
             bind = binds.get(n)
-            if bind and bind[1] == "live" and not (sess and self._genuine_session(sess)):
-                sess = dict(bind[2], bound=True)   # as `_route`: a plant never displaces it
+            if not sess and bind and bind[1] == "live":
+                sess = dict(bind[2], bound=True)
+            if not sess:
+                sess = self._choose_session(planted, measured)
             if sess and fresh_probe:
                 alive = measured[sess["messagingSocketPath"]] == "live"
                 state, prov = ("live", "probed") if alive else ("stored", "probed")

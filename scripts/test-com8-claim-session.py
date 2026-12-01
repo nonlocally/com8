@@ -489,11 +489,12 @@ class ClaimSessionTest(unittest.TestCase):
         self.send("bob", "for a session")
         self.pushed(genuine, "for a session")
 
-    def plant(self, name, holder):
+    def plant(self, name, holder, started_at=1):
         """A sidecar an older daemon (HOMI) planted under `name`: its own slot file and version, the pid of the
         process standing in for that daemon (`holder`, which keeps what it is pushed), and that one's socket."""
         (self.temp / "sessions" / "3123456.json").write_text(json.dumps({
-            "pid": holder.pid, "sessionId": "planted", "cwd": "-", "startedAt": 1, "version": "communicate-homi",
+            "pid": holder.pid, "sessionId": "planted", "cwd": "-", "startedAt": started_at,
+            "version": "communicate-homi",
             "peerProtocol": 1, "kind": "interactive", "entrypoint": "cli", "messagingSocketPath": str(holder.sock),
             "name": name, "status": "idle"}))
 
@@ -537,6 +538,17 @@ class ClaimSessionTest(unittest.TestCase):
         self.assertIn("predates session binding", result["out"])
         self.assertIn("com8 stop, then com8 start", result["out"])
         self.assertIn("com8_wait and unread: true", result["out"])
+
+    def test_a_natively_named_session_beats_a_newer_sidecar_planted_under_its_name(self):
+        # By the collision rule alone the newer start wins; a sidecar Claude Code wrote beats any plant.
+        native = Session(self, "a", name="alice")
+        self.com8("claim", "alice")
+        homi = Session(self, "homi", record=False)
+        self.plant("alice", homi, started_at=int(time.time() * 1000) + 60000)
+        self.send("alice", "for the session, not the plant")
+        self.pushed(native, "for the session, not the plant")
+        self.never_pushed(homi, "for the session, not the plant", seconds=2)
+        self.assertEqual(self.identity("alice")["route"]["session"]["pid"], native.pid)
 
     def test_spawning_or_seating_a_worker_under_the_name_ends_the_binding(self):
         session = Session(self, "a")
