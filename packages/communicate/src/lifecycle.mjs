@@ -5,6 +5,7 @@ import path from "node:path";
 import net from "node:net";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { kernelFile } from "./paths.mjs";
 
 export const home = () => process.env.HOME || os.homedir();
 export const dataRoot = () => process.env.COMMUNICATE_DATA || path.join(home(), ".local/share/communicate");
@@ -118,6 +119,24 @@ export function executable(name) {
   }
   return null;
 }
+// The device name comes from the kernel's one resolver (lib/com8.py
+// resolve_device), the same order `com8 start` uses: COM8_SELF, the installed
+// service's recorded name (from this ledger), the name saved at an earlier
+// start, the name an earlier daemon ran under, or the neutral default. Asked
+// read-only, so a preview saves nothing. Never the hostname.
+export const DEVICE_SOURCES = {
+  explicit: "set by COM8_SELF", service: "kept from the installed service", running: "reported by the running daemon",
+  saved: "saved at an earlier start", recorded: "kept from an earlier daemon", default: "new neutral default; set COM8_SELF to choose another" };
+export function resolveDevice({ py, kernel = kernelFile } = {}) {
+  const result = spawnSync(py || python(), ["-B", kernel, "selfname", "--json"],
+    { encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"] });
+  let answer = null;
+  try { answer = JSON.parse(result.stdout); } catch {}
+  if (result.status !== 0 || typeof answer?.device !== "string" || !answer.device)
+    throw new Error(`Could not resolve this device's name with ${kernel}: ${(result.stderr || result.error?.message || "no answer").trim()}`);
+  return { device: answer.device, source: answer.source || "default" };
+}
+export const describeDevice = ({ device, source }) => `${device} (${DEVICE_SOURCES[source] || source})`;
 // The service's Python. COM8_PYTHON is an explicit choice and is used as given.
 // Otherwise the first python3 on PATH that no other account could change; a
 // copy another account could change is never chosen silently, so with only
@@ -160,7 +179,7 @@ export function servicePython({ searchPath = pathEntries(), check = untrustedPat
 export const python = (options) => servicePython(options).file;
 const xml = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 const unit = (s) => '"' + String(s).replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%").replaceAll("\n", "\\n") + '"';
-const INHERITABLE = ["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET"];
+const INHERITABLE = ["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET", "COM8_DIAL_HOST"];
 const canonical = (p) => {
   let existing = path.resolve(p), tail = [];
   while (!fs.existsSync(existing)) { tail.unshift(path.basename(existing)); existing = path.dirname(existing); }
@@ -672,7 +691,7 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
   // Who answered, and who the pid file names, while they run: later, either pid could name another process.
   const incumbentDaemon = dry ? null : daemonIdentity(incumbent?.self?.pid);
   const filedDaemon = dry ? null : daemonIdentity(filedPid());
-  const device = process.env.COM8_SELF || incumbent?.self?.device || os.hostname().split(".")[0].toLowerCase();
+  const device = resolveDevice({ py }).device;
   // --service-new-path composes the PATH again instead of replaying the saved one.
   const saved = priorRecord?.environment && options.newPath ? { ...priorRecord.environment, PATH: undefined } : priorRecord?.environment;
   const pathSource = options.inherit?.includes("PATH") ? "inherited" : saved?.PATH !== undefined ? "saved" : "composed";

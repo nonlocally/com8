@@ -21,14 +21,24 @@ COMM_STATE="${COMM_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/communicate}"
 # Claude Code's per-user session sidecar directory and messaging socket dir.
 comm_sessions_dir() { printf '%s\n' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions"; }
 
-# The directory Claude Code keeps its messaging sockets in. When we are running
-# *inside* a Claude session, $CLAUDE_CODE_MESSAGING_SOCKET is authoritative;
-# otherwise fall back to the documented default.
+# The directory our own sockets go in (Codex peers, ask's reply listener, a
+# bridge's forwards). Inside a Claude session, the session's own directory: it
+# exists and is ours, and one directory keeps Claude's delivery receipts.
+# Outside one, exactly the daemon's rule, asked from the kernel itself so the
+# two never drift (lib/com8.py resolve_sock_dir): COM8_SOCK_DIR, the folder an
+# earlier daemon's names live in, a private XDG_RUNTIME_DIR, else
+# ~/.local/run/cc-socks. Never a /tmp/cc-socks it would create or another
+# account owns: the first account to create it blocks every other account.
 comm_socket_dir() {
   if [ -n "${CLAUDE_CODE_MESSAGING_SOCKET:-}" ]; then
     printf '%s\n' "${CLAUDE_CODE_MESSAGING_SOCKET%/*}"
+    return 0
+  fi
+  local dir
+  if dir="$(python3 -B "$COMM_HOME/lib/com8.py" sockdir 2>/dev/null)" && [ -n "$dir" ]; then
+    printf '%s\n' "$dir"
   else
-    printf '%s\n' "${XDG_RUNTIME_DIR:-/tmp}/cc-socks"
+    printf '%s\n' "$HOME/.local/run/cc-socks"
   fi
 }
 
@@ -60,6 +70,8 @@ COMM_SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o
 # a hostile local user could pre-create /tmp/cc-socks and read our sockets.
 comm_ensure_socket_dir() {
   local dir="$1"
+  # A missing parent (~/.local/run) is made private too, as the daemon makes it.
+  [ -d "${dir%/*}" ] || mkdir -p -m 700 "${dir%/*}" 2>/dev/null || true
   mkdir -p "$dir" 2>/dev/null || true
   [ -d "$dir" ] || die "socket dir $dir does not exist and could not be created"
   chmod 700 "$dir" 2>/dev/null || true

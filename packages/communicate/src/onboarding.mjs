@@ -16,7 +16,7 @@ export const INSTALLERS = Object.freeze({
   codex: "https://chatgpt.com/codex/install.sh",
 });
 const NEW_FLAGS = ["--guided", "--install-missing", "--terminal", "--mesh", "--ghostty", "--login-claude", "--login-codex", "--model"];
-const SERVICE_ENV = ["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET"];
+const SERVICE_ENV = ["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET", "COM8_DIAL_HOST"];
 export function shouldGuide(argv, { stdinTTY = process.stdin.isTTY, stdoutTTY = process.stdout.isTTY } = {}) {
   // Help is answered by setup's own usage, whichever flags come with it.
   if (argv.some((a) => a === "-h" || a === "--help")) return false;

@@ -15,3 +15,5 @@ export const communicateCli = isSourceCheckout
   ? path.join(checkout, "bin", "communicate")
   : path.join(pkgDir, "vendor", "bin", "communicate");
 export const com8Cli = path.join(path.dirname(communicateCli), "com8");
+// The durable kernel of this same package: the release being installed, inspected or diagnosed.
+export const kernelFile = path.join(path.dirname(path.dirname(communicateCli)), "lib", "com8.py");

@@ -10,8 +10,9 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { copyRuntimeDependencies, hasRuntimeDependencies } from "./runtime-deps.mjs";
 import { home, dataRoot, currentLink, ledgerPath, readJson, writeJson, hash, linkTarget, switchCurrent,
-  withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus, serviceDomainReport, launchdPreflight, servicePathReport, servicePython } from "./lifecycle.mjs";
-import { communicateCli } from "./paths.mjs";
+  withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus, serviceDomainReport, launchdPreflight, servicePathReport, servicePython,
+  resolveDevice, describeDevice, python } from "./lifecycle.mjs";
+import { communicateCli, kernelFile } from "./paths.mjs";
 import { activeRelease, launcherPackage, compareVersions, quote, readRegular, GUARD_SINCE } from "./runtime-selection.mjs";
 import { buildIntegration, removeIntegration } from "./integration.mjs";
 import { readCodexSettings, writeCodexSettings } from "./codex-settings.mjs";
@@ -32,6 +33,25 @@ const PLUGIN_ID = "communicate@communicate";
 const log = (s) => console.log(s);
 const clientExec = (command, args) => spawnSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30000 });
 const hasCodex = () => clientExec("codex", ["--version"]).status === 0;
+// Where the daemon binds its own sockets (identity plants), from the kernel's resolver. Never fatal to doctor.
+const SOCKET_SOURCES = { explicit: "set by COM8_SOCK_DIR", recorded: "kept where an earlier daemon's identities live",
+  runtime: "this account's XDG_RUNTIME_DIR", "per-user": "this account's own folder" };
+// Names longer than the room left by the folder's path do not fit the platform's socket-path cap.
+const socketRoom = (dir) => (process.platform === "darwin" ? 103 : 107) - Buffer.byteLength(path.join(dir, "com8-")) - ".sock".length;
+const socketLine = (daemon) => {
+  if (daemon?.ok && daemon.self?.sock_dir)
+    return `${daemon.self.sock_dir} (${SOCKET_SOURCES[daemon.self.sock_dir_source] || "reported by the running daemon"}; names up to ${daemon.self.name_room ?? socketRoom(daemon.self.sock_dir)} bytes fit)`;
+  try {
+    const r = spawnSync(python(), ["-B", kernelFile, "sockdir", "--json"], { encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"] });
+    const answer = JSON.parse(r.stdout);
+    return `${answer.sock_dir} (${SOCKET_SOURCES[answer.source] || answer.source}; names up to ${socketRoom(answer.sock_dir)} bytes fit); the daemon is not running`;
+  } catch (error) { return `unknown (${error.message})`; }
+};
+// The name this device's daemon runs (or will run) under, from the one shared resolver. Never fatal to a plan.
+const deviceLine = () => {
+  try { return describeDevice(resolveDevice()); }
+  catch (error) { return `unknown (${error.message})`; }
+};
 
 // -h/--help is answered before any flag is read, so it never changes or inspects anything.
 export const wantsHelp = (argv) => argv.some((a) => a === "-h" || a === "--help");
@@ -95,7 +115,7 @@ function parseFlags(argv, { update = false } = {}) {
     }
     else if (a.startsWith("--service-inherit=")) {
       const name = a.slice("--service-inherit=".length);
-      if (!["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET"].includes(name))
+      if (!["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET", "COM8_DIAL_HOST"].includes(name))
         throw new Error(`unsupported service environment variable: ${name}`);
       f.serviceInherit.push(name);
     }
@@ -608,6 +628,7 @@ function showDefaultPlan(f, configs = {}, { narrated = true } = {}) {
   if (f.codex) client("codex", "Codex", "codex", codexHome());
   if (f.antigravity || saved.clients?.antigravity) log(executable("agy") ? `  - install the COM8 plugin in Antigravity CLI (${antigravityStore()})` : "  - skip Antigravity CLI: agy is not on PATH");
   log(!f.noService && (f.service || saved.service) ? "  - refresh the installed daemon service" : "  - leave the daemon service unchanged");
+  log(`  - this device's COM8 name: ${deviceLine()}`);
   showTools({ all: true });
   log("Preview without changes: com8 setup --dry-run. Choose clients with --claude, --codex, --antigravity or --no-clients, or run com8 setup in a terminal for guided setup.");
 }
@@ -652,6 +673,7 @@ export async function runSetup(argv, { narratePlan = false, update = false, shel
       }
       if (antigravity) antigravityPlan(integration, saved.clients?.antigravity, { named: f.antigravity, log });
       if (!f.noService && (f.service || saved.service)) await installService(true, undefined, saved.service, { inherit: f.serviceInherit, newPath: f.serviceNewPath, serviceDomain: f.serviceDomain });
+      log(`[dry-run] this device's COM8 name: ${deviceLine()}`);
       showTools({ all: true });
       if (refused.length) throw new Error(refusalMessage(refused));
     }
@@ -837,6 +859,7 @@ export async function runSetup(argv, { narratePlan = false, update = false, shel
         if (leftovers) log(`HOMI-era leftovers: ${leftovers} found; com8 doctor lists them with the steps to remove them by hand (COM8 never removes them)`);
       } catch (error) { log(`note: could not inspect com8 on PATH (${error.message}); com8 doctor reports it`); }
       log(serviceChanged ? "durable daemon service installed" : "daemon service unchanged; use com8 start or com8 setup --service when needed");
+      log(`this device's COM8 name: ${deviceLine()}`);
       log("done — run the installed com8 doctor; local operation needs no hosted invitation.");
     } catch (error) {
       switchCurrent(previous);
@@ -1181,6 +1204,15 @@ export async function runDoctor(argv = [], { shellPath } = {}) {
     await check("running daemon", async () => {
       daemon = await daemonRequest();
       const found = [["running daemon", daemon?.ok ? `pid=${daemon.self?.pid} kernel=${daemon.self?.version} release=${daemon.self?.release || "unreported"} state=${daemon.self?.state_root}` : "not running (not started by doctor)"]];
+      found.push(["device name", daemon?.ok && daemon.self?.device
+        ? describeDevice({ device: daemon.self.device, source: daemon.self.device_source || "running" })
+        : `${deviceLine()}; the daemon is not running`]);
+      found.push(["COM8 sockets", socketLine(daemon)]);
+      const parked = Object.entries(daemon?.parked || {});
+      if (parked.length) {
+        found.push(["names not answering", parked.map(([name, entry]) => `${name}: ${entry.err}`).join("; ")]);
+        process.exitCode = 1;
+      }
       if (daemon?.self?.source_file) found.push(["daemon loaded source", daemon.self.source_file]);
       if (daemon?.self?.source_commit) found.push(["daemon loaded commit", daemon.self.source_commit]);
       if (daemon?.self?.user?.handle) found.push(["user claimed", `@${daemon.self.user.handle}`]);

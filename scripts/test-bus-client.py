@@ -145,14 +145,16 @@ class DeviceMetadataTest(unittest.TestCase):
         response = {"ok": True, "token": "device-token", "principal": "stable-device", "device_id": "stable-device",
                     "user": "assigned-owner", "device": "own-machine", "buses": ["general"], "id": "agent-id", "invite": "owner-generated"}
         card = base64.urlsafe_b64encode(json.dumps({"url": conn["url"], "invite": "one-time"}).encode()).decode()
-        with mock.patch("bus.device_metadata", return_value=metadata), \
+        # The label is COM8's device name; the hostname travels only as metadata.
+        with mock.patch.dict(os.environ, {"COM8_SELF": "own-device"}), \
+                mock.patch("bus.device_metadata", return_value=metadata), \
                 mock.patch("bus.config", return_value={"connections": {}}), \
                 mock.patch("bus.save_connection"), mock.patch("bus.connection", return_value=conn), \
                 mock.patch("bus.request", return_value=response) as request:
             result = bus.run(bus.parser().parse_args(["connect", "commbus1." + card]))
             self.assertEqual(result["user"], "assigned-owner")
             self.assertEqual(result["device_id"], "stable-device")
-            self.assertEqual(request.call_args.kwargs, {"invite": "one-time", "device": "own-machine", "device_metadata": metadata})
+            self.assertEqual(request.call_args.kwargs, {"invite": "one-time", "device": "own-device", "device_metadata": metadata})
             bus.run(bus.parser().parse_args(["device", "--name", "new-label"]))
             self.assertEqual(request.call_args.args, (conn, "device"))
             self.assertEqual(request.call_args.kwargs, {"device": "new-label", "device_metadata": metadata})
@@ -172,21 +174,38 @@ class DeviceMetadataTest(unittest.TestCase):
             for field in ("user", "owner", "principal", "device_id"):
                 self.assertNotIn(field, request.call_args.kwargs)
 
-    def test_connect_prefers_self_dns_label_and_preserves_explicit_name(self):
+    def test_connect_labels_a_new_device_with_its_com8_name_and_preserves_explicit_name(self):
+        # Bus members see the label: it is COM8's device name, never the Tailscale name or the hostname. Those
+        # still reach the hub as device metadata, which members do not see.
+        import com8
         status = {"Self": {"HostName": "Owner’s MacBook Air", "DNSName": "owners-mac-air.example.ts.net."},
                   "Peer": {"elsewhere": {"DNSName": "different-device.example.ts.net."}}}
         card = base64.urlsafe_b64encode(json.dumps({"url": "https://fixture.example", "invite": "one-time"}).encode()).decode()
         response = {"ok": True, "token": "fixture-token", "principal": "fixture-device", "buses": ["general"]}
         completed = subprocess.CompletedProcess([], 0, json.dumps(status), "")
-        for options, expected in (([], "owners-mac-air"), (["--device", "My explicit device"], "My explicit device")):
-            with self.subTest(options=options), mock.patch("bus.shutil.which", return_value="/fixture/tailscale"), \
-                    mock.patch("bus.subprocess.run", return_value=completed) as discovery, \
-                    mock.patch("bus.socket.gethostname", return_value="DHCP-POOL-0-0-0-1.EXAMPLE.EDU"), \
-                    mock.patch("bus.config", return_value={"connections": {}}), \
-                    mock.patch("bus.save_connection"), mock.patch("bus.request", return_value=response) as request:
-                bus.run(bus.parser().parse_args(["connect", "commbus1." + card, *options]))
-                self.assertEqual(request.call_args.kwargs["device"], expected)
-                discovery.assert_called_once()
+        with tempfile.TemporaryDirectory(prefix="bus-label-") as temp:
+            env = {"HOME": temp, "COMM_STATE": os.path.join(temp, "state"), "COMMUNICATE_DATA": os.path.join(temp, "data")}
+            neutral = com8.default_device_name(identifier="fixture-machine")
+            for options, extra, expected in (([], {}, neutral),
+                                             (["--device", "My explicit device"], {}, "My explicit device"),
+                                             ([], {"COM8_SELF": "studio"}, "studio")):
+                with self.subTest(options=options, extra=extra), mock.patch.dict(os.environ, {**env, **extra}), \
+                        mock.patch.object(com8, "_machine_identifier", return_value="fixture-machine"), \
+                        mock.patch("bus.shutil.which", return_value="/fixture/tailscale"), \
+                        mock.patch("bus.subprocess.run", return_value=completed) as discovery, \
+                        mock.patch("bus.socket.gethostname", return_value="DHCP-POOL-0-0-0-1.EXAMPLE.EDU"), \
+                        mock.patch("bus.config", return_value={"connections": {}}), \
+                        mock.patch("bus.save_connection"), mock.patch("bus.request", return_value=response) as request:
+                    if "COM8_SELF" not in extra:
+                        os.environ.pop("COM8_SELF", None)
+                    bus.run(bus.parser().parse_args(["connect", "commbus1." + card, *options]))
+                    self.assertEqual(request.call_args.kwargs["device"], expected)
+                    self.assertEqual(request.call_args.kwargs["device_metadata"]["tailscale_dns_name"],
+                                     "owners-mac-air.example.ts.net")
+                    self.assertEqual(request.call_args.kwargs["device_metadata"]["hostname"],
+                                     "DHCP-POOL-0-0-0-1.EXAMPLE.EDU")
+                    discovery.assert_called_once()
+            self.assertEqual(os.listdir(temp), [], "an enrollment wrote COM8 state")
 
 
 class Listener:
@@ -865,7 +884,11 @@ authorityKeyIdentifier = keyid:always
         enrolled = self.cli(env, "connect", self.code(user="peer"))
         self.assertEqual(enrolled["user"], "peer")
         self.assertEqual(enrolled["device_id"], enrolled["principal"])
-        self.assertEqual(enrolled["device"], "device-attribution")
+        # The label members see is COM8's device name; the Tailscale name reaches the hub only as metadata.
+        com8_name = subprocess.run([sys.executable, "-B", str(ROOT / "lib/com8.py"), "selfname"], env=env,
+                                   capture_output=True, text=True, timeout=30, check=True).stdout.strip()
+        self.assertNotEqual(com8_name, "device-attribution")
+        self.assertEqual(enrolled["device"], com8_name)
         self.assertEqual(enrolled["device_metadata"]["tailscale_dns_name"], "device-attribution.fixture.ts.net")
         registered = self.cli(env, "register")
         self.assertEqual(registered["device_id"], enrolled["device_id"])

@@ -170,8 +170,10 @@ the local Tailscale `Self.HostName` and `Self.DNSName` when available. Tailscale
 is optional and its lookup is capped at 1.5 seconds. Peer names, network peer
 lists, Tailscale users, local OS usernames, and credentials are never sent as
 device metadata. These names describe the device; they do not authorize it.
-New enrollment uses the first label of its Tailscale DNS name as its display
-name, falling back to Tailscale's hostname and then the OS hostname. An explicit
+A new enrollment's display name is COM8's device name (as `com8 doctor`
+shows), never the hostname or a Tailscale name; members see it, while the
+metadata above reaches only the hub, its administrators and the device's own
+account. An existing enrollment keeps its display name. An explicit
 `connect --device LABEL` always takes precedence.
 
 To refresh metadata or change this installation's display name:

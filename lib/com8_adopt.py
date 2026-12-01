@@ -343,9 +343,11 @@ def plan(facts, local):
         acts.append({"step": "kernel_refresh"})
         need_restart = True
     if provisioned_rt:
-        # The daemon must resolve the SAME cc-socks dir claude will use —
-        # a daemon without the env delivers into /tmp/cc-socks while claude
-        # listens in ~/.local/run/cc-socks (the split-brain, proven live).
+        # Restart the daemon with the runtime dir. A far kernel before 0.7.1
+        # bound its plants in the shared default and died on a foreign one; a
+        # 0.7.1 kernel reaches sessions through their sidecars in any folder
+        # and already defaults to ~/.local/run/cc-socks, the same path, so the
+        # restart is harmless there and still helps when the refresh failed.
         need_restart = True
     if need_restart:
         # Profiles do not reach a non-interactive daemon start — the same

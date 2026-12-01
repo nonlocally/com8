@@ -33,6 +33,9 @@ State layout ($COM8_STATE = ${COMM_STATE:-~/.local/state/communicate}/com8):
   seen/<device>                        dedup ring of received msg_ids
   routes.json                          materialized routes + measured liveness
 
+Identity sockets live in a per-user directory (see resolve_sock_dir), never a
+newly created shared /tmp/cc-socks; the device name is resolve_device's.
+
 Env: COMM_STATE, COM8_SOCK_DIR, COM8_SESSIONS_DIR, COM8_SELF, COM8_TICK, COM8_PROBE.
 """
 from concurrent.futures import ThreadPoolExecutor
@@ -70,14 +73,72 @@ def state_root():
     return os.path.join(base, "com8")
 
 
+# ---- where COM8 binds its own sockets --------------------------------------------
+#
+# COM8's own sockets are identity plants (<dir>/com8-<name>.sock), proxies and
+# the sockets boxed identities publish. Claude Code's sessions keep their
+# sockets wherever Claude Code puts them (${XDG_RUNTIME_DIR:-/tmp}/cc-socks by
+# default) and are found through their sidecars' messagingSocketPath, so the
+# two need not share a directory: a plant elsewhere is still listed, messaged
+# and answered by its sidecar's path (only Claude Code's delivery receipts,
+# which COM8 does not read, need one directory).
+#
+# The shared /tmp/cc-socks belongs to whichever account creates it first, and
+# a 0700 directory of one account blocks every other account on the machine.
+# So COM8 never creates it, and keeps sockets there only when it is where an
+# earlier daemon's identities already live (so their addresses keep working)
+# and it is this account's own, not group- or world-writable. Otherwise:
+#
+#   1. COM8_SOCK_DIR, when set;
+#   2. the directory an earlier daemon of this state root kept its identities
+#      in (routes.json), if it still exists and is this account's own;
+#   3. $XDG_RUNTIME_DIR/cc-socks, if XDG_RUNTIME_DIR is this account's own;
+#   4. ~/.local/run/cc-socks.
+
+_CLAUDE_ADDRESS_RE = re.compile(r"[A-Za-z0-9%:_/.\-]+\Z")  # what Claude Code accepts after "uds:"
+
+
+def private_dir_ok(d, uid=None):
+    """An existing directory COM8 may keep sockets in without taking it from
+    anyone: a real directory (not a link), owned by this account and writable
+    by nobody else."""
+    try:
+        st = os.lstat(d)
+    except OSError:
+        return False
+    uid = os.getuid() if uid is None else uid
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == uid and not st.st_mode & 0o022
+
+
+def _recorded_sock_dir(root):
+    """The socket directory an earlier daemon of this state root reported in
+    routes.json, when it left identities whose addresses point there."""
+    routes = _read_json(os.path.join(root, "routes.json"), None)
+    me = routes.get("self") if isinstance(routes, dict) else None
+    d = me.get("sock_dir") if isinstance(me, dict) else None
+    if not isinstance(d, str) or not os.path.isabs(d):
+        return None
+    identities = _read_json(os.path.join(root, "identities.json"), None)
+    return d if isinstance(identities, dict) and identities else None
+
+
+def resolve_sock_dir(root=None, uid=None):
+    """Where COM8 binds its own sockets, and why: (dir, source), source one of
+    "explicit", "recorded", "runtime", "per-user". Reads only."""
+    explicit = os.environ.get("COM8_SOCK_DIR")
+    if explicit:
+        return explicit, "explicit"
+    recorded = _recorded_sock_dir(root or state_root())
+    if recorded and private_dir_ok(recorded, uid):
+        return recorded, "recorded"
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isabs(runtime) and private_dir_ok(runtime, uid):
+        return os.path.join(runtime, "cc-socks"), "runtime"
+    return os.path.join(os.path.expanduser("~"), ".local", "run", "cc-socks"), "per-user"
+
+
 def sock_dir():
-    d = os.environ.get("COM8_SOCK_DIR")
-    if d:
-        return d
-    m = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
-    if m:
-        return os.path.dirname(m)
-    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "cc-socks")
+    return resolve_sock_dir()[0]
 
 
 def sessions_dir():
@@ -103,20 +164,173 @@ def ensure_dir_0700(d):
         raise RuntimeError("refusing dir %s: mode %o is not 700" % (d, stat.S_IMODE(st.st_mode)))
 
 
+# ---- the device name -----------------------------------------------------------
+#
+# A device name travels: it is the `device` in name@device addresses and reply
+# tokens, the key every peer files its link to this device under, and the
+# `device` of a card. It must not change underneath them, and by default it
+# must not carry a person's name. So it is chosen once and saved:
+#
+#   1. COM8_SELF, when set (an explicit name always wins);
+#   2. the name the installed managed service pins for this state root (its
+#      COM8_SELF in the installer's ledger, install.json);
+#   3. the name saved in <state>/device.json at an earlier start;
+#   4. the name an earlier daemon of this state root ran under, from its
+#      routes.json (an upgrade from a release that did not save the name keeps
+#      it, even a DHCP-looking hostname; a running daemon writes it every tick);
+#   5. otherwise the neutral default, default_device_name().
+#
+# This is the one order: `com8 start`, the installer (which asks
+# `com8.py selfname --json`), the setup plan and doctor all use it. The daemon
+# saves the name it runs under at start; selfname only reads, so a preview
+# saves nothing.
+
+DEVICE_FILE = "device.json"
+_DEVICE_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+
+
+def _machine_identifier():
+    """This machine's own stable identifier, never shown or sent anywhere:
+    macOS's IOPlatformUUID, else systemd/dbus's machine-id, else a hardware
+    network address. None if there is none (a container without a machine-id,
+    whose address is random)."""
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.run(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                                 capture_output=True, text=True, timeout=5,
+                                 stdin=subprocess.DEVNULL)
+            m = re.search(r'"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]{36})"', out.stdout or "")
+            if m:
+                return m.group(1).upper()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            with open(path, encoding="ascii", errors="replace") as f:
+                value = f.read().strip()
+            if value:
+                return value
+        except OSError:
+            pass
+    node = uuid.getnode()
+    if not (node >> 40) & 1:  # Python sets the multicast bit on an address it made up
+        return "node-%012x" % node
+    return None
+
+
+def default_device_name(identifier=None, uid=None, platform=None, hostname=None):
+    """The neutral default: "mac-" or "linux-" and ten hex digits (40 bits). It
+    is derived, not drawn at random: a salted hash of the machine's identifier
+    and this account's uid. So a computation gives the name a first start will
+    save (a preview, a hub enrollment), two accounts on one machine get
+    different names, and the name reveals neither the hostname, the account nor
+    the identifier. Without any stable identifier, the hostname at that moment
+    stands in for it; the first start saves the result either way. Cloned
+    machines that share an identifier share this name: a link refuses to
+    re-point to another device without confirmation (_do_link)."""
+    import hashlib
+    identifier = identifier or _machine_identifier()
+    if not identifier:
+        import platform as platform_module
+        identifier = "host-" + (hostname or platform_module.node() or "localhost")
+    uid = os.getuid() if uid is None else uid
+    digest = hashlib.sha256(("com8-device-name-v1\0%s\0%d" % (identifier, uid))
+                            .encode("utf-8")).hexdigest()[:10]
+    platform = platform or sys.platform
+    return "%s-%s" % ({"darwin": "mac", "linux": "linux"}.get(platform, "device"), digest)
+
+
+def _recorded_device(root):
+    """The device name an earlier daemon of this state root reported in its
+    routes.json, or None."""
+    routes = _read_json(os.path.join(root, "routes.json"), None)
+    me = routes.get("self") if isinstance(routes, dict) else None
+    name = me.get("device") if isinstance(me, dict) else None
+    return name if isinstance(name, str) and _DEVICE_RE.match(name) else None
+
+
+def _service_device(root):
+    """The name the installed managed service pins (COM8_SELF in the
+    installer's ledger), when that service runs this same state root."""
+    data = os.environ.get("COMMUNICATE_DATA") or os.path.join(
+        os.path.expanduser("~"), ".local", "share", "communicate")
+    ledger = _read_json(os.path.join(data, "install.json"), None)
+    service = ledger.get("service") if isinstance(ledger, dict) else None
+    env = service.get("environment") if isinstance(service, dict) else None
+    if not isinstance(env, dict):
+        return None
+    state = env.get("COMM_STATE") or service.get("state")
+    if (not isinstance(state, str) or not state
+            or os.path.realpath(os.path.join(state, "com8")) != os.path.realpath(root)):
+        return None
+    name = env.get("COM8_SELF")
+    return name.strip() if isinstance(name, str) and name.strip() else None
+
+
+def resolve_device(root=None):
+    """The device name and where it came from: (name, source), source one of
+    "explicit", "service", "saved", "recorded", "default". Reads only."""
+    explicit = os.environ.get("COM8_SELF")
+    if explicit:
+        return explicit, "explicit"
+    root = root or state_root()
+    service = _service_device(root)
+    if service:
+        return service, "service"
+    saved = _read_json(os.path.join(root, DEVICE_FILE), None)
+    name = saved.get("device") if isinstance(saved, dict) else None
+    if isinstance(name, str) and _DEVICE_RE.match(name):
+        return name, "saved"
+    recorded = _recorded_device(root)
+    if recorded:
+        return recorded, "recorded"
+    return default_device_name(), "default"
+
+
+def save_device(root, name, source):
+    """Record the name this daemon runs under, so the next start without
+    COM8_SELF keeps it. Never records a name a peer would refuse."""
+    if not _DEVICE_RE.match(name or ""):
+        return False
+    saved = _read_json(os.path.join(root, DEVICE_FILE), None)
+    if isinstance(saved, dict) and saved.get("device") == name:
+        return True
+    _atomic_write(os.path.join(root, DEVICE_FILE),
+                  json.dumps({"device": name, "source": source,
+                              "saved_at": time.time()}, indent=1) + "\n")
+    return True
+
+
 def self_device():
-    n = os.environ.get("COM8_SELF")
-    if n:
-        return n
+    return resolve_device()[0]
+
+
+_DIAL_HOST_RE = re.compile(r"[A-Za-z0-9_.:%\-]{1,253}\Z")
+
+
+def self_dial_host(device=None):
+    """The host part a peer should ssh to when nothing better is known (a
+    card's addr, pair's and adopt's reverse leg). This is not the device name,
+    which may be the neutral default and never resolve: COM8_DIAL_HOST when
+    set, else the Tailscale MagicDNS name when Tailscale is up, else the short
+    hostname, as earlier releases used for both. pair --addr-me still overrides
+    it for one pairing."""
+    explicit = os.environ.get("COM8_DIAL_HOST")
+    if explicit:
+        if _DIAL_HOST_RE.match(explicit) and not explicit.startswith("-"):
+            return explicit
+        sys.stderr.write("com8: ignoring COM8_DIAL_HOST %r: not a host name\n" % explicit)
     try:
         out = subprocess.run(["tailscale", "status", "--json"],
-                             capture_output=True, text=True, timeout=5)
+                             capture_output=True, text=True, timeout=5,
+                             stdin=subprocess.DEVNULL)
         dns = (json.loads(out.stdout or "{}").get("Self") or {}).get("DNSName", "")
         if dns:
             return dns.split(".")[0]
     except Exception:
         pass
     import platform
-    return (platform.node().split(".")[0] or "localhost").lower()
+    return (platform.node().split(".")[0] or device or "localhost").lower()
 
 
 def getpass_user():
@@ -304,9 +518,9 @@ _FROM_NAME_RE = re.compile(r'<cross-session-message\b[^>]*\bfrom-name="([^"]*)"'
 class Com8:
     def __init__(self):
         self.root = state_root()
-        self.sockdir = sock_dir()
+        self.sockdir, self.sockdir_source = resolve_sock_dir(self.root)
         self.sessdir = sessions_dir()
-        self.device = self_device()
+        self.device, self.device_source = resolve_device(self.root)
         self.pid = os.getpid()
         self.tick_s = float(os.environ.get("COM8_TICK") or 2)
         self.probe_s = float(os.environ.get("COM8_PROBE") or 30)
@@ -338,6 +552,8 @@ class Com8:
         # the durable record (workspace/card/mail) of an identity we merely
         # can't serve this session.
         self._parked_idents = {}
+        self._parked_why = {}    # name -> why a parked identity is not answering
+        self._bind_errs = {}     # name -> the last proxy bind error
         self._parked_links = {}
         self.seen = {}         # name -> set of received msg_ids (dedup)
         self.links = {}        # device -> {"addr", "sock", "created_at"}
@@ -369,6 +585,10 @@ class Com8:
 
     def setup_dirs(self):
         ensure_dir_0700(self.root)
+        if self.sockdir_source == "per-user":
+            # ~/.local/run is this account's runtime folder, as adopt and pair
+            # make it on a shared machine: private from its first moment.
+            os.makedirs(os.path.dirname(self.sockdir), mode=0o700, exist_ok=True)
         ensure_dir_0700(self.sockdir)
         for sub in ("mail", "in", "links", "out", "seen"):
             os.makedirs(self.path(sub), exist_ok=True)
@@ -450,10 +670,10 @@ class Com8:
         if len(path.encode()) > self._SUN_PATH_MAX:
             raise OSError(
                 "socket path too long (%d bytes; this platform caps sun_path at "
-                "%d): %s — shorten the name, or move its parent (COM8_SOCK_DIR "
-                "for identity sockets, COMM_STATE for the state root; e.g. "
-                "/tmp/com8-%d)"
-                % (len(path.encode()), self._SUN_PATH_MAX, path, os.getuid()))
+                "%d): %s — shorten the name, or move its parent to a shorter "
+                "folder of your own (COM8_SOCK_DIR for identity sockets, "
+                "COMM_STATE for the state root; e.g. ~/.c8)"
+                % (len(path.encode()), self._SUN_PATH_MAX, path))
         if os.path.exists(path):
             os.unlink(path)
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -472,8 +692,23 @@ class Com8:
     _NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
     _RESERVED = {"pm", "self", "all", "com8"}
 
-    def identity_sock(self, name):
-        return os.path.join(self.sockdir, "com8-%s.sock" % name)
+    def identity_sock(self, name, short_ok=False):
+        """<sockdir>/com8-<name>.sock. A name that does not fit the platform's
+        socket-path cap there (a name restored after the folder moved, a
+        proxy, mail for a name claimed elsewhere) gets a short stable socket
+        instead when short_ok: c8h-<hash>.sock, never a name's plant. Its
+        sidecar and the reply addresses it sends carry that path, so Claude
+        Code lists, messages and answers the name as usual."""
+        path = os.path.join(self.sockdir, "com8-%s.sock" % name)
+        if short_ok and len(path.encode()) > self._SUN_PATH_MAX:
+            import hashlib
+            path = os.path.join(self.sockdir, "c8h-%s.sock"
+                                % hashlib.sha256(name.encode("utf-8")).hexdigest()[:16])
+        return path
+
+    def name_room(self):
+        """How many bytes of a name fit in <sockdir>/com8-<name>.sock here."""
+        return self._SUN_PATH_MAX - len(os.path.join(self.sockdir, "com8-").encode()) - len(".sock")
 
     def sidecar_path(self, name):
         """Discovery only LISTS sidecars whose filename is pid-shaped (verified
@@ -1089,7 +1324,7 @@ class Com8:
             return {"ok": False, "err": "invalid name %r" % name}
         if not cmd:
             return {"ok": False, "err": "spawn needs a command (--cli or a command)"}
-        r = self._do_claim(name, cwd=cwd, worktree=worktree)
+        r = self._do_claim(name, cwd=cwd, worktree=worktree, short_ok=False)
         if not r.get("ok"):
             return {"ok": False, "err": "claim %s: %s" % (name, r.get("err"))}
         # The agent goes where its RECORDED workspace is. With --worktree the
@@ -1975,11 +2210,25 @@ class Com8:
         self.log("card authored for", name)
         return {"ok": True, "name": name, "card": card}
 
-    def _do_claim(self, name, boxed=False, cwd=None, worktree=False):
+    def _do_claim(self, name, boxed=False, cwd=None, worktree=False, short_ok=True):
+        """short_ok: a name that does not fit this socket folder gets a short
+        socket (identity_sock). Only a person's own claim (the claim op, spawn)
+        passes False: they can choose a shorter name, and are told so."""
         if not self._NAME_RE.match(name or ""):
             return {"ok": False, "err": "invalid name (want [a-z0-9][a-z0-9._-]{0,63})"}
         if name in self._RESERVED:
             return {"ok": False, "err": "'%s' is reserved" % name}
+        if not short_ok and len(name.encode()) > self.name_room():
+            with self.mu:
+                held = name in self.identities
+            if not held:
+                return {"ok": False, "err": (
+                    "name %r is %d bytes, too long for this socket folder: names up to %d bytes "
+                    "fit in %s (this platform caps a socket path at %d bytes). Choose a shorter "
+                    "name, or set COM8_SOCK_DIR to a shorter folder of your own (for example "
+                    "~/.c8) and restart the daemon."
+                    % (name, len(name.encode()), max(self.name_room(), 0), self.sockdir,
+                       self._SUN_PATH_MAX))}
         # Compute the workspace record BEFORE the claim lock: describe() and
         # especially make_worktree() shell out to git, and make_worktree's own
         # timeout is 60s — holding claim_mu (instance-wide) across that would
@@ -2060,7 +2309,7 @@ class Com8:
                 return {"ok": True, "already": True,
                         "workspace_recorded": recorded,
                         "workspace": self._workspace_of(name)}
-            sock = self.identity_sock(name)
+            sock = self.identity_sock(name, short_ok=short_ok)
             if boxed:
                 # A BOXED identity: the socket is published INTO the sockdir by
                 # the container (vsock forwarder, guest-listener/host-connector
@@ -2272,19 +2521,33 @@ class Com8:
             threading.Thread(target=self._identity_server, args=(name, srv),
                              daemon=True).start()
 
+    def _note_short_sock(self, name):
+        with self.mu:
+            sock = (self.identities.get(name) or {}).get("sock") or ""
+        if os.path.basename(sock).startswith("c8h-"):
+            self.log("name", name, "does not fit", self.sockdir, "— answering at the short socket", sock)
+
     def _load_identities(self):
         data = _read_json(self.path("identities.json"), {})
         for name in sorted(data):
             e = data.get(name) or {}
             if e.get("kind") == "proxy" and e.get("home"):
                 if not self._ensure_proxy(name, e["home"]):
-                    self.log("re-proxy failed:", name)
+                    # Kept on file and reported (status, doctor), never dropped.
+                    why = self._bind_errs.pop(name, None) or "could not be restored"
+                    self.log("re-proxy failed (kept, not answering):", name, why)
+                    self._parked_idents[name] = e
+                    self._parked_why[name] = why
+                else:
+                    self._note_short_sock(name)
                 continue
             r = self._do_claim(name, boxed=bool(e.get("boxed")))
             if not r.get("ok"):
-                self.log("re-claim failed:", name, r.get("err"))
+                self.log("re-claim failed (kept, not answering):", name, r.get("err"))
                 self._parked_idents[name] = e   # keep it — never erase on persist
+                self._parked_why[name] = r.get("err") or "could not be restored"
                 continue
+            self._note_short_sock(name)
             with self.mu:
                 if name in self.identities:
                     # claimed_at first: _do_claim above stamped a fresh
@@ -2354,11 +2617,12 @@ class Com8:
                     self.log("proxy cap: not minting", name,
                              "(%d @%s proxies, cap %d)" % (n, qual, cap))
                     return None
-            sock = self.identity_sock(name)
+            sock = self.identity_sock(name, short_ok=True)
             try:
                 srv = self.bind_unix(sock)
             except OSError as e:
                 self.log("proxy bind failed:", name, e)
+                self._bind_errs[name] = str(e)
                 return None
             ent = {"sock": sock, "claimed_at": time.time(), "_srv": srv,
                    "kind": "proxy", "home": device}
@@ -2669,7 +2933,9 @@ class Com8:
         key (ssh-keygen -Y over the canonical sig-less bytes), so an acceptor
         can prove the handle inside belongs to the key inside — and pin a
         fingerprint recomputed from that key, never a claimed string."""
-        addr = "%s@%s" % (getpass_user(), self.device)
+        # How a peer dials us is the dial host, not the device name: the name
+        # may be the neutral default, which is no hostname.
+        addr = "%s@%s" % (getpass_user(), self_dial_host(self.device))
         try:
             priv, pub, fp = self._fleet_key()
         except Exception as e:
@@ -2824,7 +3090,8 @@ class Com8:
 
     def _do_link(self, device, addr=None, sock=None, print_cmd=False,
                  allow_seats=None, fleet=False, remote_in=None,
-                 identity_file=None, key_fp=None, handle=None, card_v=None):
+                 identity_file=None, key_fp=None, handle=None, card_v=None,
+                 repoint=False):
         if not self._DEV_RE.match(device or ""):
             return {"ok": False, "err": "invalid device name"}
         if device == self.device:
@@ -2847,6 +3114,58 @@ class Com8:
             return {"ok": True,
                     "cmd": self._ssh_cmd(device, addr or stored.get("addr") or "<ADDR>",
                                          stored.get("remote_home"))}
+        # A link names ONE device, by name only (a device link has no key; a
+        # fleet link pins its peer's key). Pointing an existing link at another
+        # address or socket may be ANOTHER device that calls itself by the same
+        # name (a cloned machine, two devices left with one name), and mail and
+        # any seat-control grant would follow it silently. A matching key does
+        # not prove the new address: public keys are public, and an unsigned
+        # card can pair a peer's real key with any address. So every move needs
+        # the caller's confirmation (repoint), whatever the key, and a confirmed
+        # move drops the seat grant unless this request grants it again. A link
+        # with no transport yet is filled in.
+        #
+        # A different key is refused even with repoint: the grants made to this
+        # fleet are pinned to the old key (_pin_grant_fp), so a re-keyed link
+        # would refuse all its inbound mail. The one re-key path is the
+        # documented ceremony: `com8 federate revoke NAME` (which clears the pin)
+        # and connecting again.
+        old = (prior.get("addr") or None, prior.get("sock") or None)
+        if not addr and not sock:
+            # A request without a transport changes the link in place (a seat
+            # grant, a key file): it keeps the transport it has. Erasing it
+            # would leave a link that any later address "fills in" unconfirmed.
+            addr, sock = old
+        moved = bool((addr or sock) and any(old) and (addr or None, sock or None) != old)
+        rekeyed = bool(key_fp and prior.get("key_fp") and key_fp != prior.get("key_fp"))
+        # Card and peer values (an address, a card's inbound folder, a key
+        # fingerprint) reach these messages, and the commands in them are meant
+        # to be pasted: every value is shell-quoted, so a hostile card cannot
+        # hide shell syntax in a command a person runs.
+        q = shlex.quote
+        if rekeyed:
+            return {"ok": False, "refused": "rekey",
+                    "err": ("link %s is pinned to key %s; refusing key %s, even with --repoint. "
+                            "If %s really changed its key, run `com8 federate revoke %s` (it "
+                            "removes the link and the old key's pin; grants stay) and connect "
+                            "again with its new card, confirming it out of band."
+                            % (q(device), q(prior.get("key_fp")), q(key_fp), q(device), q(device)))}
+        repointed = moved
+        if repointed and not repoint:
+            new_t = ("--addr %s" % q(addr)) if addr else ("--sock %s" % q(sock))
+            again = (" A card asked for this move: after that command, accept the card again "
+                     "(`com8 connect` or `com8 federate accept`), so the link also takes the "
+                     "card's inbound folder." if kind == "fleet" else "")
+            return {"ok": False, "refused": "repoint",
+                    "err": ("link %s already points at %s; refusing to re-point it to %s. If it "
+                            "is the same device at a new address, confirm with `com8 link %s %s "
+                            "--repoint` (its seat-control grant is reset unless you add "
+                            "--allow-seats).%s If it is another device, give one of them another "
+                            "name (COM8_SELF on that device) first."
+                            % (q(device), q(old[0] or old[1]), q(addr or sock), q(device), new_t,
+                               again))}
+        if repointed and allow_seats is None:
+            prior_grant = False
         if device not in self.link_in:
             srv = self.bind_unix(self.link_in_sock(device))
             self.link_in[device] = srv
@@ -2878,9 +3197,9 @@ class Com8:
                                   "created_at": time.time()}
         self._persist_links()
         self.out_ev.set()
-        self.log("linked %s:" % kind, device, "->", sock or addr or "?",
-                 "(seats %s)" % ("granted" if grant else "denied"))
-        return {"ok": True, "allow_seats": grant, "kind": kind}
+        self.log("%s %s:" % ("re-pointed" if repointed else "linked", kind), device, "->",
+                 sock or addr or "?", "(seats %s)" % ("granted" if grant else "denied"))
+        return {"ok": True, "allow_seats": grant, "kind": kind, "repointed": repointed}
 
     def _do_unlink(self, device):
         with self.mu:
@@ -3471,7 +3790,8 @@ class Com8:
         with self.mu:
             u = self.user
         return {"ok": True,
-                "self": {"device": self.device, "pid": self.pid,
+                "self": {"device": self.device, "device_source": self.device_source,
+                         "pid": self.pid,
                          "user": ({"handle": u.get("handle"),
                                    "display": u.get("display")} if u else None),
                          "version": COM8_VERSION,
@@ -3479,8 +3799,15 @@ class Com8:
                          "release": COM8_RELEASE.get("version"),
                          "source_commit": (COM8_RELEASE.get("source") or {}).get("commit"),
                          "state_root": self.root, "sock_dir": self.sockdir,
+                         "sock_dir_source": self.sockdir_source,
+                         "name_room": self.name_room(),
                          "socks": socks},
                 "identities": idents,
+                # Names kept on file that this daemon could not restore: they
+                # are not answering, and say why (release or rename them).
+                "parked": {n: {"kind": (e or {}).get("kind", "local"),
+                               "err": self._parked_why.get(n) or "could not be restored"}
+                           for n, e in dict(self._parked_idents).items()},
                 "links": links,
                 "ts": time.time()}
 
@@ -3510,7 +3837,8 @@ class Com8:
             return self._do_claim(req.get("name", ""),
                                   boxed=bool(req.get("boxed")),
                                   cwd=req.get("cwd"),
-                                  worktree=bool(req.get("worktree")))
+                                  worktree=bool(req.get("worktree")),
+                                  short_ok=False)
         if op == "release":
             return self._do_release(req.get("name", ""))
         if op == "describe":
@@ -3562,7 +3890,8 @@ class Com8:
                                  identity_file=req.get("identity_file"),
                                  key_fp=req.get("key_fp"),
                                  handle=req.get("handle"),
-                                 card_v=req.get("card_v"))
+                                 card_v=req.get("card_v"),
+                                 repoint=bool(req.get("repoint")))
         if op == "move":
             # The MCP face can't shell out, so the daemon runs the SAME shared
             # orchestration, dispatching its own ops instead of socket calls.
@@ -3808,8 +4137,19 @@ class Com8:
         # main thread may already hold (a handler calling it would deadlock).
         signal.signal(signal.SIGTERM, self._on_signal)
         signal.signal(signal.SIGINT, self._on_signal)
-        self.log("com8 starting: device=%s pid=%d root=%s sockdir=%s"
-                 % (self.device, self.pid, self.root, self.sockdir))
+        self.log("com8 starting: device=%s (%s) pid=%d root=%s sockdir=%s (%s)"
+                 % (self.device, self.device_source, self.pid, self.root, self.sockdir,
+                    self.sockdir_source))
+        if not _CLAUDE_ADDRESS_RE.match(self.sockdir):
+            self.log("warning: Claude Code refuses a reply address with characters other than "
+                     "letters, digits and %:_/.- — sessions may not answer names planted in",
+                     self.sockdir, "; set COM8_SOCK_DIR to a plain path")
+        # Saved once the singleton is ours: a daemon that loses the race must
+        # not write, and the next start without COM8_SELF keeps this name.
+        try:
+            save_device(self.root, self.device, self.device_source)
+        except OSError as e:
+            self.log("device name not saved:", e)
         self.user = load_user(self.root)
         if self.user:
             self.log("user: @%s" % self.user.get("handle"))
@@ -4009,7 +4349,9 @@ def _cli_adopt(args):
         return 1
 
     mydev = self_device() or "?"
-    my_addr = "%s@%s" % (getpass_user(), mydev)
+    # The far device dials the hub at its dial host (pair uses the same
+    # default), never at a device name that may not be a hostname.
+    my_addr = "%s@%s" % (getpass_user(), self_dial_host(mydev))
     here_dir = os.path.dirname(os.path.abspath(__file__))
     missing = ha.hub_missing_files(here_dir)
     if missing:
@@ -4164,7 +4506,7 @@ def _cli_pair(args):
     if not pos:
         sys.stderr.write("usage: communicate com8 pair <user@host> "
                          "[--addr-me user@host] [--no-install] [--no-persist] "
-                         "[--force-handle] [--dry-run]\n")
+                         "[--force-handle] [--repoint] [--dry-run]\n")
         return 1
     addr = pos[0]
     if addr.startswith("-"):
@@ -4183,6 +4525,9 @@ def _cli_pair(args):
     no_install = "--no-install" in args
     no_persist = "--no-persist" in args
     force_handle = "--force-handle" in args
+    # Confirms that an existing link of the same name may move to this address
+    # (the same device, moved); without it a link never re-points (_do_link).
+    repoint = "--repoint" in args
     far_home = os.environ.get("COM8_PAIR_FAR_HOME")
 
     if dry:
@@ -4581,9 +4926,13 @@ def _cli_pair(args):
     if kept:
         print("  [4/7] link here -> there    kept (existed, transport unchanged)")
     else:
-        r = _call(dict({"op": "link", "device": fardev}, **transport))
+        r = _call(dict({"op": "link", "device": fardev, "repoint": repoint}, **transport))
         if not r.get("ok"):
             print("  [4/7] link here -> there    FAILED: %s" % r.get("err"))
+            if r.get("refused") == "repoint":
+                print("        %s calls itself %s, a name already linked here to %s. Re-run "
+                      "pair with --repoint only if it is that same device." %
+                      (addr, fardev, prior.get("addr") or prior.get("sock")))
             return 1
         print("  [4/7] link here -> there    created (%s)"
               % (transport.get("addr") or transport.get("sock")))
@@ -4591,9 +4940,16 @@ def _cli_pair(args):
     # [5/7] link there -> here. The far side must link us REGARDLESS of
     # reverse reachability: linking is what binds its in/<mydev>.sock — the
     # arrival line MY forward mail lands on. Skipping the far link when
-    # reverse ssh failed previously left the forward path acking nothing. The reverse check only decides whether their link gets a
-    # usable outbound addr; without one, there->here queues honestly.
-    my_addr = addr_me or ("%s@%s" % (getpass_user(), "localhost" if far_home else mydev))
+    # reverse ssh failed previously left the forward path acking nothing. The
+    # reverse check only decides whether this run gives their link an address.
+    # Without one, a first pairing leaves their link with no address, and its
+    # mail to us queues. A re-pairing leaves the address their link already
+    # had (a 0.7.1 far kernel changes a link in place when no transport is
+    # given; an older one clears it). That is intended: one failed check from
+    # there proves nothing about an address that may still work, and replacing
+    # an address needs --repoint. A stale one only queues, as no address does.
+    my_addr = addr_me or ("%s@%s" % (getpass_user(),
+                                     "localhost" if far_home else self_dial_host(mydev)))
     if far_home:
         back = "--sock %s" % shlex.quote(os.path.join(state_root(), "in",
                                                       "%s.sock" % fardev))
@@ -4603,7 +4959,8 @@ def _cli_pair(args):
                            % shlex.quote(my_addr), timeout=20)
         reverse_ok = (rc == 0)
         back = ("--addr %s" % shlex.quote(my_addr)) if reverse_ok else ""
-    rc2, out2 = far_cli(("link %s %s" % (shlex.quote(mydev), back)).strip())
+    rc2, out2 = far_cli(("link %s %s%s" % (shlex.quote(mydev), back,
+                                         " --repoint" if repoint else "")).strip())
     if rc2 != 0:
         print("  [5/7] link there -> here    FAILED to create: %s" % out2)
         fail = 1
@@ -5548,6 +5905,11 @@ def _human_status(st):
         out.append("identities:")
         for n, e in sorted(idents.items()):
             out.append("  %-24s %s" % (n, e.get("sock", "")))
+    parked = st.get("parked") or {}
+    if parked:
+        out.append("not answering (kept on file; release or rename them):")
+        for n, e in sorted(parked.items()):
+            out.append("  %-24s %s" % (n, e.get("err", "")))
     return "\n".join(out)
 
 
@@ -6496,6 +6858,8 @@ def cli_call(argv):
             req["allow_seats"] = False
         if "--fleet" in args:
             req["fleet"] = True
+        if "--repoint" in args:
+            req["repoint"] = True
         for flag, key in (("--remote-in", "remote_in"),
                           ("--identity-file", "identity_file"),
                           ("--key-fp", "key_fp")):
@@ -6548,13 +6912,26 @@ def cli_retitle(argv):
 
 def main():
     if len(sys.argv) < 2:
-        sys.stderr.write("usage: com8.py {daemon|call|retitle|selfname} ...\n")
+        sys.stderr.write("usage: com8.py {daemon|call|retitle|selfname [--json]|sockdir [--json]} ...\n")
         sys.exit(1)
     mode = sys.argv[1]
     if mode == "daemon":
         Com8().run()
     elif mode == "selfname":
-        print(self_device())
+        # Reads only: a setup preview and doctor show the name a start would
+        # take (or keep) without saving it.
+        name, source = resolve_device()
+        if "--json" in sys.argv[2:]:
+            print(json.dumps({"device": name, "source": source}))
+        else:
+            print(name)
+    elif mode == "sockdir":
+        # Reads only, like selfname: where a start would bind COM8's sockets.
+        d, source = resolve_sock_dir()
+        if "--json" in sys.argv[2:]:
+            print(json.dumps({"sock_dir": d, "source": source}))
+        else:
+            print(d)
     elif mode == "retitle":
         sys.exit(cli_retitle(sys.argv[2:]))
     elif mode == "call":

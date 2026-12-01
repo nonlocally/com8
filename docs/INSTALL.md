@@ -115,7 +115,7 @@ downloads. `update` remains the explicit release activation command.
 | `--login-claude`, `--login-codex` | Request the selected provider's interactive login separately; skip it if already logged in. Requires a terminal. |
 | `--service` | Also install the per-user daemon service (launchd or systemd `--user`). |
 | `--no-service` | Leave an existing managed service untouched during an update. |
-| `--service-inherit=NAME` | Add an allowed variable to the service environment, such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Repeat for each variable. |
+| `--service-inherit=NAME` | Add an allowed variable to the service environment, such as `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `COM8_DIAL_HOST`. Repeat for each variable. |
 | `--service-new-path` | Compose the service PATH again from where setup finds the programs now, instead of reusing the saved one. Implies `--service`. Refused together with `--service-inherit=PATH`, which copies this shell's PATH instead. |
 | `--service-domain=gui\|user\|auto` | macOS: move the service to that launchd domain, even while it runs, and keep it there on later setups while that domain exists. The domain must exist now. `auto` clears the choice. Implies `--service`. |
 | `--dry-run` | Print the selected setup/dependency plan and change nothing. It runs no client CLI: Claude Code, Codex and Antigravity CLI are looked up on PATH, and their versions are checked when the plan is applied. Use `com8 profile preview` for the exact profile paths and conflicts. |
@@ -508,6 +508,111 @@ service then starts again at your next login, not at boot. On a machine you
 reach over ssh, `loginctl enable-linger` starts your user manager at boot and
 keeps it after you log out (`man loginctl`). Depending on the system's policy,
 an administrator may have to run it for you. COM8 does not change lingering.
+
+### The device name
+
+The daemon calls this device by one name, and other devices file their links
+and `name@device` addresses under it, so the name must not change. COM8 picks
+it once, in this order, and the same rule serves `com8 start`, `com8 setup
+--service`, the setup preview and `com8 doctor`:
+
+1. `COM8_SELF`, when it is set;
+2. the name the installed managed service pins (its `COM8_SELF`, recorded by
+   setup);
+3. the name saved in `~/.local/state/communicate/com8/device.json` at an
+   earlier start;
+4. the name an earlier release's daemon last ran under (an upgrade keeps it,
+   even a DHCP-assigned hostname; a running daemon records its name as it
+   runs);
+5. on a new installation, a neutral name such as `mac-3f9a2c1b7d`.
+
+The daemon saves the name it runs under in `device.json` at start, and keeps it
+from then on. The neutral name is a hash of the machine's hardware or system
+identifier and your account's user ID, so a preview shows the name a first start
+will take, two accounts on one machine get different names, and the name shows
+neither the hostname, the account name nor the identifier. A machine with no
+stable identifier (a container without a machine ID) uses its hostname at that
+moment instead. Cloned machines that share an identifier get the same name; set
+`COM8_SELF` on one of them. A link already filed under a name never moves to
+another address on its own, and that includes a link to another person's fleet
+whatever key a card carries (a public key proves nothing about an address):
+`com8 link NAME --addr ... --repoint` (or `com8 pair ... --repoint`) confirms
+that it is the same device at a new address, and drops the link's seat-control
+grant unless you grant it again with `--allow-seats`. A change made in place,
+such as `com8 link NAME --allow-seats`, keeps the link's address. A link never
+takes another key, even with `--repoint`, because the grants made to that fleet
+are pinned to its key: if a peer really changed its key, run
+`com8 federate revoke NAME` and connect again with its new card.
+
+The name no longer defaults to the hostname or the Tailscale machine name:
+both can change (a DHCP lease, a rename), and both often carry a person's name
+("alices-mac-mini"). The name appears in `name@device` addresses, in the links
+your other devices keep, and in cards you hand to others.
+
+The address other devices dial over SSH is separate from the name, which need
+not be a host name: cards, `pair` and `adopt` use `COM8_DIAL_HOST` when it is
+set, else the Tailscale name, else the hostname. Set it where the daemon
+starts, as for `COM8_SELF`; a managed service keeps it with
+`--service-inherit=COM8_DIAL_HOST`. `pair --addr-me USER@HOST` still sets the
+return address for one pairing.
+
+```sh
+COM8_DIAL_HOST=studio.example.com com8 start
+COM8_DIAL_HOST=studio.example.com com8 setup --no-clients --service --service-inherit=COM8_DIAL_HOST
+```
+
+On a bus hub, two things describe this device:
+
+- its label, which every member of a bus this device publishes on can see.
+  `com8 bus connect` gives a new enrollment the device name above, or the
+  label you choose with `--device NAME`. An enrollment that exists keeps its
+  label; `com8 bus device --name NAME` changes it.
+- its metadata: the hostname, the platform and, when Tailscale is running,
+  the Tailscale machine and DNS names. Every enrollment and `com8 bus device`
+  sends them. The hub and its operator receive and store them; the hub shows
+  them to its administrators and to your own account's devices and browser
+  sessions, never to other members.
+
+To choose the name yourself, set it where the daemon starts. With a managed
+service, set it through setup, because the service's name comes before a saved
+one:
+
+```sh
+COM8_SELF=studio com8 start                      # an unmanaged daemon
+COM8_SELF=studio com8 setup --no-clients --service   # the managed service keeps it
+```
+
+`com8 setup --dry-run` and `com8 doctor` show the name and where it came from.
+Renaming a device that is already linked breaks the links other devices filed
+under the old name; pair them again afterwards.
+
+### Where COM8 keeps its sockets
+
+Each claimed name is a socket (`com8-NAME.sock`) that Claude Code sessions list,
+message and answer through its session file, wherever it lives. COM8 keeps
+these sockets in a folder of your own: `$XDG_RUNTIME_DIR/cc-socks` when that
+runtime folder is yours (as on most Linux logins), otherwise
+`~/.local/run/cc-socks`, created private (mode 700). The native commands'
+own sockets outside a Claude session (`com8 native ask`, Codex peers) use the
+same folder by the same rule. Set `COM8_SOCK_DIR` to choose another.
+
+A socket path is capped at 103 bytes on macOS (107 on Linux), so the folder's
+path decides how long a name can be; `com8 doctor` shows it ("names up to N
+bytes fit"). A new claim of a longer name is refused with that number. A name
+kept from an earlier, shorter folder keeps answering at a short socket
+(`c8h-` and a hash) that its session file and reply addresses carry. A name
+that cannot be restored at all stays on file, and `com8 status` and
+`com8 doctor` list it as not answering, with the reason.
+
+COM8 never creates the shared `/tmp/cc-socks`. On a machine with several
+accounts, that folder belongs to whichever account creates it first, and no
+other account can use it. Claude Code itself puts its sessions' sockets there
+when `XDG_RUNTIME_DIR` is unset; COM8 still reaches those sessions through their
+session files. An upgrade whose names already live in a `/tmp/cc-socks` that
+is yours, private and still there keeps them there, so addresses in earlier
+messages keep working. One that is missing, belongs to another account, or is
+writable by others is never used or changed; the names move to your own
+folder. `com8 doctor` shows the folder in use.
 
 ## Update, roll back, uninstall
 
