@@ -339,3 +339,25 @@ test("com8 setup --service-new-path is accepted and composes a new PATH; without
     assert.equal(f.mutations().length, before, "a dry run changed launchd");
   });
 });
+
+test("moving between domains: setup moves a service only when it is not loaded, and says what changes", async () => {
+  await withFixture({ gui: true, user: true }, async (f) => {
+    const gui = await f.quiet(() => installService());
+    assert.equal(gui.domain, "gui");
+    // The console session ends: gui/<uid> and its job are gone. Doctor says what setup would do.
+    const jobs = f.read(); jobs.domains.gui = false; jobs.jobs = {}; f.write(jobs);
+    assert.match(lifecycle.serviceDomainReport(gui), new RegExp(`^gui/${uid}, not loaded: gui/${uid} does not exist now.*com8 setup --service .*would move it to user/${uid}`));
+    const away = await f.said(() => installService(false, () => {}, gui));
+    assert.equal(away.value.domain, "user");
+    assert.match(away.text, new RegExp(`moved the service from gui/${uid} to user/${uid}.*console login no longer starts it.*com8 setup --service from a console login`));
+    // Later, with a console login and the job not loaded (after a restart), setup puts it back in gui/<uid>.
+    const back = f.read(); back.domains.gui = true; back.jobs = {}; f.write(back);
+    const home = await f.said(() => installService(false, () => {}, away.value));
+    assert.equal(home.value.domain, "gui", "a service that was not loaded stayed in user/<uid> although gui/<uid> exists");
+    assert.match(home.text, new RegExp(`moved the service from user/${uid} to gui/${uid}.*stops at logout`));
+    // A running service stays where it runs, without a word about moving.
+    const stay = await f.said(() => installService(false, () => {}, home.value));
+    assert.equal(stay.value, home.value);
+    assert.doesNotMatch(stay.text, /moved the service/);
+  });
+});

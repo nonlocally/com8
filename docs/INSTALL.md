@@ -412,9 +412,14 @@ launchd holds a user's agents in two domains (`man launchctl`):
   Aqua agent, which launchd loads only at a console login. The key also stops
   a later console login from loading a second copy into `gui/<uid>`.
 
-A service stays in the domain it was installed in while that domain exists.
-Uninstall, rollback and a failed activation find it and remove it in either
-domain. If your account has neither domain, setup stops before it changes
+A running service stays in the domain it runs in. A service that is not loaded
+goes to `gui/<uid>` when that exists, otherwise to `user/<uid>`, and setup says
+when this moves it. Say a `gui/<uid>` service is updated over ssh while you are
+not logged in at the console: it moves to `user/<uid>`, and a console login no
+longer starts it. Run `com8 setup --service` from a console login to move it
+back. `com8 doctor` says beforehand when a `gui/<uid>` service would move.
+Uninstall, rollback and a failed activation find the service and remove it in
+either domain. If your account has neither domain, setup stops before it changes
 anything and says why. Until then, `com8 start` runs the daemon until it is
 stopped or the Mac restarts.
 

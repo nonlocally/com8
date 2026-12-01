@@ -354,10 +354,21 @@ function launchdState(definition) {
   if (!loaded.length) return { active: false, enabled: false, loaded, available };
   return { active: true, enabled: true, path: domains[loaded[0]].path, domain: loaded[0], loaded, available };
 }
-// Where a darwin service is (re)installed: where its record or its loaded job
-// already is while that domain exists, otherwise gui/<uid>, otherwise user/<uid>.
-function launchdDomainFor(status, preferred) {
-  return preferred && status.available.includes(preferred) ? preferred : status.available[0];
+// Where a darwin service is (re)installed: where its job is loaded now, so a
+// running service is never moved; otherwise gui/<uid> when it exists, as
+// earlier releases did, otherwise user/<uid>. setup says when this moves a
+// service from the domain recorded for it (launchdMoveNote).
+function launchdDomainFor(status, loaded) {
+  return loaded && status.available.includes(loaded) ? loaded : status.available[0];
+}
+function launchdMoveNote(from, to) {
+  if (from === to) return null;
+  const moved = `moved the service from ${launchdTarget(from)} to ${launchdTarget(to)}`;
+  return to === "user"
+    ? `${moved}: ${launchdTarget("gui")} does not exist now (no console login for this account). A console login no longer starts it; ` +
+      "run com8 setup --service from a console login to move it back."
+    : `${moved}: it was not loaded and ${launchdTarget("gui")} exists now. It runs while this user is logged in at the console and stops at logout; ` +
+      `to put it back in ${launchdTarget("user")}, run com8 setup --service over ssh while this account has no console login.`;
 }
 const USER_DOMAIN_NOTE = "it does not depend on an ssh session staying open, and launchd restarts it if it exits. Whether macOS loads it again after a restart with no console login is not established";
 // Before setup changes anything: the domain a service would go in, and why, or
@@ -368,7 +379,7 @@ export function launchdPreflight(priorRecord) {
   const domains = Object.fromEntries(LAUNCHD_DOMAINS.map((domain) => [domain, launchdLookup(domain, label)]));
   const available = LAUNCHD_DOMAINS.filter((domain) => domains[domain].available);
   if (!available.length) throw new Error(noLaunchdDomain(domains));
-  const domain = launchdDomainFor({ available }, priorRecord?.domain ?? LAUNCHD_DOMAINS.find((d) => domains[d].loaded));
+  const domain = launchdDomainFor({ available }, LAUNCHD_DOMAINS.find((d) => domains[d].loaded));
   return { domain, note: domains.gui.available ? undefined
     : `no console login for this account (${launchdTarget("gui")}: ${domains.gui.reason}), so the service goes in ${launchdTarget("user")}: ${USER_DOMAIN_NOTE}; com8 doctor shows whether it is loaded` };
 }
@@ -382,6 +393,9 @@ export function serviceDomainReport(record) {
   catch (error) { return `${target}, not verified: ${error.message}`; }
   const elsewhere = status.loaded.length && (status.loaded.length > 1 || status.domain !== recorded);
   const loaded = !status.loaded.length ? "not loaded" : elsewhere ? `loaded in ${status.loaded.map((d) => launchdTarget(d)).join(" and ")}` : "loaded";
+  if (recorded === "gui" && !status.loaded.length && !status.available.includes("gui"))
+    return `${target}, not loaded: ${target} does not exist now (no console login for this account). launchd loads it at this user's next console login; ` +
+      `com8 setup --service run now would move it to ${launchdTarget("user")}, where a console login does not start it`;
   if (recorded === "gui") return `${target}, ${loaded}: launchd loads it when this user logs in at the console and stops it at logout` +
     (status.loaded.length ? "" : "; run com8 setup --service to load it now");
   return `${target}, ${loaded}: ` + (status.loaded.length
@@ -534,7 +548,7 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
   }
   const active = serviceState(definition); // Inspect BEFORE bootout/stop or writes.
   if (process.platform === "darwin") {
-    const domain = launchdDomainFor(active, priorRecord?.domain ?? active.domain);
+    const domain = launchdDomainFor(active, active.domain);
     definition = serviceDefinition(process.platform, py, device, { ...options, environment: saved, domain });
     receipt.domain = launchdTarget(domain);
   }
@@ -583,6 +597,9 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
         console.log(`managed service: ${JSON.stringify(receipt)}`);
         const record = { ...definition, hash: hash(definition.content), original, backup, previousActive: active.active, previousEnabled: active.enabled, previousUnitFileState: active.unitFileState,
           ...(active.domain ? { previousDomain: active.domain } : {}), previousMode: beforeMode, state: stateRoot() };
+        // A record from 0.7.0 or earlier names no domain; those releases used gui/<uid>.
+        const moved = priorRecord && launchdMoveNote(priorRecord.domain || "gui", definition.domain);
+        if (moved) console.log(moved);
         if (definition.domain === "user") console.log(`service domain: ${serviceDomainReport(record)}`);
         for (const line of servicePathNotes(py, definition, pathSource)) console.log(line);
         return record;
