@@ -714,3 +714,8 @@ test("a link through a regular file or into a folder setup cannot read gets the 
     } finally { if (locked) fs.chmodSync(locked, 0o755); }
   }
 });
+
+test("update's help says it keeps the clients this installation registered", () => {
+  const { stdout } = sandbox().run(["update", "--help"]);
+  assert.match(stdout, /update keeps the clients this installation registered/, stdout);
+});

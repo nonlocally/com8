@@ -38,7 +38,8 @@ const HELP = {
   setup: `Usage: com8 setup [options]
        com8 update [options]
 Install or refresh COM8 from this release, make it current, and register clients. update takes the same options.
-  --claude, --codex, --antigravity  register only the named clients (default: Claude Code and Codex)
+  --claude, --codex, --antigravity  register only the named clients. Without them, setup registers Claude Code
+                                    and Codex, and update keeps the clients this installation registered
   --no-clients                      install COM8 without registering a client
   --service | --no-service          install or refresh the per-user daemon service, or leave it as it is
   --service-inherit=NAME            pass NAME from this shell to the service (PATH, COM8_SOCK_DIR,
