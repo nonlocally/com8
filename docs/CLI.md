@@ -76,10 +76,13 @@ of any sidecar another program planted under the name whatever their start times
 claim bound, and only then a planted sidecar. A name that another live session already receives is
 refused to a second session, exit status 4; it may have the name once the first
 releases it or ends. So is a name another agent is pulling, while its
-`com8 wait --unread` runs (between two pulls the name looks free). A pull that runs
-under the claiming session itself (its own MCP server's, or one left in its shell)
-does not refuse its claim: the claim binds, and that pull then ends, as the mail is
-pushed from then on. A name bound to
+`com8 wait --unread` runs (between two pulls the name looks free). The claiming
+session's own pull does not refuse its claim: one its MCP server runs (the
+server's host is that session), or one typed in its shell with only shells and
+command-line wrappers between it and the session. The claim binds, and that pull
+then ends, as the mail is pushed from then on. A pull by another agent the session
+started from its shell (a headless Codex, a script under python or node) still
+refuses the claim. A name bound to
 a worker's seat (by spawn or `seat bind`) belongs to the agent in that seat: its
 own claim from inside the seat is a plain claim, and a claim through any other MCP
 server is refused. After such a refusal that server neither reads nor pulls the

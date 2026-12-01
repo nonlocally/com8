@@ -943,6 +943,25 @@ class Com8:
         genuine = [d for d in cands if self._genuine_session(d)]
         return genuine, [d for d in cands if not self._genuine_session(d)]
 
+    @staticmethod
+    def _own_pull(callers, pid):
+        """Is the pull described by `callers` the session `pid`'s own? An MCP
+        pull (its command was given the server's parent as host) is the
+        session's when that host is the session. A pull typed in a shell is the
+        session's when only shells and command-line wrappers stand between it
+        and the session: an agent the session started from its shell (a
+        headless Codex, a script under python or node) that pulls its own name
+        is another agent. Said, not proved, as anything on the control socket."""
+        if not isinstance(callers, dict):
+            return False
+        if callers.get("host") is not None:
+            return callers["host"] == pid
+        chain = callers.get("chain") or []
+        pids = [p for p, _ in chain]
+        if pid not in pids:
+            return False
+        return all(_shell_command(comm) for _, comm in chain[:pids.index(pid)])
+
     def _session_for(self, name, smap=None, measured=None):
         """Where `name`'s mail is pushed (see `_route`), or None."""
         return self._route(name, smap, measured)[0]
@@ -954,16 +973,16 @@ class Com8:
         at the binding only (no scan of the sessions directory)."""
         with self._pull_mu:
             pulling = (self._pullers.get(name) is not None
-                       and b["pid"] not in (self._pull_callers.get(name) or []))
+                       and not self._own_pull(self._pull_callers.get(name), b["pid"]))
         if pulling:
             # An agent with no socket (Codex, Antigravity) that claimed the name
             # and is pulling its mail is its live receiver. Refused, not made a
             # plain claim: through MCP a plain claim lets the claimant pull as
             # well, and the two would split the name's mail. Only a running
-            # pull is seen: between two pulls the name looks free. A pull that
-            # runs under the claiming session itself (its MCP server's, or one
-            # left running in its shell) is the session's own: the claim binds,
-            # and that pull ends at its next look, as the mail is pushed now.
+            # pull is seen: between two pulls the name looks free. The claiming
+            # session's own pull (see _own_pull) does not refuse it: the claim
+            # binds, and that pull ends at its next look, as the mail is pushed
+            # from then on.
             return ("%s is being pulled by another agent (a com8 wait --unread is running for it), "
                     "which receives its mail" % name)
         native = native and self._choose_session(
@@ -1701,9 +1720,13 @@ class Com8:
                             # _bind_conflict). Said, not proved, as anything
                             # on this socket.
                             callers = req.get("callers")
-                            self._pull_callers[name] = (
-                                [c for c in callers if isinstance(c, int) and not isinstance(c, bool)][:64]
-                                if isinstance(callers, list) else [])
+                            host = req.get("host")
+                            self._pull_callers[name] = {
+                                "chain": [(c[0], str(c[1])) for c in callers
+                                          if isinstance(c, list) and len(c) == 2
+                                          and isinstance(c[0], int) and not isinstance(c[0], bool)][:64]
+                                if isinstance(callers, list) else [],
+                                "host": host if isinstance(host, int) and not isinstance(host, bool) else None}
                             # Whoever was lost has now been replaced: a later
                             # caller must not take the name on that account.
                             self._pull_lost.pop(name, None)
@@ -2413,7 +2436,7 @@ class Com8:
         b, why = self._binding_for_pid(pid)
         if b is None:
             r = self._do_claim(name, cwd=cwd, worktree=worktree)
-            return dict(r, bound=None, unbound=why) if r.get("ok") else r
+            return dict(r, bound=None, unbound=why, arrives=self._arrival(name)) if r.get("ok") else r
         refusal = self._bind_conflict(name, b)
         if refusal:
             return {"ok": False, "err": refusal + "; it keeps the name until it releases it or ends",
@@ -5813,25 +5836,45 @@ def _process_started(pid):
     return _lstart_epoch(out)
 
 
-def _ancestor_pids(pid=None):
-    """`pid` (default: this process's parent) and its parents, nearest first,
-    from the process table as `com8 adopt` reads it; None when the table cannot
-    be read."""
+def _ancestor_chain(pid=None):
+    """[(pid, command name)] for `pid` (default: this process's parent) and its
+    parents, nearest first, from the process table as `com8 adopt` reads it;
+    None when the table cannot be read."""
     try:
-        out = subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True,
+        out = subprocess.run(["ps", "-eo", "pid=,ppid=,comm="], capture_output=True,
                              text=True, timeout=5, check=True).stdout
     except (OSError, subprocess.SubprocessError):
         return None
-    parent = {}
+    parent, comm = {}, {}
     for line in out.splitlines():
-        fields = line.split()
-        if len(fields) == 2 and all(f.isdigit() for f in fields):
+        fields = line.split(None, 2)
+        if len(fields) >= 2 and fields[0].isdigit() and fields[1].isdigit():
             parent[int(fields[0])] = int(fields[1])
-    chain, pid = [], (os.getppid() if pid is None else pid)
-    while pid > 1 and pid not in chain and len(chain) < 64:
-        chain.append(pid)
+            comm[int(fields[0])] = fields[2].strip() if len(fields) > 2 else ""
+    chain, seen, pid = [], set(), (os.getppid() if pid is None else pid)
+    while pid > 1 and pid not in seen and len(chain) < 64:
+        seen.add(pid)
+        chain.append((pid, comm.get(pid, "")))
         pid = parent.get(pid, 0)
     return chain
+
+
+def _ancestor_pids(pid=None):
+    """The pids of `_ancestor_chain`, nearest first; None when the table cannot
+    be read."""
+    chain = _ancestor_chain(pid)
+    return None if chain is None else [p for p, _ in chain]
+
+
+# Programs that may stand between a session and a pull typed in its shell
+# without being another agent: shells and the wrappers a command line uses.
+_SHELL_COMMANDS = frozenset(("sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "csh",
+                             "tcsh", "env", "nohup", "timeout", "setsid", "stdbuf",
+                             "nice", "time"))
+
+
+def _shell_command(comm):
+    return os.path.basename(str(comm or "")).lstrip("-") in _SHELL_COMMANDS
 
 
 def _call(req, timeout=10.0):
@@ -5982,7 +6025,7 @@ def _wait_args(args, pull):
     return names[0], to
 
 
-def _cli_pull(name, to, as_json, ack_on_stdin):
+def _cli_pull(name, to, as_json, ack_on_stdin, host=None):
     """`wait <name> --unread`: print the mail the name has not been given yet,
     and acknowledge it to the daemon only after it has been printed.
 
@@ -6005,10 +6048,13 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
             _say((reply.get("err") or "timeout") + "\n")
         return code
 
-    # The pids this command runs under: a claim by the session that runs this
-    # pull is then not refused as another agent's (_bind_conflict).
+    # What this command runs under, and its MCP server's host when it has one:
+    # a claim by the session whose own pull this is is then not refused as
+    # another agent's (_own_pull).
     req = {"op": "wait", "name": name, "timeout": to, "unread": True,
-           "callers": _ancestor_pids() or []}
+           "callers": [[p, c] for p, c in (_ancestor_chain() or [])]}
+    if host is not None:
+        req["host"] = host
     try:
         with open(os.path.join(state_root(), "control.token")) as f:
             tok = f.read().strip()
@@ -6192,13 +6238,24 @@ def cli_call(argv):
                  "  --unread: exit 2 = no daemon served the pull: none is running, it went away, or it predates\n"
                  "            the pull and must be restarted\n")
         pull = "--unread" in args
+        host = None
+        if pull and "--mcp-session" in args:
+            # Set by com8_wait's pull, to its MCP server's parent (as claim's).
+            i = args.index("--mcp-session")
+            value = args[i + 1] if i + 1 < len(args) else ""
+            args = args[:i] + args[i + 2:]
+            parents = _ancestor_pids()
+            if not value.isdigit() or (parents is not None and int(value) not in parents):
+                sys.stderr.write("--mcp-session needs a parent process of this command\n")
+                return 1
+            host = int(value)
         parsed = _wait_args(args, pull)
         if parsed is None:
             sys.stderr.write(usage)
             return 1
         name, to = parsed
         if pull:
-            return _cli_pull(name, to, "--json" in args, "--ack-on-stdin" in args)
+            return _cli_pull(name, to, "--json" in args, "--ack-on-stdin" in args, host)
         # A plain wait: the daemon takes the timeout as it always has (0 is a
         # minute, a negative one ends at once).
         r = _call({"op": "wait", "name": name, "timeout": to}, timeout=max(to, 0.0) + 15)

@@ -172,6 +172,20 @@ com8.Com8.op = old
 """
 
 
+# Another agent with no socket that a session started from its shell (as a headless Codex): it claims its own name
+# (plainly: it is no Claude Code session) and pulls it, through its own MCP server ("mcp": the server's host is the
+# agent) or from its own command line ("shell"), writing what the pull answered to a file.
+AGENT = r'''
+import os, subprocess, sys
+comm, name, out, how = sys.argv[1:5]
+host = ["--mcp-session", str(os.getpid())]
+subprocess.run([comm, "com8", "claim", name] + host, capture_output=True)
+with open(out, "w") as f:
+    subprocess.run([comm, "com8", "wait", name, "--unread", "--timeout", "30", "--json"] + (host if how == "mcp" else []),
+                   stdout=f, stderr=subprocess.STDOUT)
+'''
+
+
 class Session:
     """One stand-in session process and the file of what it was pushed."""
 
@@ -708,6 +722,51 @@ class ClaimSessionTest(unittest.TestCase):
         self.assertIn("claimed it", json.loads(pulled.read_text())["err"])
         self.send("alice", "pushed now, not pulled")
         self.pushed(session, "pushed now, not pulled")
+
+    def test_a_session_may_claim_a_name_its_own_mcp_pull_holds(self):
+        session = Session(self, "a")
+        self.com8("claim", "alice")
+        pulled = self.temp / "own-mcp-pull.json"
+        session.ask(do="spawn", argv=[COMM, "com8", "wait", "alice", "--unread", "--timeout", "30", "--json",
+                                      "--mcp-session", str(session.pid)], out=str(pulled))
+        time.sleep(1.5)  # the pull its MCP server runs is waiting in the daemon by now
+        result = session.claim_through_mcp("alice")
+        self.assertEqual(result["rc"], 0, result)
+        self.wait_for(lambda: pulled.exists() and pulled.read_text().strip(), "the session's own pull did not end", 20)
+        self.assertIn("claimed it", json.loads(pulled.read_text())["err"])
+
+    def agent_from_the_session_shell(self, how):
+        """A session starts another agent from its shell, which claims and pulls `kid`; then the session claims
+        `kid` through its own MCP server. The agent's pull is another agent's, not the session's own."""
+        session = Session(self, "a")
+        (self.temp / "agent.py").write_text(AGENT)
+        pulled = self.temp / ("agent-pull-%s.json" % how)
+        session.ask(do="spawn", argv=[sys.executable, str(self.temp / "agent.py"), COMM, "kid", str(pulled), how],
+                    out=str(self.temp / "agent.log"))
+        self.wait_for(lambda: "kid" in json.loads(self.com8("status", "--json"))["identities"], "the agent did not claim")
+        time.sleep(1.5)  # its pull is waiting in the daemon by now
+        refused = session.claim_through_mcp("kid")
+        self.assertEqual(refused["rc"], 4, refused)
+        self.assertIn("being pulled by another agent", refused["err"])
+        self.send("kid", "for the agent, not the session")
+        self.wait_for(lambda: pulled.exists() and pulled.read_text().strip(), "the agent's pull did not answer", 20)
+        self.assertEqual([m["text"] for m in json.loads(pulled.read_text())["messages"]],
+                         ["for the agent, not the session"])
+        self.never_pushed(session, "for the agent, not the session", seconds=1)
+
+    def test_an_agent_the_session_started_keeps_the_name_its_mcp_pull_holds(self):
+        self.agent_from_the_session_shell("mcp")
+
+    def test_an_agent_the_session_started_keeps_the_name_its_command_line_pull_holds(self):
+        self.agent_from_the_session_shell("shell")
+
+    def test_a_claim_from_a_host_that_is_no_claude_session_says_how_the_mail_arrives(self):
+        native = Session(self, "a", name="alice")  # a Claude Code session carries the name natively
+        host = Session(self, "codex", record=False)
+        result = host.claim_through_mcp("alice")
+        self.assertEqual(result["rc"], 0, result)
+        self.assertIn("pushed natively to the session that carries the name (pid %d)" % native.pid, result["out"])
+        self.assertNotIn("com8_wait", result["out"])  # a pull of it is refused
 
     def test_a_session_cannot_claim_a_name_another_live_session_carries_natively(self):
         native = Session(self, "a", name="alice")
