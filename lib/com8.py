@@ -3864,6 +3864,40 @@ _PUBKEY_RE = re.compile(
 _IP_RE = re.compile(r"^[0-9a-fA-F:.]{3,45}\Z")  # \Z: `$` would pass a trailing newline
 
 
+def _shown(value, limit=120):
+    """Peer-written text (a card field, a far daemon's error) made safe to
+    print. Never raw bytes: control characters (C0, DEL, C1) and anything
+    else unprintable (bidi and other format characters, odd spaces, line
+    separators) become visible \\xNN / \\uNNNN escapes, a backslash is
+    doubled so nothing can pose as one, a value past `limit` is cut, and an
+    altered value says so. A non-text value shows only its type."""
+    if value is None:
+        return "(none)"
+    if not isinstance(value, str):
+        return "(not text: %s)" % type(value).__name__
+    out, escaped = [], False
+    for c in value[:limit]:
+        if c == "\\":
+            out.append("\\\\")
+        elif c.isprintable():
+            out.append(c)
+        else:
+            escaped = True
+            o = ord(c)
+            out.append("\\x%02x" % o if o < 0x100 else
+                       "\\u%04x" % o if o < 0x10000 else "\\U%08x" % o)
+    text = "".join(out)
+    if len(value) > limit:
+        text += "...(+%d more)" % (len(value) - limit)
+    if escaped:
+        text += " [non-printable characters shown escaped]"
+    return text
+
+
+def _quoted(value):
+    return "'%s'" % _shown(value, limit=300)
+
+
 _SSH_ADDR_CHARS = re.compile(r"[A-Za-z0-9_.@:%+/\[\]-]{1,255}\Z")
 
 
@@ -3892,30 +3926,30 @@ def _ssh_addr_error(addr):
     if not addr:
         return "address is empty"
     if addr.startswith("-"):
-        return "address %r starts with '-'; ssh would read it as an option" % addr
+        return "address %s starts with '-'; ssh would read it as an option" % _quoted(addr)
     if any(c.isspace() for c in addr):
-        return "address %r contains whitespace" % addr
+        return "address %s contains whitespace" % _quoted(addr)
     if any(ord(c) < 32 or 127 <= ord(c) < 160 for c in addr):
-        return "address %r contains a control character" % addr
+        return "address %s contains a control character" % _quoted(addr)
     uri = addr[:6].lower() == "ssh://"
     if uri and "%" in addr:
-        return ("address %r is an ssh:// address with '%%': ssh decodes "
-                "%%-escapes in it, so write the user and host plainly" % addr)
+        return ("address %s is an ssh:// address with '%%': ssh decodes "
+                "%%-escapes in it, so write the user and host plainly" % _quoted(addr))
     rest = addr[6:] if uri else addr
     user, at, host = rest.rpartition("@")
     if at and not user:
-        return "address %r has an empty user name" % addr
+        return "address %s has an empty user name" % _quoted(addr)
     if user.startswith("-"):
-        return ("address %r has a user name that starts with '-'; ssh would "
-                "read it as an option" % addr)
+        return ("address %s has a user name that starts with '-'; ssh would "
+                "read it as an option" % _quoted(addr))
     if not host:
-        return "address %r has no host" % addr
+        return "address %s has no host" % _quoted(addr)
     if host.startswith("-"):
-        return ("address %r has a host that starts with '-'; ssh would read "
-                "it as an option" % addr)
+        return ("address %s has a host that starts with '-'; ssh would read "
+                "it as an option" % _quoted(addr))
     if not _SSH_ADDR_CHARS.match(addr):
-        return ("address %r is not [user@]host: use letters, digits and "
-                ". _ - @ : %% + / [ ] only (at most 255)" % addr)
+        return ("address %s is not [user@]host: use letters, digits and "
+                ". _ - @ : %% + / [ ] only (at most 255)" % _quoted(addr))
     return None
 
 
@@ -4034,7 +4068,7 @@ def _card_fields_error(card, addr="required"):
     if _has_control(idir):
         return "refusing card: its inbound_dir contains a control character"
     if not idir.startswith("/"):
-        return "refusing card: its inbound_dir %r is not an absolute path" % idir
+        return "refusing card: its inbound_dir %s is not an absolute path" % _quoted(idir)
     pub = card.get("pubkey")
     if pub is not None and (not isinstance(pub, str) or not _PUBKEY_RE.match(pub.strip())):
         return "refusing card: its pubkey is not a single well-formed ssh key"
@@ -4934,7 +4968,7 @@ def _cli_connect(args):
     card_user = card.get("user") or card.get("fleet")
     if card_user != handle:
         sys.stderr.write("refusing code: it belongs to @%s, you typed @%s — "
-                         "check with the sender.\n" % (card_user, handle))
+                         "check with the sender.\n" % (_shown(card_user), handle))
         return 1
 
     mine = _call({"op": "card"})
@@ -4952,7 +4986,7 @@ def _cli_connect(args):
         return 1
 
     print("card: @%-12s device %s   signature %s"
-          % (handle, card.get("device"),
+          % (handle, _shown(card.get("device")),
              "VERIFIED (v2)" if v >= 2 else "UNSIGNED (v1, --allow-unsigned)"))
     print("key fingerprint:  %s" % fp)
     if v >= 2:
@@ -4981,7 +5015,7 @@ def _cli_connect(args):
             sys.stderr.write(str(e) + "\n")
             return 1
         print("• authorized_keys: %s (restrict, port-forwarding only%s)"
-              % (st, (", from=" + card["tailscale_ip"])
+              % (st, (", from=" + _shown(card["tailscale_ip"]))
                  if card.get("tailscale_ip") else ""))
 
     remote_in = os.path.join(card["inbound_dir"], my_name + ".sock")  # checked above
@@ -5033,7 +5067,7 @@ def _cli_connect(args):
         if chk.get("transport") == "up" and chk.get("err"):
             # The wire worked; the far daemon answered with a real error —
             # show it instead of mislabeling a measured state as pending.
-            print("• transport up, but the far daemon errored: %s" % chk["err"])
+            print("• transport up, but the far daemon errored: %s" % _shown(chk["err"]))
         else:
             print("• transport pending — expected on first contact: their side "
                   "hasn't linked back yet.\n  Mail you send will queue durably "
@@ -5118,10 +5152,11 @@ def _cli_federate(args):
         # name, as connect binds its handle, so a stranger's valid card cannot
         # be accepted under the name of one of your devices or peers.
         if peer_fleet not in [n for n in (peer.get("fleet"), peer.get("user")) if n]:
-            sys.stderr.write("refusing card: it names itself %r (user %r), not %r — "
+            sys.stderr.write("refusing card: it names itself %s (user %s), not '%s' — "
                              "accept it under its own fleet name, and check with "
                              "the sender.\n"
-                             % (peer.get("fleet"), peer.get("user"), peer_fleet))
+                             % (_quoted(peer.get("fleet")), _quoted(peer.get("user")),
+                                peer_fleet))
             return 1
         if peer.get("fingerprint") and peer["fingerprint"] != real_fp:
             sys.stderr.write("refusing card: its claimed fingerprint does not "
@@ -5139,7 +5174,7 @@ def _cli_federate(args):
             sys.stderr.write(err + "\n")
             return 1
         sys.stderr.write("peer fleet=%s device=%s fingerprint=%s signature %s\n"
-                         % (peer.get("fleet"), peer.get("device"), real_fp,
+                         % (_shown(peer.get("fleet")), _shown(peer.get("device")), real_fp,
                             "VERIFIED (v2)" if v >= 2
                             else "UNSIGNED (v1, --allow-unsigned)"))
         if v >= 2:

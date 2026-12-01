@@ -374,6 +374,67 @@ class AcceptPetnameGuards(CardFixture):
         self.assertEqual(keys.count("com8-fleet:carol"), 1)
 
 
+class CardFieldsAreShownSafely(CardFixture):
+    """Every card field the two verbs print goes through one sanitizer: no
+    raw control byte (C0, DEL, C1) and no line break from a card ever
+    reaches the screen, and altered text is marked."""
+
+    ESC_DEVICE = "\x1b[2J\x1b[31mevil\nFAKE: signature VERIFIED (v2)\x9b31m\x7f"
+    ESC_NAME = "\x1b]0;owned\x07\nFAKE: fingerprint SHA256:trustme"
+
+    def assertNoRawControls(self, out):
+        lines = out.split("\n")
+        for line in lines:
+            for c in line:
+                self.assertFalse(ord(c) < 32 or 127 <= ord(c) < 160,
+                                 "raw control %r reached the screen: %r" % (c, out))
+            self.assertFalse(line.startswith("FAKE:"), "a card broke the line: %r" % out)
+        self.assertIn("[non-printable characters shown escaped]", out)
+        self.assertIn("\\x1b", out)
+
+    def test_accept_shows_card_fields_escaped(self):
+        # Without --yes: everything is printed, nothing is written.
+        card = signed_card(fleet="show-a", user="show-a", device=self.ESC_DEVICE)
+        rc, out, keys, record = self.run_verb(
+            "show-a", [com8._cli_federate, "accept", "show-a", "--card",
+                       com8._encode_card(card)])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("re-run with --yes", out)
+        self.assertNoRawControls(out)
+        self.assertEqual((keys, record), ("", None))
+
+    def test_accept_refusal_shows_the_cards_names_escaped(self):
+        card = signed_card(fleet=self.ESC_NAME, user=self.ESC_NAME)
+        rc, out, keys, record = self.accept("show-b", card)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("names itself", out)
+        self.assertNoRawControls(out)
+
+    def test_connect_shows_card_fields_escaped(self):
+        card = signed_card(fleet="show-c", user="show-c", device=self.ESC_DEVICE)
+        rc, out, keys, record = self.run_verb(
+            "show-c", [com8._cli_connect, "@show-c", "--code",
+                       "com8v1." + com8._encode_card(card)])
+        self.assertEqual(rc, 1, out)  # no tty and no --yes: printed, then stops
+        self.assertNoRawControls(out)
+        self.assertEqual((keys, record), ("", None))
+
+    def test_connect_refusal_shows_the_cards_name_escaped(self):
+        card = signed_card(fleet="x", user=self.ESC_NAME)
+        rc, out, keys, record = self.connect("show-d", card)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("it belongs to", out)
+        self.assertNoRawControls(out)
+
+    def test_an_address_refusal_shows_the_address_escaped(self):
+        card = signed_card(fleet="show-e", user="show-e", addr="me@\x1b[31mhost\nFAKE: ok")
+        for verb in (self.accept, self.connect):
+            rc, out, keys, record = verb("show-e", card)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("refusing card: address", out)
+            self.assertNoRawControls(out)
+
+
 def tearDownModule():
     shutil.rmtree(str(T), ignore_errors=True)
 
