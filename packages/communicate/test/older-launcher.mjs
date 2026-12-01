@@ -54,8 +54,8 @@ function fixture() {
     XDG_CONFIG_HOME: path.join(home, ".config"), CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex"),
     COM8_SOCK_DIR: path.join(home, "sockets"), PATH: [tools, "/usr/bin", "/bin"].join(path.delimiter) });
   const data = env.COMMUNICATE_DATA;
-  const run = (file, args, ok = true, extra = {}) => {
-    const r = spawnSync(process.execPath, [file, ...args], { env: { ...env, ...extra }, encoding: "utf8", timeout: 60000 });
+  const run = (file, args, ok = true, extra = {}, timeout = 60000) => {
+    const r = spawnSync(process.execPath, [file, ...args], { env: { ...env, ...extra }, encoding: "utf8", timeout });
     assert.equal(r.status === 0, ok, `${path.basename(file)} ${args.join(" ")} exited ${r.status}:\n${r.stdout}\n${r.stderr}`);
     return r;
   };
@@ -192,19 +192,78 @@ const cases = {
     const f = fixture();
     f.install();
     const s = shadowedHome(f), before = s.snapshot();
+    // A HOMI link in COM8's own bin that a 0.5 setup recorded in the ledger: uninstall removes it too.
+    const recorded = path.join(f.data, "bin/homi"), record = JSON.parse(f.ledger());
+    fs.symlinkSync("../current/src/homi.mjs", recorded);
+    record.links[recorded] = "../current/src/homi.mjs";
+    fs.writeFileSync(path.join(f.data, "install.json"), JSON.stringify(record));
     const r = f.run(f.launcher("com8"), ["doctor"], true, { PATH: [tools, "/usr/bin", "/bin"].join(path.delimiter) });
     const commands = rows(r.stdout, "HOMI command").join("\n");
+    assert(commands.includes(`${recorded} -> ../current/src/homi.mjs (broken); com8 uninstall removes it, or remove it by hand: rm ${quote(recorded)}`), r.stdout);
     assert(commands.includes(`${path.join(s.local, "homi")} -> ../lib/node_modules/@aadarwal/homi/dist/cli.js (broken); remove it by hand when unused: rm ${quote(path.join(s.local, "homi"))}`), r.stdout);
     assert(commands.includes(`${path.join(s.local, "communicate")}; remove it by hand when unused: rm ${quote(path.join(s.local, "communicate"))}`), r.stdout);
     const [service] = rows(r.stdout, "HOMI service");
     assert(service?.startsWith(`${s.unit} starts the HOMI daemon at login; remove it by hand: `), r.stdout);
-    assert(service.includes(process.platform === "darwin" ? "launchctl bootout gui/$(id -u)/com.communicate.homi" : "systemctl --user disable --now communicate-homi.service"), service);
+    assert(service.includes(process.platform === "darwin" ? 'launchctl bootout "gui/$(id -u)/"com.communicate.homi;' : "systemctl --user disable --now communicate-homi.service;"), service);
     assert(rows(r.stdout, "HOMI state")[0]?.startsWith(`${path.join(f.env.COMM_STATE, "homi")} holds HOMI identities and saved messages`), r.stdout);
     assert(rows(r.stdout, "HOMI payload")[0]?.startsWith(path.join(f.home, ".local/share/homi")), r.stdout);
     // With ~/.local/bin first on PATH, the HOMI shim is the communicate that runs, and doctor says so.
     const first = f.run(f.launcher("com8"), ["doctor"], true, { PATH: s.PATH });
     assert(rows(first.stdout, "HOMI command").some((row) => row.includes("communicate, the first communicate on PATH")), first.stdout);
     assert.deepEqual(s.snapshot(), before, "doctor changed a HOMI-era leftover");
+  },
+  "the printed HOMI service removal commands quote the label and the unit name"() {
+    const f = fixture();
+    f.install();
+    const s = shadowedHome(f), name = process.platform === "darwin" ? "com.communicate.homi.$(touch pasted).plist" : "communicate-homi-$(touch pasted).service";
+    fs.writeFileSync(path.join(path.dirname(s.unit), name), "\n");
+    const r = f.run(f.launcher("com8"), ["doctor"], true, { PATH: s.PATH });
+    const step = rows(r.stdout, "HOMI service").find((row) => row.includes("pasted")) || "";
+    assert(step.includes(process.platform === "darwin" ? `launchctl bootout "gui/$(id -u)/"'com.communicate.homi.$(touch pasted)';`
+      : `systemctl --user disable --now 'communicate-homi-$(touch pasted).service';`), r.stdout);
+  },
+  "a directory named com8 on PATH is not taken for a launcher"() {
+    const f = fixture();
+    f.install();
+    const s = shadowedHome(f), folder = path.join(f.home, "folder bin");
+    // A shell skips a directory; so must doctor, here ahead of the keg (a clone in a PATH directory, or "." on PATH).
+    fs.mkdirSync(path.join(folder, "com8"), { recursive: true, mode: 0o755 });
+    const r = f.run(f.launcher("com8"), ["doctor"], true, { PATH: [folder, s.PATH].join(path.delimiter) });
+    assert.match(rows(r.stdout, "com8 on PATH")[0] || "", /brew\/bin\/com8 -> /, r.stdout);
+    assert(!r.stdout.includes(path.join(folder, "com8")), r.stdout);
+  },
+  "a FIFO where a launcher, a package file or a HOMI service is expected is never opened"() {
+    const f = fixture();
+    f.install();
+    const s = shadowedHome(f);
+    const mkfifo = (file) => { const r = spawnSync("mkfifo", [file], { encoding: "utf8" }); assert.equal(r.status, 0, r.stderr); fs.chmodSync(file, 0o755); };
+    // FIFOs named com8 ahead of the keg, one of them in ~/.local/bin, which doctor also scans for HOMI shims.
+    const pipes = path.join(f.home, "pipe bin");
+    fs.mkdirSync(pipes);
+    mkfifo(path.join(pipes, "com8"));
+    mkfifo(path.join(s.local, "com8"));
+    // A launcher whose package.json is a FIFO, and a HOMI login service that is a FIFO.
+    const piped = path.join(f.home, "piped package");
+    fs.mkdirSync(path.join(piped, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(piped, "bin/communicate"), "#!/bin/sh\n", { mode: 0o755 });
+    mkfifo(path.join(piped, "package.json"));
+    const unit = path.join(path.dirname(s.unit), process.platform === "darwin" ? "com.communicate.homi.piped.plist" : "communicate-homi-piped.service");
+    mkfifo(unit);
+    const r = f.run(f.launcher("com8"), ["doctor"], true, { PATH: [pipes, path.join(piped, "bin"), s.PATH].join(path.delimiter) }, 20000);
+    assert.match(rows(r.stdout, "com8 on PATH")[0] || "", /brew\/bin\/com8 -> /, r.stdout);
+    assert.match(rows(r.stdout, "communicate on PATH release")[0] || "", /piped package\/bin\/communicate is not the active release's launcher; no COM8 package files are beside it$/, r.stdout);
+    assert(!rows(r.stdout, "HOMI command").some((row) => /(pipe bin|\.local\/bin)\/com8/.test(row)), r.stdout);
+    assert.equal(rows(r.stdout, "HOMI service").find((row) => row.startsWith(unit)), `${unit}; remove it by hand: ` + (process.platform === "darwin"
+      ? `launchctl bootout "gui/$(id -u)/"com.communicate.homi.piped; rm ${quote(unit)}` : `systemctl --user disable --now communicate-homi-piped.service; rm ${quote(unit)}; systemctl --user daemon-reload`), r.stdout);
+    // The end of setup reads the same places.
+    f.run(path.join(newer, "src/com8.mjs"), ["update", "--no-clients", "--no-service"], true, { PATH: [pipes, path.join(piped, "bin"), s.PATH].join(path.delimiter) }, 20000);
+  },
+  "a refusal when the active release has no entry names this launcher by its full path"() {
+    const f = fixture(), { newerRelease } = f.install();
+    fs.rmSync(path.join(newerRelease, "src/com8.mjs"));
+    const r = f.run(path.join(older, "src/com8.mjs"), ["rollback"], false);
+    assert(r.stderr.includes(`${quote(path.join(fs.realpathSync(older), "src/com8.mjs"))} setup --allow-downgrade`), r.stderr);
+    assert(!r.stderr.includes("with com8 setup"), r.stderr);
   },
   "setup names an older com8 first on PATH and the HOMI-era leftovers"() {
     const f = fixture();

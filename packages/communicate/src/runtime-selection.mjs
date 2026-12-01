@@ -54,6 +54,15 @@ export function compareVersions(a, b) {
 }
 
 const LAUNCHERS = { "com8.mjs": "com8", "cli.mjs": "communicate" };
+// The first release whose launchers refuse to install themselves over a newer active release.
+export const GUARD_SINCE = "0.7.1";
+
+// Reads a file only when it is a regular file. Something else found where a
+// package file is expected, such as a FIFO or a device, could block a read.
+export function readRegular(file) {
+  if (!fs.statSync(file).isFile()) throw new Error(`not a regular file: ${file}`);
+  return fs.readFileSync(file, "utf8");
+}
 
 // The release `current` points at, read from its own files: its directory,
 // version, and the launcher that runs it (the per-user link when that still
@@ -63,7 +72,7 @@ export function activeRelease(entry = "com8.mjs") {
   let dir, version;
   try {
     dir = fs.realpathSync(path.join(data, "current"));
-    version = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")).version;
+    version = JSON.parse(readRegular(path.join(dir, "package.json"))).version;
   } catch { return null; }
   if (typeof version !== "string") return null;
   const own = path.join(dir, "src", entry), link = path.join(data, "bin", LAUNCHERS[entry] || "com8");
@@ -83,7 +92,7 @@ export function launcherPackage(file) {
   const up = path.dirname(path.dirname(real));
   for (const dir of [up, path.join(up, "libexec"), path.dirname(up), path.join(up, "packages", "communicate")]) {
     try {
-      const meta = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
+      const meta = JSON.parse(readRegular(path.join(dir, "package.json")));
       if (["@aadarwal/communicate", "@aadarwal/com8"].includes(meta.name) && typeof meta.version === "string")
         return { dir: fs.realpathSync(dir), version: meta.version, real };
     } catch {}
@@ -129,13 +138,27 @@ export function versionReport(entry, label, describe) {
   }
   const caller = active && invokingPackage(own);
   if (!caller) return { line: describe(own) };
-  const unguarded = compareVersions(caller.version, active.version) === -1 && compareVersions(caller.version, "0.7.1") === -1;
+  const unguarded = compareVersions(caller.version, active.version) === -1 && compareVersions(caller.version, GUARD_SINCE) === -1;
   return { line: `${describe(own)} (active) - this launcher is ${label} ${caller.version ?? "(version unknown)"} at ${caller.dir}`,
     note: unguarded ? `this launcher's setup, update, uninstall, rollback and doctor run its own ${caller.version} code and can put it back over ${active.version}; ` +
       `run them by the full path of the active release's launcher: ${quote(active.launcher)}` : null };
 }
 
 export const quote = (s) => /^[A-Za-z0-9_\/.,:=@%+-]+$/.test(s) ? s : `'${String(s).replaceAll("'", "'\\''")}'`;
+
+// This package's own launcher by its full path, for a message that tells the user
+// to run it: `com8` on PATH may well be another copy. An archive's or keg's bin/,
+// else the executable entry, else node with the entry.
+function ownLauncher(entry) {
+  const root = path.resolve(pkgDir), name = LAUNCHERS[entry] || "com8";
+  const candidates = [path.join(root, "bin", name), path.join(root, "src", entry)];
+  // Homebrew's wrapper beside libexec/ also puts the formula's node on PATH.
+  if (path.basename(root) === "libexec") candidates.unshift(path.join(path.dirname(root), "bin", name));
+  for (const file of candidates) {
+    try { fs.accessSync(file, fs.constants.X_OK); if (fs.statSync(file).isFile()) return quote(file); } catch {}
+  }
+  return `${quote(process.execPath)} ${quote(path.join(root, "src", entry))}`;
+}
 
 // Lifecycle commands run this package's own code, as before, with one exception:
 // a package older than the active release never acts on that release. setup and
@@ -160,7 +183,7 @@ export function lifecycleArgs(entry, command, args) {
     ].join("\n"));
   }
   if (!fs.existsSync(active.entry))
-    throw new Error(`the active release COM8 ${active.version} at ${active.dir} has no ${entry}; this older ${name} ${packageVersion} will not ${command} it. Reinstall the active release, or install this one over it with ${name} setup --allow-downgrade.`);
+    throw new Error(`the active release COM8 ${active.version} at ${active.dir} has no ${entry}; this older ${name} ${packageVersion} will not ${command} it. Reinstall the active release, or install this one over it with ${ownLauncher(entry)} setup --allow-downgrade.`);
   console.error(`${name}: this launcher is COM8 ${packageVersion}; the active release COM8 ${active.version} runs ${command} instead: ${quote(active.launcher)}`);
   const result = spawnSync(process.execPath, [active.entry, command, ...own], { stdio: "inherit" });
   if (result.error) throw result.error;
