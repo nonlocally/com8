@@ -1507,8 +1507,13 @@ def run_command(args):
             raise BusError("invitation uses a moved hub origin; ask for an invitation from the current hub origin")
         existing = cfg["connections"].get(url, {"url": url})
         metadata = device_metadata()
-        dns_label = metadata.get("tailscale_dns_name", "").split(".", 1)[0]
-        inferred_name = dns_label or metadata.get("tailscale_hostname") or metadata.get("hostname")
+        # Bus members see this label, so a new enrollment takes COM8's device name (com8.py selfname), never the
+        # hostname or Tailscale name; those stay in the metadata above. The hub keeps an existing device's label.
+        try:
+            import com8
+            inferred_name = com8.resolve_device()[0]
+        except Exception:
+            inferred_name = None
         device_name = args.device if args.device is not None else device_text(inferred_name, 128) or "device"
         try:
             result = request(existing, "redeem", invite=invite, device=device_name, device_metadata=metadata)

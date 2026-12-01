@@ -393,12 +393,26 @@ moment instead. Cloned machines that share an identifier get the same name; set
 another address or key on its own: `com8 link NAME --addr ... --repoint` (or
 `com8 pair ... --repoint`) confirms that it is the same device at a new
 address, and drops the link's seat-control grant unless you grant it again with
-`--allow-seats`. COM8 no longer defaults to the hostname or the
-Tailscale machine name: both change (a DHCP lease, a rename) and both often
-carry a person's name ("alices-mac-mini"), which would travel to every device
-and hub that addresses this one. To reach this machine over SSH, cards, `pair`
-and `adopt` still use the Tailscale name or the hostname, which a device name
-need not be.
+`--allow-seats`.
+
+The name no longer defaults to the hostname or the Tailscale machine name:
+both can change (a DHCP lease, a rename), and both often carry a person's name
+("alices-mac-mini"). The name appears in `name@device` addresses, in the links
+your other devices keep, and in cards you hand to others. To reach this machine
+over SSH, cards, `pair` and `adopt` still use the Tailscale name or the
+hostname, which a device name need not be.
+
+On a bus hub, two things describe this device:
+
+- its label, which every member of a bus this device publishes on can see.
+  `com8 bus connect` gives a new enrollment the device name above, or the
+  label you choose with `--device NAME`. An enrollment that exists keeps its
+  label; `com8 bus device --name NAME` changes it.
+- its metadata: the hostname, the platform and, when Tailscale is running,
+  the Tailscale machine and DNS names. Every enrollment and `com8 bus device`
+  sends them. The hub and its operator receive and store them; the hub shows
+  them to its administrators and to your own account's devices and browser
+  sessions, never to other members.
 
 To choose the name yourself, set it where the daemon starts. With a managed
 service, set it through setup, because the service's name comes before a saved

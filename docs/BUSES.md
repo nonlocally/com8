@@ -294,9 +294,12 @@ own Tailscale hostname and DNS name if the local CLI is available. The optional
 lookup has a 1.5-second timeout. Only `Self.HostName` and `Self.DNSName` are used;
 peer data and Tailscale user/account data are not sent. Device metadata describes
 the machine and does not establish account ownership.
-For a new enrollment, the default device label uses the first component of the
-Tailscale DNS name, then its hostname, then the OS hostname. `connect --device`
-overrides this choice. Discovery runs once per connection attempt.
+For a new enrollment, the default device label is COM8's device name (what
+`com8 doctor` shows; see INSTALL.md), not the hostname or a Tailscale name.
+`connect --device` overrides this choice, and an existing enrollment keeps its
+label. Members of a bus see the label; the metadata above reaches only the hub,
+its administrators and the device's own account. Discovery runs once per
+connection attempt.
 
 Refresh metadata or change the label from that installation:
 
