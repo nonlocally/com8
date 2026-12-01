@@ -153,3 +153,24 @@ for (const [name, prepare] of [
     assert.equal(stderr, "", `doctor printed an error instead of a row\n${stderr}`);
   });
 }
+
+// ---- A dry run executes no client binary ----
+
+test("setup and update dry runs find client CLIs on PATH without running them", () => {
+  const box = sandbox({ claude: "recorder" });
+  for (const args of [["setup", "--dry-run", "--codex"], ["setup", "--dry-run"], ["update", "--dry-run"], ["setup", "--dry-run", "--antigravity"]]) {
+    const { stdout } = box.run(args);
+    if (args.length !== 3 || args[2] === "--codex") assert(stdout.includes("would run: codex plugin marketplace add"), `com8 ${args.join(" ")} did not plan Codex\n${stdout}`);
+  }
+  assert.deepEqual(box.calls("codex"), [], "a dry run ran codex");
+  assert.deepEqual(box.calls("claude"), [], "a dry run ran claude");
+  assert.deepEqual(box.calls("agy"), [], "a dry run ran agy");
+});
+
+test("a guided dry run finds Claude Code and Codex without running them", () => {
+  const box = sandbox({ claude: "recorder" });
+  const { stdout } = box.run(["setup", "--install-missing", "--claude", "--codex", "--no-service", "--dry-run"]);
+  assert.match(stdout, /reuse: claude \(found at .*checked when the plan is applied/, `the plan did not say how it found claude\n${stdout}`);
+  assert.match(stdout, /reuse: codex \(found at /, `the plan did not say how it found codex\n${stdout}`);
+  assert.deepEqual([...box.calls("claude"), ...box.calls("codex")], [], "a guided dry run ran a client CLI");
+});

@@ -116,7 +116,7 @@ downloads. `update` remains the explicit release activation command.
 | `--service` | Also install the per-user daemon service (launchd or systemd `--user`). |
 | `--no-service` | Leave an existing managed service untouched during an update. |
 | `--service-inherit=NAME` | Add an allowed variable to the service environment, such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Repeat for each variable. |
-| `--dry-run` | Print the selected setup/dependency plan and change nothing. Use `com8 profile preview` for the exact profile paths and conflicts. |
+| `--dry-run` | Print the selected setup/dependency plan and change nothing. It runs no client CLI: Claude Code, Codex and Antigravity CLI are looked up on PATH, and their versions are checked when the plan is applied. Use `com8 profile preview` for the exact profile paths and conflicts. |
 
 ### Choosing a model
 

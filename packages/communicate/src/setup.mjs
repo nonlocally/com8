@@ -38,7 +38,7 @@ Install or refresh COM8 from this release, make it current, and register clients
   --service | --no-service          install or refresh the per-user daemon service, or leave it as it is
   --service-inherit=NAME            pass NAME from this shell to the service (PATH, COM8_SOCK_DIR,
                                     COM8_SESSIONS_DIR, CLAUDE_CONFIG_DIR, CODEX_HOME, COM8_TMUX_SOCKET)
-  --dry-run                         print the plan and change nothing
+  --dry-run                         print the plan; change nothing and run no client CLI
   -y, --yes                         apply without asking
   -h, --help                        show this help
 Guided setup: com8 setup --guided, or --install-missing [--terminal] [--mesh] [--ghostty] [--model]
@@ -338,7 +338,8 @@ async function codexInstall(dry, integration, before) {
   log(`Codex configuration: ${codexHome()}${process.env.CODEX_HOME ? " (CODEX_HOME)" : ""}`);
   const marketRoot = integration?.root || path.join(currentLink(), "vendor");
   const cmds = [["plugin", "marketplace", "add", marketRoot], ["plugin", "add", PLUGIN_ID]];
-  if (!hasCodex()) {
+  // A dry run executes no client binary: it looks the CLI up on PATH.
+  if (!(dry ? executable("codex") : hasCodex())) {
     log("codex CLI not found — run these once it is installed:");
     for (const c of cmds) log(`  codex ${c.join(" ")}`);
     log("After installing Codex, rerun this archive's communicate setup --codex to register its local MCP payload.");
