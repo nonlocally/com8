@@ -1018,6 +1018,19 @@ try {
       assert.equal(fs.statSync(replacedKept + "-moved-by-a-racer").mode & 0o777, 0o555, "setup changed the folder it looked at");
       assert(!ledger(replaced).clients?.antigravity, "a setup that stopped recorded the client");
     } finally { unlockKept(); }
+    // A folder under a copy's name that its owner can neither write nor read, where its rename is refused: COM8 cannot
+    // open it to change its mode, and says that this is why, not that something took its place. Setup stops; the
+    // folder is left as it was.
+    const unreadable = fixture("read-only-folder-its-owner-cannot-read"); client(["plugin", "install", unreadable.original]); const unreadableFirst = state();
+    run(cli, flags); const unreadableKept = ledger(unreadable).clients.antigravity.original.kept; run(cli, ["uninstall", "--antigravity"]);
+    fs.mkdirSync(unreadableKept, { recursive: true }); fs.writeFileSync(path.join(unreadableKept, "left-over"), "a part\n"); fs.chmodSync(unreadableKept, 0o111);
+    try {
+      const said = withRaceShim({}, () => run(cli, flags, false)).stderr;
+      assert.match(said, new RegExp("The folder " + escaped(unreadableKept) + " could not be set aside: .*\\. It is left as it was: its owner cannot read it \\(mode 111\\), so COM8 cannot open it to change its mode\\."));
+      assert.deepEqual(state(), unreadableFirst, "a setup that stopped changed the client");
+      assert.equal(fs.statSync(unreadableKept).mode & 0o777, 0o111, "a setup that stopped changed the folder's mode");
+      assert(!ledger(unreadable).clients?.antigravity, "a setup that stopped recorded the client");
+    } finally { unlockKept(); }
     // The read-only copy is set aside at uninstall, but its mode cannot be put back: uninstall says so and removes nothing
     // of it, as its mode would have kept it.
     const modeLeft = fixture("kept-copy-mode-not-put-back"); client(["plugin", "install", modeLeft.original]); const modeLeftFirst = state();

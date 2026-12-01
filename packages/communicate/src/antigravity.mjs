@@ -180,7 +180,12 @@ function setAside(kept) {
     if (!locked) throw notSetAside(kept, error, false);
     let fd;
     try { fd = fs.openSync(kept, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW); }
-    catch (open) { throw notSetAside(kept, error, false, `It is left as it was: it could not be opened as itself (${open.message}).`); }
+    catch (open) {
+      // A folder its owner cannot read cannot be opened, though nothing took its place.
+      throw notSetAside(kept, error, false, open.code === "EACCES" && !(locked.mode & 0o400)
+        ? `It is left as it was: its owner cannot read it (mode ${locked.mode.toString(8)}), so COM8 cannot open it to change its mode.`
+        : `It is left as it was: it could not be opened as itself (${open.message}).`);
+    }
     try {
       const info = fs.fstatSync(fd, { bigint: true });
       if (info.dev !== locked.dev || info.ino !== locked.ino)
