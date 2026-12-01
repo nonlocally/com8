@@ -814,6 +814,9 @@ class Com8:
         rec = self._claude_record(pid)
         if rec is None:
             return None, "process %d is not a Claude Code session with a messaging socket" % pid
+        if not self._same_process(pid, rec):
+            return None, ("the session record at pid %d was left by an earlier process, not by "
+                          "the one running there now" % pid)
         if not os.path.exists(rec["messagingSocketPath"]):
             return None, "the Claude Code session in process %d has no messaging socket yet" % pid
         b = {"pid": pid, "bound_at": time.time()}
@@ -837,11 +840,41 @@ class Com8:
         for k in ("startedAt", "procStart"):
             if b.get(k) is not None and rec.get(k) != b[k]:
                 return "ended", None       # another process has this pid now
+        if not self._same_process(int(pid), rec):
+            return "ended", None           # the record outlived its process; the pid is another's
         if b.get("sessionId") and rec.get("sessionId") != b["sessionId"]:
             return "elsewhere", rec        # the same process, another conversation
         if not os.path.exists(rec["messagingSocketPath"]):
             return "away", rec
         return "live", rec
+
+    PROC_START_SLACK_S = 2.0   # how far apart two readings of one process's start may be
+    PROC_START_CACHE_S = 10.0  # how long one reading of a pid's start is used
+
+    def _same_process(self, pid, rec):
+        """False on proof that the process now at `pid` did not write `rec`: it
+        started after the record was written (startedAt), or not when the
+        record's procStart says. A crashed session's record left at a pid that
+        another process has since taken is not that process's. True when the
+        start cannot be read."""
+        cache = self.__dict__.setdefault("_proc_starts", {})
+        now = time.monotonic()
+        seen = cache.get(pid)
+        if seen and now - seen[0] < self.PROC_START_CACHE_S:
+            started = seen[1]
+        else:
+            started = _process_started(pid)
+            cache[pid] = (now, started)
+        if started is None:
+            return True
+        recorded = _lstart_epoch(rec.get("procStart"))
+        if recorded is not None and abs(recorded - started) > self.PROC_START_SLACK_S:
+            return False
+        at = rec.get("startedAt")
+        if (isinstance(at, (int, float)) and not isinstance(at, bool)
+                and started > at / 1000.0 + self.PROC_START_SLACK_S):
+            return False
+        return True
 
     @staticmethod
     def _same_session(a, b):
@@ -5656,6 +5689,40 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
               % (dev, rproj if transcript else "~", sid))
     return {"ok": True, "lines": report, "name": name, "device": dev,
             "as": as_name, "merged": merged}
+
+
+def _lstart_epoch(text):
+    """`ps -o lstart=` text read in UTC, as Claude Code records its procStart
+    ("Sat Nov 28 00:02:04 2026"), in seconds since the epoch; None if it is not
+    such a time."""
+    import calendar
+    try:
+        return float(calendar.timegm(time.strptime(" ".join(str(text).split()),
+                                                   "%a %b %d %H:%M:%S %Y")))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _process_started(pid):
+    """When process `pid` started, in seconds since the epoch, or None when that
+    cannot be read. Linux: /proc/PID/stat's starttime after /proc/stat's btime;
+    elsewhere `ps -o lstart=` in UTC, which is how Claude Code measures its own
+    procStart."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+        with open("/proc/stat") as f:
+            btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
+        return btime + ticks / float(os.sysconf("SC_CLK_TCK"))
+    except (OSError, ValueError, IndexError, StopIteration):
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=5,
+                             env=dict(os.environ, LC_ALL="C", TZ="UTC")).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return _lstart_epoch(out)
 
 
 def _ancestor_pids(pid=None):

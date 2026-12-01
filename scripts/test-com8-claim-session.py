@@ -31,8 +31,11 @@ SESSION = r'''
 import json, os, socket, subprocess, sys, threading, time
 sessions, sock_path, box, comm, name, session_id, version = sys.argv[1:8]
 record_path = os.path.join(sessions, "%d.json" % os.getpid())
+# procStart as Claude Code measures it: `ps -o lstart=` for its own pid, read in UTC.
+proc_start = subprocess.run(["ps", "-o", "lstart=", "-p", str(os.getpid())], capture_output=True, text=True,
+                            env=dict(os.environ, LC_ALL="C", TZ="UTC")).stdout.strip()
 record = {"pid": os.getpid(), "sessionId": session_id, "cwd": "/", "startedAt": int(time.time() * 1000),
-          "procStart": "fixture %d" % os.getpid(), "version": version, "peerProtocol": 1, "kind": "interactive",
+          "procStart": proc_start, "version": version, "peerProtocol": 1, "kind": "interactive",
           "entrypoint": "cli", "messagingSocketPath": sock_path, "status": "idle"}
 if name != "-":
     record["name"] = name
@@ -625,6 +628,47 @@ class ClaimSessionTest(unittest.TestCase):
         # The same process name in a record is not enough either: its start time decides.
         session.rewrite_record(sessionId="conversation-1")
         self.never_pushed(session, "not for the new process", seconds=2)
+
+    def test_a_record_left_at_a_reused_pid_is_not_a_live_binding(self):
+        # A session crashed while the daemon was down, leaving its record and socket file; its pid now belongs to an
+        # unrelated process that started later. The binding saved with the name must not come back as live.
+        first = Session(self, "a")
+        self.assertEqual(first.claim_through_mcp("alice")["rc"], 0)
+        self.stop_daemon()
+        time.sleep(2.5)  # what now runs at the pid started after the record was written
+        later = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(later.wait, 10)
+        self.addCleanup(later.kill)  # this test's own child, by its handle
+        record = json.loads((self.temp / "sessions" / ("%d.json" % first.pid)).read_text())
+        stale = self.temp / "socks" / "stale.sock"
+        leftover = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        leftover.bind(str(stale))
+        leftover.close()  # the socket file stays and nothing listens, as after a crash
+        record.update(pid=later.pid, messagingSocketPath=str(stale))
+        (self.temp / "sessions" / ("%d.json" % later.pid)).write_text(json.dumps(record))
+        saved = json.loads((self.temp / "state/com8/identities.json").read_text())
+        saved["alice"]["session"]["pid"] = later.pid
+        (self.temp / "state/com8/identities.json").write_text(json.dumps(saved))
+        self.com8("start")
+        self.wait_for(lambda: self.saved("alice").get("session") is None, "a leftover record kept the binding live")
+        self.assertIsNone(self.identity("alice")["bound_session"])
+        second = Session(self, "b", session_id="two")
+        taken = second.claim_through_mcp("alice")
+        self.assertEqual(taken["rc"], 0, taken)
+        self.send("alice", "for the session that is there")
+        self.pushed(second, "for the session that is there")
+
+    def test_a_record_an_earlier_process_left_is_not_bound(self):
+        session = Session(self, "a")
+        # The record at this pid says its process started an hour ago: an earlier process left it.
+        session.rewrite_record(startedAt=int(time.time() * 1000) - 3600 * 1000,
+                               procStart=time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(time.time() - 3600)))
+        result = session.claim_through_mcp("alice")
+        self.assertEqual(result["rc"], 0, result)
+        self.assertIn("left by an earlier process", result["out"])
+        self.assertIsNone(self.saved("alice").get("session"))
+        self.send("alice", "not for a leftover record")
+        self.never_pushed(session, "not for a leftover record")
 
     def test_another_conversation_in_the_same_process_sets_the_binding_aside(self):
         session = Session(self, "a")

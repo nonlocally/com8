@@ -72,7 +72,8 @@ belongs to the agent in that seat: its own claim from inside the seat is a plain
 claim, and a claim through any other MCP server is refused, exit status 4, after
 which that server neither reads nor pulls the name's mail. The binding ends when the name is released or moves to
 another device, when a seat is bound to it (spawn binds one), and when the
-session's process ends; while that process shows another conversation (`/clear`,
+session's process ends (a record left at a pid that a later process now has, after
+a crash, is not that session: the process's start time is read and compared); while that process shows another conversation (`/clear`,
 `/resume`) the binding is set aside, and it holds again if that conversation
 returns. `com8 status --json` shows it as the identity's `bound_session`.
 Under Codex or Antigravity the tool binds nothing and says so.
