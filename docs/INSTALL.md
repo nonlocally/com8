@@ -244,7 +244,10 @@ in [PROVIDER-QUALIFICATION.md](PROVIDER-QUALIFICATION.md).
 link, to the file it leads to, only when nobody else could have made the link or
 changed where it leads: the link is yours, it leads in one step (not through
 another link or a linked folder) to a regular file you own, and no other account
-can write that file, the link's folders or the file's folders. The link stays a
+can write that file, the link's folders or the file's folders (by mode bits or,
+on macOS, an access control entry). Group write is fine when the group is your
+own user-private group, as Linux distributions with umask 002 create; otherwise
+the refusal names the `chmod g-w,o-w` that fixes it. The link stays a
 link; the private backup of the file's earlier content is written beside the
 link, not in the dotfiles folder; rollback and uninstall restore the keys setup
 owns in that file. Setup refuses every other link (a dangling one, one to another

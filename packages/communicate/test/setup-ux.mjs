@@ -389,9 +389,9 @@ for (const [name, prepare, reason] of [
   ["a dangling link", (box) => fs.symlinkSync(path.join(box.home, "missing/settings.json"), box.settings), /nothing is there \(a dangling link\)/],
   ["a link to another account's file", (box) => fs.symlinkSync("/etc/hosts", box.settings), /the file belongs to another account \(root\)/],
   ["a link to a folder", (box) => { fs.mkdirSync(path.join(box.home, "dotfiles/claude"), { recursive: true }); fs.symlinkSync(path.join(box.home, "dotfiles/claude"), box.settings); }, /does not lead to a regular file/],
-  ["a link in a folder anyone can write", (box) => { dotfiles(box); fs.chmodSync(path.dirname(box.settings), 0o777); }, /another account can write .*\.claude, so it could replace the link/],
-  ["a link to a file in a group-writable folder", (box) => { const { folder } = dotfiles(box); fs.chmodSync(folder, 0o775); }, /another account can write .*dotfiles.claude, so it could replace the file/],
-  ["a link to a file anyone can write", (box) => dotfiles(box, { mode: 0o666 }), /another account can write the file/],
+  ["a link in a folder anyone can write", (box) => { dotfiles(box); fs.chmodSync(path.dirname(box.settings), 0o777); }, /another account can write .*\.claude, so it could replace the link \(chmod g-w,o-w '.*\.claude' fixes that\)/],
+  ["a link to a file in a folder anyone can write", (box) => { const { folder } = dotfiles(box); fs.chmodSync(folder, 0o777); }, /another account can write .*dotfiles.claude, so it could replace the file \(chmod g-w,o-w '/],
+  ["a link to a file anyone can write", (box) => dotfiles(box, { mode: 0o666 }), /another account can write the file \(chmod g-w,o-w '.*settings\.json' fixes that\)/],
   ["a chain of links", (box) => { const { target } = dotfiles(box); fs.renameSync(box.settings, path.join(box.home, "middle-link")); fs.symlinkSync(path.join(box.home, "middle-link"), box.settings); assert(fs.existsSync(target)); }, /leads to another link \(a chain of links\)/],
   ["a link through a linked folder", (box) => { const { folder } = dotfiles(box); fs.rmSync(box.settings); fs.symlinkSync(folder, path.join(box.home, "linked-folder")); fs.symlinkSync(path.join(box.home, "linked-folder/settings.json"), box.settings); }, /passes through another link/],
 ]) {
@@ -726,4 +726,26 @@ test("a link through a regular file or into a folder setup cannot read gets the 
 test("update's help says it keeps the clients this installation registered", () => {
   const { stdout } = sandbox().run(["update", "--help"]);
   assert.match(stdout, /update keeps the clients this installation registered/, stdout);
+});
+
+// ---- A user-private group may write; any other group may not ----
+
+test("group write is accepted only for this user's private group", async () => {
+  const { isUserPrivateGroup } = await import(path.join(pkg, "src/client-config.mjs"));
+  const files = { group: "root:x:0:\nstaff:x:20:alice,bob\nalice:x:1000:\n", passwd: "root:x:0:0::/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/bash\n" };
+  const alice = { ...files, user: "alice", uid: 1000, primary: 1000 };
+  assert.equal(isUserPrivateGroup(1000, alice), true, "alice's private group");
+  assert.equal(isUserPrivateGroup(20, { ...alice, primary: 20 }), false, "a group named for nobody, with other members");
+  assert.equal(isUserPrivateGroup(1000, { ...alice, group: "alice:x:1000:bob\n" }), false, "a group named for alice with another member");
+  assert.equal(isUserPrivateGroup(1000, { ...alice, passwd: files.passwd + "carol:x:1001:1000::/home/carol:/bin/sh\n" }), false,
+    "a group another account has as its primary group");
+  assert.equal(isUserPrivateGroup(1000, { ...alice, primary: 20 }), false, "a group that is not alice's primary group");
+  assert.equal(isUserPrivateGroup(1000, { ...alice, group: "" }), false, "a group the local files do not show");
+  // Here (a macOS staff group, or a Linux primary group with other members), group write is refused, with the fix.
+  if (!isUserPrivateGroup(process.getgid())) {
+    const box = sandbox();
+    const { folder } = dotfiles(box);
+    fs.chmodSync(folder, 0o775);
+    assert.match(box.run(["setup", "--claude"], { ok: false }).stderr, /another account can write .*dotfiles.claude, so it could replace the file \(chmod g-w,o-w '/);
+  }
 });

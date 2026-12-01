@@ -28,6 +28,28 @@ export class ClientConfigRefusal extends Error {
   }
 }
 
+// A user-private group: this user's primary group, named after the user, with no other member (none listed in
+// /etc/group, and no other account has it as its primary group in /etc/passwd). Debian, Ubuntu, Fedora and RHEL give
+// each user one with a umask of 002, so dotfiles there are group-writable, yet only this user can write them. Only the
+// local files are read: a group they do not show is not vouched for. (The launchd service check also takes a group
+// named after the user as the user's own.)
+const localFile = (file) => { try { return fs.readFileSync(file, "utf8"); } catch { return ""; } };
+let accountFiles;
+export function isUserPrivateGroup(gid, options = {}) {
+  accountFiles ??= { group: localFile("/etc/group"), passwd: localFile("/etc/passwd") };
+  const { group = accountFiles.group, passwd = accountFiles.passwd, user = os.userInfo().username, uid = process.getuid(), primary = process.getgid() } = options;
+  if (gid !== primary) return false;
+  const entry = group.split("\n").map((line) => line.split(":")).find((fields) => /^\d+$/.test(fields[2] || "") && Number(fields[2]) === gid);
+  if (!entry || entry[0] !== user) return false;
+  if ((entry[3] || "").split(",").map((name) => name.trim()).some((name) => name && name !== user)) return false;
+  return !passwd.split("\n").map((line) => line.split(":"))
+    .some(([name, , id, primaryGid]) => name && name !== user && Number(id) !== uid && /^\d+$/.test(primaryGid || "") && Number(primaryGid) === gid);
+}
+// Whether an account other than the owner can write it: world write, or group write by a group other than this user's
+// private group.
+const othersMayWrite = (stat) => (stat.mode & 0o002) !== 0 || ((stat.mode & 0o020) !== 0 && !isUserPrivateGroup(stat.gid));
+const fix = (file) => ` (chmod g-w,o-w '${file.replaceAll("'", "'\\''")}' fixes that)`;
+
 // Every folder from the root down to dir, by its real path.
 function folders(dir) {
   const real = fs.realpathSync.native(dir);
@@ -40,7 +62,7 @@ function folders(dir) {
 function writableByOthers(dir) {
   for (const current of folders(dir)) {
     const stat = fs.lstatSync(current);
-    if ((stat.mode & 0o022) && !(stat.uid === 0 && (stat.mode & 0o1000))) return current;
+    if (othersMayWrite(stat) && !(stat.uid === 0 && (stat.mode & 0o1000))) return current;
   }
   return null;
 }
@@ -99,13 +121,13 @@ function judgeLink(client, file, info, text, target) {
   try { assertManagedPath(path.dirname(file)); } catch (error) { refuse(`the link's folder is not one setup writes in (${error.message})`); }
   if (info.uid !== process.getuid()) refuse(`the link belongs to another account (${accountName(info.uid)})`);
   const openFolder = writableByOthers(path.dirname(file));
-  if (openFolder) refuse(`another account can write ${openFolder}, so it could replace the link`);
+  if (openFolder) refuse(`another account can write ${openFolder}, so it could replace the link${fix(openFolder)}`);
   let leadsTo;
   try { leadsTo = fs.lstatSync(target); } catch (error) { if (error.code === "ENOENT") refuse("nothing is there (a dangling link)"); throw error; }  // others: see clientConfig
   if (leadsTo.isSymbolicLink()) refuse("it leads to another link (a chain of links); point the link straight at the file");
   if (!leadsTo.isFile()) refuse("it does not lead to a regular file");
   if (leadsTo.uid !== process.getuid()) refuse(`the file belongs to another account (${accountName(leadsTo.uid)})`);
-  if (leadsTo.mode & 0o022) refuse("another account can write the file");
+  if (othersMayWrite(leadsTo)) refuse(`another account can write the file${fix(target)}`);
   // The checks above judged the link's text. The system follows it component by component, so `sub/../file` through
   // a linked folder reaches another file: it must be the very file checked.
   const reached = fs.statSync(file);
@@ -115,7 +137,7 @@ function judgeLink(client, file, info, text, target) {
   try { write = assertManagedPath(target); }
   catch (error) { refuse(/symlinked/i.test(error.message) ? `the path to the file passes through another link (${error.message})` : error.message); }
   const openTargetFolder = writableByOthers(path.dirname(write));
-  if (openTargetFolder) refuse(`another account can write ${openTargetFolder}, so it could replace the file`);
+  if (openTargetFolder) refuse(`another account can write ${openTargetFolder}, so it could replace the file${fix(openTargetFolder)}`);
   const granted = aclWritable([...new Set([...folders(path.dirname(file)), ...folders(path.dirname(write))]), write]);
   if (granted) refuse(`an access control entry lets another account write ${granted.path} (${granted.entry}); see ls -led '${granted.path}'`);
   return { file, write, link: { text, target: write } };
