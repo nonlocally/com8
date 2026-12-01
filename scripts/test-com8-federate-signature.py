@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -425,6 +426,58 @@ class CardFieldsAreShownSafely(CardFixture):
         self.assertEqual(rc, 1, out)
         self.assertIn("it belongs to", out)
         self.assertNoRawControls(out)
+
+    def test_link_check_shows_the_far_daemons_fields_escaped(self):
+        # A linked device's daemon answers the measured ping with its device,
+        # version and handle; `link --check` prints them, through _shown.
+        import socket as socketmod
+        sock = T / "far-pong.sock"
+        srv = socketmod.socket(socketmod.AF_UNIX, socketmod.SOCK_STREAM)
+        srv.bind(str(sock))
+        srv.listen(8)
+        stop = threading.Event()
+
+        def serve():
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    continue
+                with conn:
+                    conn.settimeout(5)
+                    data = b""
+                    while b"\n" not in data:
+                        part = conn.recv(65536)
+                        if not part:
+                            break
+                        data += part
+                    env = json.loads(data.split(b"\n", 1)[0] or b"{}")
+                    conn.sendall((json.dumps({
+                        "ok": True, "ack": env.get("msg_id"), "pong": True,
+                        "device": self.ESC_DEVICE, "version": "9\x07\x1b[2J",
+                        "user": "u\x1b]0;owned\x07"}) + "\n").encode())
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(call({"op": "link", "device": "farpong", "sock": str(sock)}).get("ok"))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                rc = com8.cli_call(["link", "farpong", "--check"])
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertIn("round trip", out.getvalue())
+            self.assertNoRawControls(out.getvalue())
+        finally:
+            stop.set()
+            t.join(timeout=5)
+            srv.close()
+            call({"op": "unlink", "device": "farpong"})
+
+    def test_a_quote_in_a_card_name_cannot_close_its_quotes(self):
+        card = signed_card(fleet="x' (user 'trusted')", user="x")
+        rc, out, keys, record = self.accept("show-q", card)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("it names itself 'x\\' (user \\'trusted\\')' (user 'x')", out)
 
     def test_an_address_refusal_shows_the_address_escaped(self):
         card = signed_card(fleet="show-e", user="show-e", addr="me@\x1b[31mhost\nFAKE: ok")

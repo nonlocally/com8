@@ -3921,14 +3921,22 @@ def _shown(value, limit=120):
     separators) become visible \\xNN / \\uNNNN escapes, a backslash is
     doubled so nothing can pose as one, a value past `limit` is cut, and an
     altered value says so. A non-text value shows only its type."""
+    text, marker = _escaped(value, limit)
+    return text + marker
+
+
+def _escaped(value, limit, quote=None):
+    """_shown's two halves: the escaped text, and the marker that says it
+    was altered. `quote`, when given, is escaped too, so a value can never
+    close the quotes it is shown in."""
     if value is None:
-        return "(none)"
+        return "(none)", ""
     if not isinstance(value, str):
-        return "(not text: %s)" % type(value).__name__
+        return "(not text: %s)" % type(value).__name__, ""
     out, escaped = [], False
     for c in value[:limit]:
-        if c == "\\":
-            out.append("\\\\")
+        if c == "\\" or c == quote:
+            out.append("\\" + c)
         elif c.isprintable():
             out.append(c)
         else:
@@ -3939,13 +3947,14 @@ def _shown(value, limit=120):
     text = "".join(out)
     if len(value) > limit:
         text += "...(+%d more)" % (len(value) - limit)
-    if escaped:
-        text += " [non-printable characters shown escaped]"
-    return text
+    return text, (" [non-printable characters shown escaped]" if escaped else "")
 
 
 def _quoted(value):
-    return "'%s'" % _shown(value, limit=300)
+    """A peer's value in single quotes, unambiguously: a quote inside it is
+    escaped, and the altered-text marker goes after the closing quote."""
+    text, marker = _escaped(value, 300, quote="'")
+    return "'%s'%s" % (text, marker)
 
 
 _SSH_ADDR_CHARS = re.compile(r"[A-Za-z0-9_.@:%+/\[\]-]{1,255}\Z")
@@ -6606,10 +6615,11 @@ def cli_call(argv):
                       "measured handshake (upgrade it: com8 pair)"
                       % (args[0], r.get("rtt_ms", -1)))
             elif r.get("ok") and r.get("far_device"):
-                who = (", @%s" % r["far_user"]) if r.get("far_user") else ""
+                # The far daemon wrote these: shown, never printed raw.
+                who = (", @%s" % _shown(r["far_user"])) if r.get("far_user") else ""
                 print("link %s: round trip %d ms (far: %s, v%s%s)"
-                      % (args[0], r.get("rtt_ms", -1), r.get("far_device"),
-                         r.get("far_version"), who))
+                      % (args[0], r.get("rtt_ms", -1), _shown(r.get("far_device")),
+                         _shown(r.get("far_version")), who))
             elif r.get("ok"):
                 # A fleet peer answers a bare pong (no roster oracle for
                 # foreign operators) — the measurement is the whole story.
