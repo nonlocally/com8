@@ -1,7 +1,9 @@
 // setup/doctor for @aadarwal/communicate — stabilize the payload, register
 // both ecosystems, reversibly. Never touches CLI-owned plugin state files;
 // never hand-edits ~/.codex/config.toml.
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, symlinkSync, renameSync, readlinkSync, realpathSync, chmodSync, statSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, symlinkSync, renameSync, readlinkSync, realpathSync, chmodSync, statSync,
+  openSync, closeSync, writeSync, fchmodSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -171,10 +173,14 @@ function writeSettings(obj, dry, why) {
   // The backup holds what the file (a link's target) held. It sits beside settingsPath(), never in the folder a link
   // leads to, such as a dotfiles repository.
   if (hadSettings) writeFileSync(`${p}.communicate-backup-${process.hrtime.bigint()}-${process.pid}`, readFileSync(config.write), { mode: 0o600, flag: "wx" });
-  // Replaced in one step beside the file itself, so a link keeps leading to it; a linked file keeps its mode.
-  const temp = `${config.write}.tmp-${process.pid}`;
-  writeFileSync(temp, JSON.stringify(obj, null, 2) + "\n", { mode: 0o600, flag: "wx" });
-  if (config.link) chmodSync(temp, statSync(config.write).mode & 0o777);
+  // Replaced in one step beside the file itself, so a link keeps leading to it. The temporary file has a name nobody
+  // can guess, and a linked file's mode is set through its descriptor, so nothing follows a name swapped meanwhile.
+  const temp = `${config.write}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+  const fd = openSync(temp, "wx", 0o600);
+  try {
+    if (config.link) fchmodSync(fd, statSync(config.write).mode & 0o777);
+    writeSync(fd, JSON.stringify(obj, null, 2) + "\n");
+  } finally { closeSync(fd); }
   renameSync(temp, config.write);
   log(`${why} in ${where} (${hadSettings ? "private backup written" : "private file created"})`);
 }

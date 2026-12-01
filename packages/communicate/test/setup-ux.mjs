@@ -681,3 +681,20 @@ test("a link whose text passes through a linked folder is refused, and no other 
   assert.equal(fs.readFileSync(lexical, "utf8"), canonicalJson(ORIGINAL), "setup wrote a file the link does not lead to");
   assert.deepEqual(json(path.join(open, "a/real.json")), { kernel: true }, "setup wrote the file anyone can write");
 });
+
+test("a macOS access control entry that lets another account write the dotfiles folder is refused", { skip: process.platform !== "darwin" && "macOS ACLs only" }, () => {
+  const box = sandbox();
+  const { folder, target } = dotfiles(box);
+  try {
+    const acl = spawnSync("/bin/chmod", ["+a", "group:everyone allow add_file,add_subdirectory,delete_child", folder], { encoding: "utf8" });
+    assert.equal(acl.status, 0, acl.stderr);
+    const { stderr } = box.run(["setup", "--claude"], { ok: false });
+    assert.match(stderr, /an access control entry lets another account write .*dotfiles.claude \(\d+: group:everyone allow add_file/, stderr);
+    assert.equal(fs.readFileSync(target, "utf8"), canonicalJson(ORIGINAL), "setup wrote through the folder others can write");
+    // A deny entry, like the one macOS puts on every home folder, is fine.
+    spawnSync("/bin/chmod", ["-N", folder]);
+    spawnSync("/bin/chmod", ["+a", "group:everyone deny delete", folder]);
+    box.run(["setup", "--claude"]);
+    assert.equal(json(target).enabledPlugins["communicate@communicate"], true);
+  } finally { spawnSync("/bin/chmod", ["-N", folder]); }  // so the case's folder can be removed
+});

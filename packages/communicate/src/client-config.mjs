@@ -9,7 +9,9 @@
 //     root-owned aliases such as /tmp and /var on macOS.
 // Setup then writes the file the link leads to, and the link stays as it is. Anything else is refused.
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { assertManagedPath } from "./lifecycle.mjs";
 import { accountName } from "./ownership.mjs";
 
@@ -26,15 +28,48 @@ export class ClientConfigRefusal extends Error {
   }
 }
 
+// Every folder from the root down to dir, by its real path.
+function folders(dir) {
+  const real = fs.realpathSync.native(dir);
+  let current = path.parse(real).root;
+  return ["", ...real.slice(current.length).split(path.sep).filter(Boolean)].map((part) => (current = path.join(current, part)));
+}
+
 // The first existing folder, from the root down to dir, that an account other than its owner can write. A folder
 // that root owns with the sticky bit set (/tmp) is safe: nobody can rename or remove another account's entries in it.
 function writableByOthers(dir) {
-  const real = fs.realpathSync(dir);
-  let current = path.parse(real).root;
-  for (const part of ["", ...real.slice(current.length).split(path.sep).filter(Boolean)]) {
-    current = path.join(current, part);
+  for (const current of folders(dir)) {
     const stat = fs.lstatSync(current);
     if ((stat.mode & 0o022) && !(stat.uid === 0 && (stat.mode & 0o1000))) return current;
+  }
+  return null;
+}
+
+// On macOS an access control entry can let another account write a folder or file whose mode bits do not (Finder's
+// Sharing & Permissions, or one inherited from a shared parent). Linux shows POSIX ACLs in the group mode bits. The
+// first of `paths` with an entry that allows anyone but this user to change it, and that entry; null when none does.
+const ACL_WRITE = new Set(["write", "append", "add_file", "add_subdirectory", "delete_child", "delete", "writeattr", "writeextattr", "writesecurity", "chown"]);
+function aclWritable(paths) {
+  if (process.platform !== "darwin" || !paths.length) return null;
+  const me = `user:${os.userInfo().username}`;
+  // -f keeps the order given; each entry's ACL lines follow its own line.
+  const list = (batch) => {
+    const result = spawnSync("/bin/ls", ["-ldef", ...batch], { encoding: "utf8", timeout: 10000 });
+    if (result.status !== 0) throw new Error(`cannot read the access control list of ${batch.join(", ")}`);
+    const entries = [];
+    for (const line of result.stdout.split("\n").filter(Boolean)) {
+      if (/^\s*\d+: /.test(line)) entries.at(-1)?.push(line.trim());
+      else entries.push([]);
+    }
+    return entries;
+  };
+  let entries = list(paths);
+  // A name with a line break would shift the entries: then each path is listed on its own.
+  if (entries.length !== paths.length) entries = paths.map((file) => list([file])[0] || []);
+  for (const [index, acl] of entries.entries()) for (const entry of acl) {
+    const match = entry.match(/^\d+: (\S+)(?: inherited)? (allow|deny) (\S+)/);
+    if (match && match[2] === "allow" && match[1] !== me && match[3].split(",").some((right) => ACL_WRITE.has(right)))
+      return { path: paths[index], entry };
   }
   return null;
 }
@@ -71,6 +106,8 @@ export function clientConfig(client, file) {
   catch (error) { refuse(/symlinked/i.test(error.message) ? `the path to the file passes through another link (${error.message})` : error.message); }
   const openTargetFolder = writableByOthers(path.dirname(write));
   if (openTargetFolder) refuse(`another account can write ${openTargetFolder}, so it could replace the file`);
+  const granted = aclWritable([...new Set([...folders(path.dirname(file)), ...folders(path.dirname(write))]), write]);
+  if (granted) refuse(`an access control entry lets another account write ${granted.path} (${granted.entry}); see ls -led '${granted.path}'`);
   return { file, write, link: { text, target: write } };
 }
 
