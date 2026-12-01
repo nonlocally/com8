@@ -85,7 +85,9 @@ function sandbox({ claude = "fake", codex = "recorder", node = true } = {}) {
     COMMUNICATE_DATA: path.join(home, "data"), COMM_STATE: path.join(home, "state"),
     CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex"),
     XDG_CONFIG_HOME: path.join(home, ".config"), XDG_RUNTIME_DIR: path.join(home, "runtime"),
-    COM8_SOCK_DIR: path.join(home, "sockets"), COM8_SESSIONS_DIR: path.join(home, ".claude/sessions"), COMM_BUS_PORT: "0" };
+    COM8_SOCK_DIR: path.join(home, "sockets"), COM8_SESSIONS_DIR: path.join(home, ".claude/sessions"), COMM_BUS_PORT: "0",
+    // A daemon started here (on purpose, or by a command that should not have) uses its own tmux server and name.
+    COM8_TMUX_SOCKET: `com8-setup-ux-${process.pid}-${boxes}`, COM8_SELF: "setupuxhost" };
   const run = (args, { ok = true, entry = com8, input = "" } = {}) => {
     const command = entry.endsWith(".mjs") ? [process.execPath, entry] : [entry];
     const result = spawnSync(command[0], [...command.slice(1), ...args], { env, input, encoding: "utf8", timeout: 90000 });
@@ -587,4 +589,50 @@ console.log("status=" + result.status);
     assert.equal(contacts, 0, "the guided setup contacted the saved hub");
     assert(!`${stdout}${stderr}`.includes("fixture-token"), "the guide printed the saved credential");
   } finally { hub.close(); }
+});
+
+// ---- No spelling of a daemon command acts on -h or --help ----
+
+test("com8 X, com8 daemon X, communicate com8 X and com8 native com8 X answer help and act on nothing", () => {
+  const box = sandbox();
+  // Unix socket paths are short: this case's daemon keeps its state and sockets directly under /tmp.
+  const short = fs.mkdtempSync("/tmp/c8ux-");
+  Object.assign(box.env, { COMM_STATE: path.join(short, "state"), COM8_SOCK_DIR: path.join(short, "socks") });
+  const com8Bin = path.join(repo, "bin/com8"), communicate = path.join(repo, "bin/communicate");
+  const pidFile = path.join(short, "state/com8/daemon.pid");
+  const daemonPid = () => fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf8").trim()) : null;
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  try {
+    box.run(["com8", "start"], { entry: communicate });
+    const pid = daemonPid();
+    assert(pid && alive(pid), "the case's daemon did not start");
+    for (const [entry, args] of [
+      [com8Bin, ["stop", "--help"]], [com8Bin, ["daemon", "stop", "--help"]],
+      [communicate, ["com8", "stop", "--help"]], [communicate, ["com8", "stop", "-h"]],
+      [communicate, ["com8", "claim", "--help"]], [communicate, ["com8", "wait", "someone", "--help"]],
+      [communicate, ["com8", "send", "someone", "-h"]], [communicate, ["com8", "inbox", "--help"]],
+      [com8Bin, ["native", "com8", "stop", "--help"]], [com8Bin, ["native", "com8", "claim", "--help"]],
+    ]) {
+      const { stdout, stderr } = box.run(args, { entry });
+      const shown = `${path.basename(entry)} ${args.join(" ")}`;
+      assert(stdout.includes("Nothing was run"), `${shown} did not answer with help\n${stdout}${stderr}`);
+      assert(!/invalid name|stopped/.test(stdout + stderr), `${shown} acted\n${stdout}${stderr}`);
+      assert(alive(pid), `${shown} stopped the daemon`);
+    }
+    // After a literal --, -h is message text, as it always was.
+    assert(!box.run(["com8", "send", "someone", "--", "-h"], { entry: communicate, ok: null }).stdout.includes("Nothing was run"));
+    box.run(["com8", "stop"], { entry: communicate });
+    for (let i = 0; i < 100 && alive(pid); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    assert(!alive(pid), "the case's daemon did not stop");
+    for (const [entry, args] of [[communicate, ["com8", "start", "--help"]], [com8Bin, ["native", "com8", "start", "-h"]]]) {
+      assert(box.run(args, { entry }).stdout.includes("Nothing was run"), `${args.join(" ")} did not answer with help`);
+      const started = daemonPid();
+      assert(!started || !alive(started), `${path.basename(entry)} ${args.join(" ")} started a daemon`);
+    }
+  } finally {
+    // A command that ignored --help may have left a daemon: stop it by the pid it wrote.
+    const pid = daemonPid();
+    if (pid && alive(pid)) try { process.kill(pid, "SIGTERM"); } catch {}
+    fs.rmSync(short, { recursive: true, force: true });
+  }
 });

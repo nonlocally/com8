@@ -22,8 +22,34 @@ com8_start() {
   die "com8 failed to start — see $(com8_state_dir)/daemon.log"
 }
 
+# -h or --help before a literal `--` asks for help. Every spelling of a daemon
+# command passes here (com8 X, com8 daemon X, communicate com8 X, com8 native
+# com8 X), so help is answered here and the command never runs: a verb would
+# read it as a name or a message, and start or stop would act. model parses its
+# own help and changes nothing for it.
+com8_wants_help() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --) return 1 ;;
+      -h|--help) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+com8_help() {
+  printf '%s\n' "usage: communicate com8 {start|stop|status|agents|init|user|claim [--boxed]|release|describe|send|ask|reply|wait|group|notify|inbox|seat|spawn|restart|fan|consult|move|link|unlink|grant|ungrant|grants|card|pair|connect|board|federate|install|uninstall|adopt|retitle} ..." \
+    "${1:+communicate com8 $1 is com8 $1. }Nothing was run. com8 help lists every command; docs/CLI.md has their options and examples."
+}
+
 com8_cmd() {
   local sub="${1:-}"; shift || true
+  case "$sub" in
+    -h|--help) com8_help; return 0 ;;
+    model) ;;
+    *) if com8_wants_help "$@"; then com8_help "$sub"; return 0; fi ;;
+  esac
   case "$sub" in
     start)     com8_start "$@";;
     __daemon)  exec python3 "$COM8_PY" daemon;;
