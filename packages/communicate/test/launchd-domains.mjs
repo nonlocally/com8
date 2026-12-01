@@ -522,3 +522,28 @@ test("INSTALL.md gives the device result with its limits, com8 start after a res
   assert.match(docs, /another admin account can write to your own Homebrew `bin` folder/);
   assert.doesNotMatch(docs, /no longer starts it/);
 });
+
+test("accepting a Python on an unchanged service still saves the acceptance (a 0.7.0 record has none)", async () => {
+  await withFixture({ gui: true, user: true }, async (f) => {
+    const prior = { PATH: process.env.PATH, COM8_PYTHON: process.env.COM8_PYTHON };
+    try {
+      const open = path.join(f.temp, "open"); fs.mkdirSync(open); fs.chmodSync(open, 0o777);
+      const theirs = path.join(open, "python3"); fs.writeFileSync(theirs, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      process.env.PATH = [f.bin, open].join(path.delimiter);
+      process.env.COM8_PYTHON = theirs;
+      const installed = await f.quiet(() => installService());
+      // What 0.7.0 saved: the same service, another account's Python, no acceptance and no domain.
+      const legacy = JSON.parse(JSON.stringify(installed)); delete legacy.pythonAccepted; delete legacy.domain; delete legacy.previousDomain;
+      const before = f.mutations().length;
+      const unchanged = await f.quiet(() => installService(false, () => {}, legacy));
+      assert.equal(unchanged, legacy, "an unchanged service came back as a different record");
+      assert.equal(f.mutations().length, before, "saving the acceptance restarted the service");
+      assert.equal(unchanged.pythonAccepted?.path, theirs, "the acceptance was not saved on the unchanged path");
+      delete process.env.COM8_PYTHON;
+      assert.equal((await f.quiet(() => installService(false, () => {}, unchanged))).python, theirs, "the next run without COM8_PYTHON refused again");
+    } finally {
+      process.env.PATH = prior.PATH;
+      if (prior.COM8_PYTHON === undefined) delete process.env.COM8_PYTHON; else process.env.COM8_PYTHON = prior.COM8_PYTHON;
+    }
+  });
+});

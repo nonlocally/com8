@@ -617,6 +617,10 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
   if (priorRecord && fs.existsSync(definition.path) && active.active && placed && hash(definition.content) === priorRecord.hash && incumbent?.ok && incumbent.self?.source_file === expectedSource) {
     console.log(`daemon unchanged (release and unit unchanged): ${JSON.stringify(receipt)}`);
     for (const line of servicePathNotes(py, definition, pathSource)) console.log(line);
+    // Record-only changes go into the same record object, so callers still see
+    // an unchanged service (nothing to restore) and save it with the ledger.
+    if (chosenPython.accepted) priorRecord.pythonAccepted = chosenPython.accepted;
+    else delete priorRecord.pythonAccepted;
     return priorRecord;
   }
   fs.mkdirSync(path.join(stateRoot(), "com8"), { recursive: true, mode: 0o700 });
