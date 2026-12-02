@@ -126,13 +126,28 @@ comm_kill_hard() {
 
 # Text another machine wrote (a far sidecar, a far codex's output, a reply, a
 # far ssh session's stderr) reaches the terminal only through this filter: the
-# one rule in lib/com8_text.py (its body variant), run by the python3 this
-# front end already uses for the kernel, isolated (-I -B). It streams all of
-# stdin through one process. It fails closed: if the filter cannot run,
-# nothing of that text is printed raw, and a notice says why.
+# one set of rules in lib/com8_text.py, run by the python3 this front end
+# already uses for the kernel, isolated (-I -B). It streams all of stdin
+# through one process. The mode says how the text sits on the screen:
+#   (none)    the whole output is far text (a reply, a far command's output):
+#             the body rule, lines and tabs kept;
+#   --framed  far lines among COM8's own (a far ssh session's stderr): the
+#             body rule, every line behind "  | ";
+#   --line    a far value inside a line COM8 prints: shown's one-line rule,
+#             so a line break shows as \x0a and cannot start a line.
+# It fails closed: if the filter cannot run, nothing of that text is printed
+# raw, and a notice says why.
 comm_show_far() {
+  local mode="--filter"
+  case "${1:-}" in
+    "") ;;
+    --line|--framed) mode="$1";;
+    *) cat >/dev/null 2>&1 || true
+       printf 'communicate: comm_show_far: unknown mode\n' >&2
+       return 2;;
+  esac
   local filter="$COMM_HOME/lib/com8_text.py"
-  if [ -f "$filter" ] && python3 -I -B "$filter" --filter; then
+  if [ -f "$filter" ] && python3 -I -B "$filter" "$mode"; then
     return 0
   fi
   cat >/dev/null 2>&1 || true   # drain, so the writer is not cut off mid-way
@@ -149,8 +164,9 @@ on_device() {
     bash -c "$*"
   else
     comm_check_dev "$dev"
-    # The far side's stderr (its shell, its sshd banner) is far text too.
-    ssh "${COMM_SSH_OPTS[@]}" -- "$dev" "$*" 2> >(comm_show_far >&2)
+    # The far side's stderr (its shell, its sshd banner) is far text among
+    # COM8's own lines: framed.
+    ssh "${COMM_SSH_OPTS[@]}" -- "$dev" "$*" 2> >(comm_show_far --framed >&2)
   fi
 }
 
@@ -167,7 +183,7 @@ write_file_on() {
     cat > "$path"
   else
     comm_check_dev "$dev"
-    ssh "${COMM_SSH_OPTS[@]}" -- "$dev" "cat > $(comm_shq "$path")" 2> >(comm_show_far >&2)
+    ssh "${COMM_SSH_OPTS[@]}" -- "$dev" "cat > $(comm_shq "$path")" 2> >(comm_show_far --framed >&2)
   fi
 }
 

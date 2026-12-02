@@ -51,12 +51,24 @@ if chosen:
 ' "$sel"
 }
 
-# List Claude sessions on a device in a readable table.
+# List Claude sessions on a device in a readable table. Each field a far
+# sidecar supplies (name, pid, status, cwd) is far text inside COM8's row:
+# shown's one-line rule, from com8_text in this checkout's lib/. If that
+# cannot be loaded, no row is printed (fail closed), and a notice says why.
 claude_list() {
   local dev="$1"
   device_reachable "$dev" || die "device '$dev' not reachable over ssh"
-  _claude_sidecars_on "$dev" | python3 -c '
+  _claude_sidecars_on "$dev" | python3 -I -B -c '
 import sys, json, time
+lib = sys.argv[1]
+sys.path.insert(0, lib)
+try:
+    from com8_text import shown
+except Exception:
+    sys.stdin.read()
+    sys.stderr.write("communicate: text from another machine was not shown: its filter "
+                     "(%s/com8_text.py) could not run\n" % lib)
+    raise SystemExit(70)
 rows = []
 for line in sys.stdin:
     line = line.strip()
@@ -66,14 +78,17 @@ for line in sys.stdin:
 rows.sort(key=lambda r: r.get("startedAt",0), reverse=True)
 if not rows:
     print("  (no Claude sessions)"); raise SystemExit
+def field(value, width=None):
+    text = value if isinstance(value, str) else str(value)
+    return shown(text[:width] if width else text, 500)
 print("  %-22s %-7s %-12s %s" % ("NAME","PID","STATUS","CWD"))
 for r in rows:
     print("  %-22s %-7s %-12s %s" % (
-        (r.get("name") or "(unnamed)")[:22],
-        str(r.get("pid","?")),
-        (r.get("status") or "?")[:12],
-        r.get("cwd","?")))
-' | comm_show_far   # far sidecars (names, cwds) are far text
+        field(r.get("name") or "(unnamed)", 22),
+        field(r.get("pid","?")),
+        field(r.get("status") or "?", 12),
+        field(r.get("cwd","?"))))
+' "$COMM_HOME/lib"
 }
 
 # Path to our own live sidecar (the session we are running inside).
@@ -137,8 +152,9 @@ claude_bridge() {
   rname="$(printf '%s' "$remote_json" | json_get name)"
   rpath="$(printf '%s' "$remote_json" | json_get messagingSocketPath)"
   [ -n "$rpath" ] || die "selected session has no messagingSocketPath"
-  _valid_sockpath "$rpath" || die "remote socket path looks unsafe, refusing: $(printf '%s' "$rpath" | comm_show_far)"
-  ok "target: $(printf '%s' "${rname:-unnamed} (pid $rpid) @ $rpath" | comm_show_far)"
+  # Far values inside COM8's own lines: each shown as one line.
+  _valid_sockpath "$rpath" || die "remote socket path looks unsafe, refusing: $(printf '%s' "$rpath" | comm_show_far --line)"
+  ok "target: $(printf '%s' "${rname:-unnamed}" | comm_show_far --line) (pid $rpid) @ $(printf '%s' "$rpath" | comm_show_far --line)"
 
   # Forward each socket into the OTHER host's real socket dir — the dirs can
   # differ (macOS /tmp/cc-socks vs Linux /run/user/<uid>/cc-socks). The planted
@@ -149,8 +165,8 @@ claude_bridge() {
   local ldir rdir lfwd rfwd
   ldir="$(comm_socket_dir)"; rdir="${rpath%/*}"
   lfwd="$ldir/$rpid.sock"; rfwd="$rdir/$mypid.sock"
-  [ "$ldir" != "$rdir" ] && warn "socket dirs differ (mine=$ldir theirs=$(printf '%s' "$rdir" | comm_show_far)); messages flow, receipts may be suppressed"
-  [ -n "$(_claude_pick local "$rpid")" ] && die "local pid $(printf '%s' "$rpid" | comm_show_far) collides with the remote session id; cannot bridge safely"
+  [ "$ldir" != "$rdir" ] && warn "socket dirs differ (mine=$ldir theirs=$(printf '%s' "$rdir" | comm_show_far --line)); messages flow, receipts may be suppressed"
+  [ -n "$(_claude_pick local "$rpid")" ] && die "local pid $(printf '%s' "$rpid" | comm_show_far --line) collides with the remote session id; cannot bridge safely"
 
   comm_ensure_socket_dir "$ldir"
   on_device "$dev" "mkdir -p $(comm_shq "$rdir") && chmod 700 $(comm_shq "$rdir")" 2>/dev/null || true
@@ -177,7 +193,7 @@ claude_bridge() {
   local i
   for i in $(seq 1 20); do
     if [ -S "$lfwd" ] && [ -e "$(comm_sessions_dir)/$rpid.json" ]; then
-      ok "bridge up: '$(printf '%s' "$rname" | comm_show_far)' now reachable via SendMessage/ListAgents"
+      ok "bridge up: '$(printf '%s' "$rname" | comm_show_far --line)' now reachable via SendMessage/ListAgents"
       log "  tear down with: communicate claude unbridge $dev"
       return 0
     fi
@@ -253,7 +269,9 @@ claude_unbridge() {
     done < "$sd/meta"
     local mypid="${mpath##*/}"; mypid="${mypid%.sock}"
 
-    log "tearing down bridge to $device ..."
+    # The device is read back from the state file: shown as one line.
+    local shown_dev; shown_dev="$(printf '%s' "$device" | comm_show_far --line)"
+    log "tearing down bridge to $shown_dev ..."
     touch "$sd/stop"
     [ -f "$sd/supervisor.pid" ] && comm_kill_hard "$(cat "$sd/supervisor.pid")"
     [ -f "$sd/tunnel.pid" ]     && comm_kill_hard "$(cat "$sd/tunnel.pid")"
@@ -265,6 +283,6 @@ claude_unbridge() {
     [ -n "$lfwd" ] && [ -S "$lfwd" ] && [ -z "$(_claude_pick local "$remote_pid")" ] && rm -f "$lfwd" 2>/dev/null || true
     [ -n "$rfwd" ] && on_device "$device" "rm -f $(comm_shq "$rfwd")" 2>/dev/null || true
     rm -rf "$sd"
-    ok "bridge to $device removed"
+    ok "bridge to $shown_dev removed"
   done
 }

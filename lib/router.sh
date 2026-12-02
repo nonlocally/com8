@@ -13,9 +13,10 @@ _router_agents() {
   comm_need_python
   local as_json=0
   [ "${1:-}" = "--json" ] && as_json=1
-  python3 - "$(comm_sessions_dir)" "$COMM_STATE" "${CLAUDE_CODE_MESSAGING_SOCKET:-}" "$as_json" <<'PY'
+  python3 -I -B - "$(comm_sessions_dir)" "$COMM_STATE" "${CLAUDE_CODE_MESSAGING_SOCKET:-}" "$as_json" \
+    "$COMM_HOME/lib" <<'PY'
 import sys, json, glob, os, mmap
-sessions_dir, state_dir, mysock, as_json = sys.argv[1:5]
+sessions_dir, state_dir, mysock, as_json, lib = sys.argv[1:6]
 cards_dir = os.path.join(state_dir, "cards")
 
 def card_for(sid, name):
@@ -105,13 +106,26 @@ rows.sort(key=lambda x: (x["type"], x["name"]))
 if as_json == "1":
     print(json.dumps(rows))
     raise SystemExit
+# The table's fields come from sidecars (a bridged session's from another
+# machine), cards and chat titles: each shown by com8_text's one-line rule,
+# loaded from this checkout's lib/. If it cannot be loaded, no row is printed.
+sys.path.insert(0, lib)
+try:
+    from com8_text import shown
+except Exception:
+    sys.stderr.write("communicate: text from another machine was not shown: its filter "
+                     "(%s/com8_text.py) could not run\n" % lib)
+    raise SystemExit(70)
+def field(value, width):
+    text = value if isinstance(value, str) else str(value)
+    return shown(text[:width], 500)
 if not rows:
     print("  (no reachable agents)"); raise SystemExit
 print("  %-24s %-8s %-10s %-8s %-16s %s" % ("NAME","TYPE","VIA","STATUS","DIR","DESCRIPTION"))
 for r in rows:
     print("  %-24s %-8s %-10s %-8s %-16s %s" % (
-        r["name"][:24], r["type"], r["via"][:10], r["status"][:8],
-        r["dir"][:16], r["description"][:48]))
+        field(r["name"], 24), r["type"], field(r["via"], 10), field(r["status"], 8),
+        field(r["dir"], 16), field(r["description"], 48)))
 print()
 print("  address by NAME (communicate route <name>); DESCRIPTION = self-described card, else chat title")
 print("  sockets: communicate whereis <name> · full data: communicate agents --json")
@@ -119,11 +133,10 @@ PY
 }
 
 # The table shows other sessions' names, titles and cards, bridged remote
-# sessions' among them: as_json goes out untouched, the table through the
-# one filter for text another machine wrote.
+# sessions' among them: as_json goes out untouched (JSON, ASCII-escaped), and
+# the table shows each field by com8_text's one-line rule.
 router_agents() {
-  if [ "${1:-}" = "--json" ]; then _router_agents "$@"; return; fi
-  _router_agents "$@" | comm_show_far
+  _router_agents "$@"
 }
 
 # Resolve a name to "type\tvia\tsocket".

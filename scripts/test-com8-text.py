@@ -58,7 +58,9 @@ LEGIT = ("line one\nline two\n\tindented with a tab\n"
          "Persian with ZWNJ: می\u200cخواهم\n"
          "CJK: 中文の\u3000テスト\n"
          "family: \U0001F468\u200d\U0001F469\u200d\U0001F467\u200d\U0001F466 heart: \u2764\ufe0f\n"
-         "marks: abc\u200edef\u200fghi\n"
+         "marks: abc\u200edef\u200fghi and ALM \u061c\u0661\u0662\u0663\n"
+         "flags: \U0001F1EF\U0001F1F5 \U0001F1FA\U0001F1E6 skin tones: \U0001F44B\U0001F3FD \U0001F44D\U0001F3FF\n"
+         "combining marks: e\u0301 n\u0303 a\u0308 \u0915\u094d\u0937 \u05e9\u05c1\n"
          "code: C:\\Users\\you\\file.txt and \\n literally")
 MIMIC = "reply from bob:\nreplied (resolved)\n  [7/7] round trip MEASURED"
 
@@ -366,7 +368,6 @@ class Move(unittest.TestCase):
         self.assertIn("  seat      : resumed in beta:%3\n", out)
         self.assertNotIn(MARKER, out)
 
-
 class Pair(unittest.TestCase):
     """pair's step 2 names the version a far installed release reports."""
 
@@ -560,6 +561,19 @@ FAKE_SSH = r"""#!/usr/bin/env bash
 # The far device: answers each remote command with canned text from $FAR.
 cmd="${@: -1}"
 [ -s "$FAR/stderr.txt" ] && cat "$FAR/stderr.txt" >&2
+if [ -n "${FAR_TUNNEL_BIND:-}" ]; then
+  # A tunnel (-N -L <forward>:<far>): bind the forward socket, as ssh does, and stay up.
+  prev=""; fwd=""; tunnel=0
+  for a in "$@"; do
+    [ "$a" = "-N" ] && tunnel=1
+    [ "$prev" = "-L" ] && fwd="${a%%:*}"
+    prev="$a"
+  done
+  if [ "$tunnel" = 1 ] && [ -n "$fwd" ]; then
+    exec python3 -I -B -c 'import socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); time.sleep(120)' "$fwd"
+  fi
+fi
 case "$cmd" in
   true) exit 0;;
   *"codex --version"*) cat "$FAR/version.txt";;
@@ -567,17 +581,69 @@ case "$cmd" in
   *'"queue"'*) cat >/dev/null; cat "$FAR/queueout.txt"; exit "${FAR_QUEUE_RC:-0}";;
   *".claude/sessions/*.json; do"*) cat "$FAR/sidecars.jsonl";;
   *".claude/sessions/*.json 2>/dev/null | wc"*) cat "$FAR/count.txt";;
+  "cat > "*) cat >/dev/null;;
   *) exit 0;;
 esac
 """
+FAKE_TAILSCALE = r"""#!/bin/sh
+# The tailnet's status, from $FAR/tailscale.txt (no file: not running).
+[ -s "$FAR/tailscale.txt" ] || exit 1
+cat "$FAR/tailscale.txt"
+"""
 
 ESCS = "\x1b]0;owned\x07\x1b[2J\u009b31m‮"
+# For whole-output far text (the body rule): tabs, U+3000 and an emoji ZWJ sequence.
 LEGIT_LINE = "مرحبا שלום 中文　テスト \U0001F468‍\U0001F469‍\U0001F467 ❤️ tab\there"
+# For a far value inside a COM8 line (the one-line rule): printable text only.
+LEGIT_ONE = "مرحبا שלום 中文 テスト ❤️ e\u0301 \U0001F1EF\U0001F1F5 \U0001F44B\U0001F3FD"
+# A line COM8 itself prints, after a line break in a far value.
+FORGED = "  ok forged by the far side"
+
+
+def forged_lines(out):
+    """Lines that start as a line COM8 prints, but were written far away (even
+    cut short by a column's width)."""
+    return [line for line in out.split("\n")
+            if line.lstrip().startswith("ok forged") or line.startswith("fardev" + FORGED)]
+
+
+class FilterModes(unittest.TestCase):
+    """com8_text.py's three filter modes, as comm_show_far runs them."""
+
+    def run_mode(self, mode, data):
+        r = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "lib" / "com8_text.py"), mode],
+                           input=data, capture_output=True, timeout=30)
+        return r.returncode, r.stdout.decode("utf-8")
+
+    def test_line_mode_shows_the_whole_input_as_one_line(self):
+        rc, out = self.run_mode("--line", ("bob\n" + FORGED + "\x1b[2J\n").encode("utf-8"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "bob\\x0a" + FORGED + "\\x1b[2J " + MARKER + "\n")
+        rc, out = self.run_mode("--line", (LEGIT_ONE + "\n").encode("utf-8"))
+        self.assertEqual(out, LEGIT_ONE + "\n")
+
+    def test_framed_mode_puts_every_line_behind_the_frame(self):
+        rc, out = self.run_mode("--framed", ("warning\n" + FORGED + "\x1b[2J").encode("utf-8"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, FRAME + "warning\n" + FRAME + FORGED + "\\x1b[2J\n" + FRAME + MARKER + "\n")
+        self.assertEqual(self.run_mode("--framed", b"")[1], "")
+        rc, out = self.run_mode("--framed", (LEGIT_LINE + "\n").encode("utf-8"))
+        self.assertEqual(out, FRAME + LEGIT_LINE + "\n")
+
+    def test_a_byte_that_is_not_utf8_shows_as_its_byte(self):
+        for mode in ("--filter", "--framed", "--line"):
+            rc, out = self.run_mode(mode, b"caf\xe9 \x9b end\n")
+            self.assertIn("caf\\xe9 \\x9b end", out, mode)
+            self.assertIn(MARKER, out, mode)
+            self.assertNotIn("\\udc", out, mode)
+
+    def test_an_unknown_mode_is_refused(self):
+        self.assertEqual(self.run_mode("--bogus", b"x")[0], 2)
 
 
 class BashFrontEnds(unittest.TestCase):
-    """The bash front ends (lib/*.sh) show far text only through
-    comm_show_far, the filter mode of com8_text: one rule, one implementation."""
+    """The bash front ends (bin/communicate, lib/*.sh) show far text only
+    through com8_text: comm_show_far's modes, or its shown in a listing."""
 
     @classmethod
     def setUpClass(cls):
@@ -587,7 +653,7 @@ class BashFrontEnds(unittest.TestCase):
         (cls.root / "run").chmod(0o700)
         (cls.root / "run" / "cc-socks").chmod(0o700)
         (cls.root / "bin" / "ssh").write_text(FAKE_SSH)
-        (cls.root / "bin" / "tailscale").write_text("#!/bin/sh\nexit 1\n")
+        (cls.root / "bin" / "tailscale").write_text(FAKE_TAILSCALE)
         (cls.root / "bin" / "codex").write_text("#!/bin/sh\necho 'fixture: no codex here' >&2\nexit 97\n")
         for f in ("ssh", "tailscale", "codex"):
             (cls.root / "bin" / f).chmod(0o755)
@@ -607,13 +673,20 @@ class BashFrontEnds(unittest.TestCase):
         import shutil
         shutil.rmtree(str(cls.root), ignore_errors=True)
 
+    def setUp(self):
+        self.far()
+        # A bridge folder a failed test left behind must not decide the next one.
+        import shutil
+        shutil.rmtree(str(self.root / "state" / "bridges" / "fardev"), ignore_errors=True)
+
     def far(self, **files):
-        for name in ("stderr.txt", "version.txt", "codexout.jsonl", "queueout.txt", "sidecars.jsonl", "count.txt"):
+        for name in ("stderr.txt", "version.txt", "codexout.jsonl", "queueout.txt", "sidecars.jsonl",
+                     "count.txt", "tailscale.txt"):
             (self.root / "far" / name).write_text(files.get(name.split(".")[0], ""))
 
-    def run_cli(self, *args, cli=None, env=None):
+    def run_cli(self, *args, cli=None, env=None, cwd=None, timeout=90):
         r = subprocess.run([str(cli or ROOT / "bin" / "communicate")] + list(args), env=env or self.env,
-                           capture_output=True, timeout=60)
+                           capture_output=True, timeout=timeout, cwd=cwd)
         return r.returncode, r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
 
     def sidecar(self, name, cwd="/far/work"):
@@ -622,27 +695,100 @@ class BashFrontEnds(unittest.TestCase):
 
     def assertShown(self, out, legit=None):
         self.assertEqual(raw_controls(out), [], out)
+        self.assertEqual(forged_lines(out), [], out)
         if legit is None:
             self.assertIn(MARKER, out)
         else:
             self.assertIn(legit, out)
 
-    def test_ls_shows_far_sidecars_and_stderr_escaped(self):
-        self.far(sidecars=self.sidecar("evil" + ESCS, "/x" + ESCS), stderr="banner " + ESCS + "\n",
-                 version="codex-cli " + ESCS + "\n")
-        self.assertShown(self.run_cli("ls", "fardev")[1])
-        self.far(sidecars=self.sidecar(LEGIT_LINE), version="codex-cli 0.200.0\n")
-        rc, out = self.run_cli("ls", "fardev")
-        self.assertShown(out, legit=LEGIT_LINE[:22])
-        self.assertIn("codex on fardev: codex-cli 0.200.0", out)
+    # -- far values inside COM8's lines: one line each --------------------------------------
 
-    def test_link_shows_far_codex_version_and_count_escaped(self):
-        self.far(version="codex-cli " + ESCS + "\n", count="7" + ESCS + "\n")
-        self.assertShown(self.run_cli("link", "fardev")[1])
+    def test_ls_shows_each_far_sidecar_field_on_one_line(self):
+        self.far(sidecars=self.sidecar("evil" + ESCS + "\n" + FORGED, "/x" + ESCS + "\n" + FORGED),
+                 version="codex-cli 1.0\n" + FORGED + "\n")
+        rc, out = self.run_cli("ls", "fardev")
+        self.assertShown(out)
+        self.assertIn("evil\\x1b]0;owned\\x07", out)
+        self.assertIn("codex on fardev: codex-cli 1.0\\x0a" + FORGED, out)
+        self.far(sidecars=self.sidecar(LEGIT_ONE), version="codex-cli 0.200.0\n")
+        rc, out = self.run_cli("ls", "fardev")
+        self.assertShown(out, legit=LEGIT_ONE[:22])
+        self.assertIn("codex on fardev: codex-cli 0.200.0\n", out)
+        self.assertNotIn(MARKER, out)
+
+    def test_link_shows_the_far_codex_version_and_count_on_one_line(self):
+        self.far(version="codex-cli " + ESCS + "\n" + FORGED + "\n", count="7\n" + FORGED + "\n")
+        rc, out = self.run_cli("link", "fardev")
+        self.assertShown(out)
+        self.assertIn("claude: 7\\x0a" + FORGED, out)
         self.far(version="codex-cli 0.200.0\n", count="3\n")
         rc, out = self.run_cli("link", "fardev")
-        self.assertShown(out, legit="codex: codex-cli 0.200.0")
+        self.assertShown(out, legit="codex: codex-cli 0.200.0\n")
         self.assertIn("claude: 3 session sidecar(s) present", out)
+        self.assertNotIn(MARKER, out)
+
+    def test_link_shows_the_tailnets_line_as_one_line(self):
+        # Two matching status lines: the second would print as a line of its own.
+        self.far(tailscale="100.64.0.7  fardev  you@  linux  active " + ESCS + "\nfardev" + FORGED + "\n",
+                 version="codex-cli 0.200.0\n", count="3\n")
+        rc, out = self.run_cli("link", "fardev")
+        self.assertShown(out)
+        self.assertIn("\\x0afardev" + FORGED, out)
+        self.far(tailscale="100.64.0.7  fardev  you@  linux  active\n", version="codex-cli 0.200.0\n", count="3\n")
+        rc, out = self.run_cli("link", "fardev")
+        self.assertShown(out, legit="tailscale: 100.64.0.7  fardev  you@  linux  active\n")
+        self.assertNotIn(MARKER, out)
+
+    def test_the_agents_table_shows_each_field_on_one_line(self):
+        sess = self.root / "claude" / "sessions" / "3999001.json"
+        try:
+            sess.write_text(json.dumps({"pid": os.getpid(), "name": "x\x1b[2J\n" + FORGED,
+                                        "kind": "interactive", "messagingSocketPath": "/nowhere.sock",
+                                        "status": "idle\n" + FORGED, "startedAt": 1}))
+            rc, out = self.run_cli("agents")
+            self.assertShown(out)
+            self.assertIn("x\\x1b[2J\\x0a  ok forged", out)
+            sess.write_text(json.dumps({"pid": os.getpid(), "name": LEGIT_ONE, "kind": "interactive",
+                                        "messagingSocketPath": "/nowhere.sock", "startedAt": 1}))
+            rc, out = self.run_cli("agents")
+            self.assertShown(out, legit=LEGIT_ONE[:24])
+            self.assertNotIn(MARKER, out)
+        finally:
+            sess.unlink()
+
+    def test_status_shows_a_bridges_peer_name_on_one_line(self):
+        bridge = self.root / "state" / "bridges" / "fardev"
+        bridge.mkdir(parents=True)
+        try:
+            # A meta line ends at its line break; a carriage return can still try to overwrite.
+            (bridge / "meta").write_text("device=fardev\nremote_name=title" + ESCS + "\r" + FORGED + "\n")
+            rc, out = self.run_cli("status")
+            self.assertShown(out)
+            self.assertIn("peer=title\\x1b]0;owned\\x07\\x1b[2J\\x9b31m\\u202e\\x0d" + FORGED, out)
+            self.assertNotIn("\n" + MARKER, out)   # one line: the marker stays on it
+            (bridge / "meta").write_text("device=fardev\nremote_name=" + LEGIT_ONE + "\n")
+            rc, out = self.run_cli("status")
+            self.assertShown(out, legit="peer=" + LEGIT_ONE)
+            self.assertNotIn(MARKER, out)
+        finally:
+            (bridge / "meta").unlink()
+            bridge.rmdir()
+
+    # -- far stderr among COM8's lines: framed ----------------------------------------------
+
+    def test_far_stderr_is_framed(self):
+        self.far(stderr="warning " + ESCS + "\n" + FORGED + "\n", version="codex-cli 0.200.0\n")
+        rc, out = self.run_cli("ls", "fardev")
+        self.assertShown(out)
+        self.assertIn(FRAME + "warning \\x1b]0;owned", out)
+        self.assertIn(FRAME + FORGED + "\n", out)
+        self.assertIn(FRAME + MARKER, out)
+        self.far(stderr="Welcome to " + LEGIT_LINE + "\n", version="codex-cli 0.200.0\n")
+        rc, out = self.run_cli("ls", "fardev")
+        self.assertShown(out, legit=FRAME + "Welcome to " + LEGIT_LINE + "\n")
+        self.assertNotIn(MARKER, out)
+
+    # -- whole-output far text: the body rule (exempt from framing) -------------------------
 
     def test_codex_probe_and_queue_show_far_output_escaped(self):
         self.far(version="codex-cli " + ESCS + "\n", queueout="Queued " + ESCS + "\n")
@@ -668,21 +814,6 @@ class BashFrontEnds(unittest.TestCase):
         self.assertIn(LEGIT, out)
         self.assertNotIn(MARKER, out)
 
-    def test_agents_and_status_show_far_names_escaped(self):
-        sess = self.root / "claude" / "sessions" / "3999001.json"
-        sess.write_text(json.dumps({"pid": os.getpid(), "name": "far" + ESCS, "kind": "interactive",
-                                    "messagingSocketPath": "/nowhere.sock", "startedAt": 1}))
-        bridge = self.root / "state" / "bridges" / "fardev"
-        bridge.mkdir(parents=True)
-        (bridge / "meta").write_text("device=fardev\nremote_name=title" + ESCS + "\n")
-        try:
-            self.assertShown(self.run_cli("agents")[1])
-            self.assertShown(self.run_cli("status")[1])
-        finally:
-            sess.unlink()
-            (bridge / "meta").unlink()
-            bridge.rmdir()
-
     def test_ask_shows_the_reply_escaped(self):
         for reply, legit in (("ANSWER " + ESCS + "\nFAKE: line", None), (LEGIT_LINE, LEGIT_LINE)):
             sock = self.root / "run" / "cc-socks" / "peer.sock"
@@ -705,66 +836,140 @@ class BashFrontEnds(unittest.TestCase):
                 peer.wait(timeout=10)
                 sess.unlink()
 
-    def test_bridge_shows_the_far_sessions_fields_escaped(self):
-        # This session's socket and sidecar (a bridge starts from inside one),
-        # plus a local session with the far pid, so every case stops at the
-        # pid check, before a tunnel or a supervisor would start.
-        mysock = self.root / "run" / "cc-socks" / "3999003.sock"
-        mine = self.root / "claude" / "sessions" / "3999003.json"
-        mine.write_text(json.dumps({"pid": 3999003, "name": "me", "kind": "interactive",
-                                    "messagingSocketPath": str(mysock), "startedAt": 1},
-                                   separators=(",", ":")))
+    # -- the legacy bridge ------------------------------------------------------------------
+
+    def bridge_env(self, sockdir, mypid):
+        """This session (a bridge starts from inside one): its socket variable,
+        and its sidecar where Claude keeps them."""
+        mysock = str(Path(sockdir) / ("%d.sock" % mypid))
+        mine = self.root / "claude" / "sessions" / ("%d.json" % mypid)
+        mine.write_text(json.dumps({"pid": mypid, "name": "me", "kind": "interactive",
+                                    "messagingSocketPath": mysock, "startedAt": 1}, separators=(",", ":")))
+        return dict(self.env, CLAUDE_CODE_MESSAGING_SOCKET=mysock), mine
+
+    def far_session(self, name, path, pid=4343):
+        return json.dumps({"pid": pid, "name": name, "kind": "interactive",
+                           "messagingSocketPath": path, "startedAt": 1}) + "\n"
+
+    def test_bridge_shows_the_far_sessions_fields_on_one_line(self):
+        # Every case stops at the pid check (a local session holds the far
+        # pid), before a tunnel or a supervisor would start.
+        env, mine = self.bridge_env(self.root / "run" / "cc-socks", 3999003)
         local_dir = self.root / "home" / ".claude" / "sessions"
         local_dir.mkdir(parents=True, exist_ok=True)
         clash = local_dir / "4343.json"
         clash.write_text(json.dumps({"pid": 4343, "name": "here", "kind": "interactive",
                                      "messagingSocketPath": "/here/cc-socks/4343.sock"}))
-        env = dict(self.env, CLAUDE_CODE_MESSAGING_SOCKET=str(mysock))
-
-        def far_session(name, path):
-            return json.dumps({"pid": 4343, "name": name, "kind": "interactive",
-                               "messagingSocketPath": path, "startedAt": 1}) + "\n"
         try:
-            # An unsafe far socket path: refused, the path shown escaped (:140).
-            self.far(sidecars=far_session("bob", "/evil" + ESCS + ".sock"))
+            # Not a control character, so not refused up front, but not printable:
+            # a line separator and a bidi override, then a line like COM8's.
+            sep = "\u2028" + FORGED + "\u202e"
+            # An unsafe far socket path (:140).
+            self.far(sidecars=self.far_session("bob", "/evil" + sep + ".sock"))
             rc, out = self.run_cli("claude", "bridge", "fardev", env=env)
             self.assertEqual(rc, 1, out)
-            self.assertIn("remote socket path looks unsafe", out)
+            self.assertIn("remote socket path looks unsafe, refusing: /evil\\u2028" + FORGED, out)
             self.assertShown(out)
-            # A far name and socket dir with escapes: the target line (:141),
-            # the socket-dir warning (:152) and the pid refusal (:153), escaped.
-            self.far(sidecars=far_session("bob" + ESCS, "/far" + ESCS + "/cc-socks/4343.sock"))
+            # The target line (:141), the socket-dir warning (:152) and the pid refusal (:153).
+            self.far(sidecars=self.far_session("bob" + sep, "/far" + sep + "/cc-socks/4343.sock"))
             rc, out = self.run_cli("claude", "bridge", "fardev", env=env)
             self.assertEqual(rc, 1, out)
-            self.assertIn("target: bob", out)
-            self.assertIn("socket dirs differ", out)
+            self.assertIn("target: bob\\u2028" + FORGED + "\\u202e " + MARKER + " (pid 4343)", out)
+            self.assertIn("theirs=/far\\u2028" + FORGED, out)
             self.assertIn("local pid 4343 collides", out)
             self.assertShown(out)
             # Legitimate far fields: unchanged.
-            self.far(sidecars=far_session(LEGIT_LINE, "/far/run/cc-socks/4343.sock"))
+            self.far(sidecars=self.far_session(LEGIT_ONE, "/far/run/cc-socks/4343.sock"))
             rc, out = self.run_cli("claude", "bridge", "fardev", env=env)
             self.assertEqual(rc, 1, out)
-            self.assertIn("target: %s (pid 4343) @ /far/run/cc-socks/4343.sock" % LEGIT_LINE, out)
+            self.assertIn("target: %s (pid 4343) @ /far/run/cc-socks/4343.sock\n" % LEGIT_ONE, out)
             self.assertIn("theirs=/far/run/cc-socks)", out)
             self.assertNotIn(MARKER, out)
         finally:
             mine.unlink()
             clash.unlink()
 
+    def test_a_bridge_comes_up_and_unbridge_takes_it_down(self):
+        # The whole path with a numeric pid: the far tunnel binds the forward
+        # socket, the supervisor plants the far sidecar, "bridge up" (:180)
+        # names the session on one line, and unbridge stops both processes by
+        # their pid files and removes what the bridge made.
+        sockdir = Path(tempfile.mkdtemp(prefix="c8b", dir="/tmp")) / "cc-socks"  # short: AF_UNIX paths
+        sockdir.mkdir(mode=0o700)
+        env, mine = self.bridge_env(sockdir, 3999004)
+        env["FAR_TUNNEL_BIND"] = "1"
+        sd = self.root / "state" / "bridges" / "fardev"
+        planted = self.root / "claude" / "sessions" / "4344.json"
+        lfwd = sockdir / "4344.sock"
+        name = "bob\u2028" + FORGED + " \u202e"
+        self.far(sidecars=self.far_session(name, "/far/run/cc-socks/4344.sock", pid=4344))
+        pids = []
+        try:
+            rc, out = self.run_cli("claude", "bridge", "fardev", env=env)
+            for f in ("supervisor.pid", "tunnel.pid"):
+                if (sd / f).exists():
+                    pids.append(int((sd / f).read_text().strip()))
+            self.assertEqual(rc, 0, out)
+            self.assertIn("bridge up: 'bob\\u2028" + FORGED + " \\u202e " + MARKER + "' now reachable", out)
+            self.assertShown(out)
+            meta = (sd / "meta").read_text()
+            self.assertEqual([l for l in meta.split("\n") if l.startswith("device=")], ["device=fardev"])
+            self.assertTrue(planted.exists() and lfwd.is_socket())
+            self.assertEqual(len(pids), 2, pids)
+            rc, out = self.run_cli("claude", "unbridge", "fardev", env=env)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("tearing down bridge to fardev ...", out)
+            self.assertIn("bridge to fardev removed", out)
+            self.assertEqual(raw_controls(out), [], out)
+            self.assertFalse(sd.exists())
+            self.assertFalse(planted.exists())
+            self.assertFalse(lfwd.exists())
+            deadline = time.time() + 10
+            while time.time() < deadline and any(self.alive(p) for p in pids):
+                time.sleep(0.2)
+            self.assertEqual([p for p in pids if self.alive(p)], [], "supervisor and tunnel stopped")
+        finally:
+            for p in pids:  # our own processes, by the pids their files recorded
+                if self.alive(p):
+                    os.kill(p, 9)
+            import shutil
+            shutil.rmtree(str(sd), ignore_errors=True)
+            for f in (planted, mine):
+                if f.exists():
+                    f.unlink()
+            if lfwd.exists():
+                lfwd.unlink()
+            sockdir.rmdir()
+            sockdir.parent.rmdir()
+
+    @staticmethod
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    def good_meta(self, sockdir, mypid=3999006, rpid=4343):
+        sessions = self.root / "claude" / "sessions"
+        return [("device", "fardev"), ("remote_pid", str(rpid)), ("remote_name", "bob"),
+                ("rpath", "/far/run/cc-socks/%d.sock" % rpid), ("mpath", "%s/%d.sock" % (sockdir, mypid)),
+                ("lfwd", "%s/%d.sock" % (sockdir, rpid)), ("rfwd", "/far/run/cc-socks/%d.sock" % mypid),
+                ("my_sidecar", str(sessions / ("%d.json" % mypid))),
+                ("local_planted", str(sessions / ("%d.json" % rpid)))]
+
     def test_the_bridge_tunnels_stderr_is_shown_escaped(self):
-        # The supervisor's tunnel (:218), run once: a stop file is already
-        # there, so it ends when the (fake) tunnel does.
+        # The supervisor's tunnel (:218), its log being whole-output far text
+        # (the body rule), run once: a stop file is already there, so it ends
+        # when the (fake) tunnel does.
         sd = self.root / "state" / "bridges" / "fardev"
         sd.mkdir(parents=True)
-        mine = self.root / "my-sidecar.json"
+        mine = self.root / "claude" / "sessions" / "3999007.json"
         mine.write_text("{}")
-        planted = self.root / "planted.json"
-        (sd / "meta").write_text("".join("%s=%s\n" % kv for kv in (
-            ("device", "fardev"), ("remote_pid", "4343"), ("remote_name", "bob"),
-            ("rpath", "/far/run/cc-socks/4343.sock"), ("mpath", "/here/cc-socks/1.sock"),
-            ("lfwd", str(self.root / "run" / "cc-socks" / "4343.sock")),
-            ("rfwd", "/far/run/cc-socks/1.sock"), ("my_sidecar", str(mine)),
-            ("local_planted", str(planted)))))
+        meta = self.good_meta("/here/cc-socks", mypid=3999007)
+        (sd / "meta").write_text("".join("%s=%s\n" % kv for kv in meta))
         (sd / "stop").write_text("")
         try:
             for stderr, legit in (("tunnel: " + ESCS + "\n", None),
@@ -775,26 +980,30 @@ class BashFrontEnds(unittest.TestCase):
                 self.assertIn("tunnel: ", out)
                 self.assertShown(out, legit=legit)
         finally:
-            for f in (sd / "meta", sd / "stop", sd / "tunnel.pid", mine, planted):
+            for f in (sd / "meta", sd / "stop", sd / "tunnel.pid", mine):
                 if f.exists():
                     f.unlink()
             sd.rmdir()
-            self.far()
 
     def test_the_filter_fails_closed(self):
-        # A copy of the front end whose filter cannot run: no far text raw.
+        # A copy of the front end whose filter cannot run: no far text raw, in
+        # any mode (the listing, a one-line value, framed stderr).
         import shutil
         copy = self.root / "nofilter"
         shutil.copytree(str(ROOT / "bin"), str(copy / "bin"), symlinks=True)
         shutil.copytree(str(ROOT / "lib"), str(copy / "lib"), symlinks=True)
         if (copy / "lib" / "com8_text.py").exists():
             (copy / "lib" / "com8_text.py").unlink()
-        self.far(sidecars=self.sidecar("evil" + ESCS), version="codex-cli " + ESCS + "\n",
-                 stderr="banner " + ESCS + "\n")
-        rc, out = self.run_cli("ls", "fardev", cli=copy / "bin" / "communicate")
-        self.assertEqual(raw_controls(out), [], out)
-        self.assertNotIn("evil", out)
-        self.assertIn("was not shown: its filter", out)
+        try:
+            self.far(sidecars=self.sidecar("evil" + ESCS), version="codex-cli evil" + ESCS + "\n",
+                     stderr="banner evil" + ESCS + "\n", count="7 evil\n")
+            for args in (("ls", "fardev"), ("link", "fardev")):
+                rc, out = self.run_cli(*args, cli=copy / "bin" / "communicate")
+                self.assertEqual(raw_controls(out), [], out)
+                self.assertNotIn("evil", out)
+                self.assertIn("was not shown: its filter", out)
+        finally:
+            shutil.rmtree(str(copy))
 
 
 def tearDownModule():

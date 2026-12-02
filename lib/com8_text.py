@@ -6,20 +6,23 @@ A peer's card, a far daemon's answer, a far host's output or a message body
 can carry escape sequences, C1 controls, carriage returns and bidi controls
 that would redraw the terminal, change its title or forge a line. Nothing here
 prints raw: every such character becomes a visible \\xNN / \\uNNNN escape, and
-altered text says so.
+altered text says so. A byte that is not UTF-8, in text read as bytes (the
+bash front ends' filter modes), shows as \\xNN too.
 """
 import unicodedata
 
 MARKER = "[non-printable characters shown escaped]"
 
 
-def _escape(c):
+def _escape(c, from_bytes=False):
     o = ord(c)
+    if from_bytes and 0xDC80 <= o <= 0xDCFF:
+        return "\\x%02x" % (o - 0xDC00)   # a byte that was not UTF-8 (_read_text)
     return ("\\x%02x" % o if o < 0x100 else
             "\\u%04x" % o if o < 0x10000 else "\\U%08x" % o)
 
 
-def escaped(value, limit, quote=None):
+def escaped(value, limit, quote=None, from_bytes=False):
     """shown's two halves: the escaped text, and the marker that says it was
     altered. `quote`, when given, is escaped too, so a value can never close
     the quotes it is shown in."""
@@ -35,7 +38,7 @@ def escaped(value, limit, quote=None):
             out.append(c)
         else:
             changed = True
-            out.append(_escape(c))
+            out.append(_escape(c, from_bytes))
     text = "".join(out)
     if len(value) > limit:
         text += "...(+%d more)" % (len(value) - limit)
@@ -95,14 +98,14 @@ def shown_body(text):
     return body + ("\n" + MARKER if changed else "")
 
 
-def _body_escape(text):
+def _body_escape(text, from_bytes=False):
     out, changed = [], False
     for c in text:
         if _body_keeps(c):
             out.append(c)
         else:
             changed = True
-            out.append(_escape(c))
+            out.append(_escape(c, from_bytes))
     return "".join(out), changed
 
 
@@ -116,14 +119,26 @@ def framed(text):
     return "\n".join(BODY_FRAME + line for line in shown_body(text).split("\n"))
 
 
+def _read_text(raw):
+    """Bytes read from another machine as text: a byte that is not UTF-8
+    stays one character (U+DC80-U+DCFF), which the from_bytes escapes show
+    as the byte it was, \\xNN."""
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def _body_line(raw):
+    return _body_escape(_read_text(raw), from_bytes=True)
+
+
 def filter_stream(stdin, stdout):
-    """The bash front ends' one way to show text from another machine: copy
-    `stdin` to `stdout` under shown_body's rule, line by line as it arrives,
-    in this one process. Bytes that are not UTF-8 are escaped too. When
-    anything was escaped, a last line says so."""
-    changed = False
+    """The bash front ends' way to show text from another machine that is the
+    whole output (a reply, a far command's output): copy `stdin` to `stdout`
+    under shown_body's rule, line by line as it arrives, in this one process.
+    A byte that is not UTF-8 shows as \\xNN. When anything was escaped, a last
+    line says so."""
+    changed, line = False, ""
     for raw in iter(stdin.readline, b""):
-        line, line_changed = _body_escape(raw.decode("utf-8", "surrogateescape"))
+        line, line_changed = _body_line(raw)
         changed = changed or line_changed
         stdout.write(line.encode("utf-8"))
         stdout.flush()
@@ -134,10 +149,50 @@ def filter_stream(stdin, stdout):
     return 0
 
 
+def framed_stream(stdin, stdout):
+    """Far text that shares the terminal with COM8's own lines (a far ssh
+    session's stderr): shown_body's rule, every line behind BODY_FRAME, line
+    by line as it arrives. No input, no output; the marker line, when anything
+    was escaped, is framed too."""
+    changed = False
+    for raw in iter(stdin.readline, b""):
+        line, line_changed = _body_line(raw)
+        changed = changed or line_changed
+        stdout.write((BODY_FRAME + line.rstrip("\n") + "\n").encode("utf-8"))
+        stdout.flush()
+    if changed:
+        stdout.write((BODY_FRAME + MARKER + "\n").encode("utf-8"))
+        stdout.flush()
+    return 0
+
+
+LINE_LIMIT = 500
+
+
+def line_stream(stdin, stdout):
+    """Far text that sits inside a line COM8 prints (a far codex's version, a
+    session's name, a device read back from a bridge's state): the whole input
+    as one value under shown's rule, so a line break in it shows as \\x0a and
+    cannot start a line of its own. One trailing line break is dropped first;
+    the result is one line."""
+    text = _read_text(stdin.read())
+    if text.endswith("\n"):
+        text = text[:-1]
+    shown_text, marker = escaped(text, LINE_LIMIT, from_bytes=True)
+    stdout.write((shown_text + marker + "\n").encode("utf-8"))
+    stdout.flush()
+    return 0
+
+
+_MODES = {"--filter": filter_stream, "--framed": framed_stream, "--line": line_stream}
+
+
 if __name__ == "__main__":
-    # `python3 -I -B com8_text.py --filter`: lib/common.sh's comm_show_far.
+    # `python3 -I -B com8_text.py --filter|--framed|--line`: lib/common.sh's
+    # comm_show_far.
     import sys
-    if sys.argv[1:] != ["--filter"]:
-        sys.stderr.write("usage: com8_text.py --filter  (reads stdin, writes it shown)\n")
+    if len(sys.argv) != 2 or sys.argv[1] not in _MODES:
+        sys.stderr.write("usage: com8_text.py --filter|--framed|--line"
+                         "  (reads stdin, writes it shown)\n")
         raise SystemExit(2)
-    raise SystemExit(filter_stream(sys.stdin.buffer, sys.stdout.buffer))
+    raise SystemExit(_MODES[sys.argv[1]](sys.stdin.buffer, sys.stdout.buffer))
