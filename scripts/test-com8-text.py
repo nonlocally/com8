@@ -981,6 +981,11 @@ class BashFrontEnds(unittest.TestCase):
             ({"pid": 4343, "name": "bob", "kind": "interactive",
               "messagingSocketPath": "/x\ndevice=local\n/cc-socks/4343.sock", "startedAt": 1},
              "its socket path holds a control character"),
+            # A sessionId names files here (a transcript glob, a card file).
+            ({"pid": 4343, "name": "bob", "kind": "interactive", "sessionId": "../x",
+              "messagingSocketPath": "/far/run/cc-socks/4343.sock", "startedAt": 1}, "its sessionId is not a plain id"),
+            ({"pid": 4343, "name": "bob", "kind": "interactive", "sessionId": "*",
+              "messagingSocketPath": "/far/run/cc-socks/4343.sock", "startedAt": 1}, "its sessionId is not a plain id"),
         )
         try:
             for sidecar, why in cases:
@@ -1300,6 +1305,23 @@ class BashFrontEnds(unittest.TestCase):
             self.run_cli("claude", "unbridge", "fardev", env=env)
             self.end_live_bridge(sockdir, sd, pids, planted, mine)
 
+    def test_a_far_sessionid_that_turns_hostile_is_no_longer_planted(self):
+        env, sockdir, mine, sd, planted, lfwd, pids, rc, out = self.start_live_bridge(3999012, 4348)
+        try:
+            self.assertEqual(rc, 0, out)
+            planted.unlink()   # a plain sessionId: planted again
+            self.assertTrue(self.wait_for(planted.exists, 15), "the supervisor re-plants")
+            for hostile in ("../x", "*"):
+                self.far(sidecars=json.dumps({"pid": 4348, "name": "bob", "kind": "interactive",
+                                              "sessionId": hostile, "startedAt": 1,
+                                              "messagingSocketPath": "/far/run/cc-socks/4348.sock"}) + "\n")
+                if planted.exists():
+                    planted.unlink()
+                self.assertFalse(self.wait_for(planted.exists, 8), "not planted with sessionId %r" % hostile)
+        finally:
+            self.run_cli("claude", "unbridge", "fardev", env=env)
+            self.end_live_bridge(sockdir, sd, pids, planted, mine)
+
     def test_unbridge_under_another_config_dir_says_why(self):
         # N6-2: the bridge planted under one CLAUDE_CONFIG_DIR, unbridge runs
         # under another: refused, and the refusal names both folders.
@@ -1317,6 +1339,37 @@ class BashFrontEnds(unittest.TestCase):
         finally:
             import shutil
             shutil.rmtree(str(sd), ignore_errors=True)
+
+    def test_the_agents_table_takes_only_a_plain_sessionid_as_a_transcript_name(self):
+        # newest_title globs projects/*/<sessionId>.jsonl: a sessionId with ../
+        # or a glob character must not reach another transcript.
+        sessions = self.root / "claude" / "sessions"
+        projects = self.root / "claude" / "projects"
+        (projects / "p1").mkdir(parents=True)
+        made = []
+
+        def write(path, text):
+            path.write_text(text)
+            made.append(path)
+        try:
+            write(projects / "x.jsonl", json.dumps({"type": "custom-title", "customTitle": "SECRET-DOTDOT"}) + "\n")
+            write(projects / "p1" / "other.jsonl", json.dumps({"type": "custom-title", "customTitle": "SECRET-STAR"}) + "\n")
+            write(projects / "p1" / "abc123.jsonl", json.dumps({"type": "custom-title", "customTitle": "PLAIN-TITLE"}) + "\n")
+            for name, sid in (("dotdot", "../x"), ("star", "*"), ("plain", "abc123")):
+                write(sessions / ("39990%s.json" % len(made)), json.dumps(
+                    {"pid": os.getpid(), "name": name, "sessionId": sid, "kind": "interactive",
+                     "messagingSocketPath": "/nowhere-%s.sock" % name, "startedAt": 1}))
+            rc, out = self.run_cli("agents")
+            rows = {line.split()[0]: line for line in out.split("\n") if line.strip()}
+            self.assertNotIn("SECRET", rows["dotdot"], out)
+            self.assertNotIn("SECRET", rows["star"], out)
+            self.assertNotIn("PLAIN-TITLE", rows["star"], out)
+            self.assertIn("PLAIN-TITLE", rows["plain"], out)
+        finally:
+            for f in made:
+                f.unlink()
+            (projects / "p1").rmdir()
+            projects.rmdir()
 
     @staticmethod
     def alive(pid):

@@ -15,12 +15,17 @@ _router_agents() {
   [ "${1:-}" = "--json" ] && as_json=1
   python3 -I -B - "$(comm_sessions_dir)" "$COMM_STATE" "${CLAUDE_CODE_MESSAGING_SOCKET:-}" "$as_json" \
     "$COMM_HOME/lib" <<'PY'
-import sys, json, glob, os, mmap
+import sys, json, glob, os, mmap, re
 sessions_dir, state_dir, mysock, as_json, lib = sys.argv[1:6]
 cards_dir = os.path.join(state_dir, "cards")
 
+def plain_id(sid):
+    """A sessionId names files here (a card, a transcript glob): only a plain
+    id counts. A bridged session's sidecar was written on another machine."""
+    return isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9_-]+", sid) is not None
+
 def card_for(sid, name):
-    for key in ([sid] if sid else []) + ["name:" + name]:
+    for key in ([sid] if plain_id(sid) else []) + ["name:" + name]:
         p = os.path.join(cards_dir, key.replace("/", "_") + ".json")
         if os.path.exists(p):
             try: return json.load(open(p))
@@ -31,7 +36,7 @@ projects_dir = os.path.join(os.path.dirname(sessions_dir.rstrip("/")), "projects
 def newest_title(sid):
     """Last custom-title record in the session's transcript — scanned from the
     END via mmap.rfind so a huge transcript costs almost nothing."""
-    if not sid:
+    if not plain_id(sid):
         return ""
     for tf in glob.glob(os.path.join(projects_dir, "*", sid + ".jsonl")):
         try:

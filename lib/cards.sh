@@ -28,7 +28,11 @@ if best is None:
     sys.stderr.write("no agent named '%s' (see: communicate agents)\n" % target)
     raise SystemExit(3)
 sid = best.get("sessionId") or ""
-key = sid if sid else "name:" + best.get("name", target)
+# A sessionId names the card file: only a plain id counts (a bridged session's
+# sidecar was written on another machine).
+import re
+plain = isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9_-]+", sid) is not None
+key = sid if plain else "name:" + best.get("name", target)
 sys.stdout.write("%s\t%s" % (key.replace("/", "_"), best.get("name", target)))
 PY
 }

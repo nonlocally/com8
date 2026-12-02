@@ -194,6 +194,10 @@ for key, what in (("name", "name"), ("messagingSocketPath", "socket path")):
         print("its %s is not text" % what); raise SystemExit
     if any(unicodedata.category(c) in ("Cc", "Cs") for c in v):
         print("its %s holds a control character" % what); raise SystemExit
+# A sessionId names files here (a transcript glob, a card file): a plain id only.
+sid = d.get("sessionId")
+if sid is not None and not (isinstance(sid, str) and re.fullmatch("[A-Za-z0-9_-]+", sid)):
+    print("its sessionId is not a plain id"); raise SystemExit
 print("ok")
 '
 }
