@@ -828,6 +828,31 @@ class EveryRefusalWritesNothing(CardFixture):
             self.assertNotIn(argv[0].lstrip("@") if verb is com8._cli_connect else argv[1], links)
 
 
+    def test_a_fleet_key_error_after_the_link_is_shown_on_one_line(self):
+        # This machine's own daemon could not mint the fleet key: its error,
+        # escaped and on one line, then "(the link was not kept)".
+        for name, err, want in (("fk-esc", "fleet key: \x1b[2J\u009b31m bad\nFAKE: ok", None),
+                                ("fk-plain", "fleet key: no ssh-keygen\n", "fleet key: no ssh-keygen (the link was not kept)\n")):
+            for verb, argv in ((com8._cli_connect, self.connect_argv(name + "c", signed_card(fleet=name + "c", user=name + "c"))),
+                               (com8._cli_federate, self.accept_argv(name + "f", signed_card(fleet=name + "f", user=name + "f")))):
+                out = io.StringIO()
+                old = os.environ["HOME"]
+                os.environ["HOME"] = str(self.home)
+                try:
+                    with mock.patch.object(com8, "_ensure_fleet_key", lambda err=err: err), \
+                            contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                        rc = verb(argv)
+                finally:
+                    os.environ["HOME"] = old
+                text = out.getvalue()
+                self.assertEqual(rc, 1, text)
+                self.assertIn("(the link was not kept)", text)
+                if want:
+                    self.assertIn(want, text)
+                else:
+                    self.assertFalse([c for c in text if ord(c) < 32 and c not in "\n\t" or 127 <= ord(c) < 160], text)
+                    self.assertFalse(any(line.startswith("FAKE:") for line in text.split("\n")), text)
+
 def tearDownModule():
     shutil.rmtree(str(T), ignore_errors=True)
 

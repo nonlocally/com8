@@ -5114,7 +5114,7 @@ def _cli_connect(args):
     if bad:
         if not already:
             _call({"op": "unlink", "device": handle})
-        sys.stderr.write("%s (the link was not kept)\n" % bad)
+        sys.stderr.write("%s (the link was not kept)\n" % _err_text({"err": bad}))
         return 1
     if "--no-authkey" not in rest and card.get("pubkey"):
         print("• authorized_keys: %s (restrict, port-forwarding only%s)"
@@ -5297,7 +5297,7 @@ def _cli_federate(args):
         if bad:
             if not already:
                 _call({"op": "unlink", "device": peer_fleet})
-            sys.stderr.write("%s (the link was not kept)\n" % bad)
+            sys.stderr.write("%s (the link was not kept)\n" % _err_text({"err": bad}))
             return 1
         print("federated with %s (fleet link%s). Grant identities with: "
               "communicate com8 grant %s <name>"
