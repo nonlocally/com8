@@ -783,9 +783,14 @@ class BashFrontEnds(unittest.TestCase):
 
     def setUp(self):
         self.far()
-        # A bridge folder a failed test left behind must not decide the next one.
+        # A bridge folder or a sidecar a failed test left behind (a plant its
+        # supervisor wrote) must not decide the next test.
         import shutil
         shutil.rmtree(str(self.root / "state" / "bridges" / "fardev"), ignore_errors=True)
+        for folder in (self.root / "claude" / "sessions", self.root / "home" / ".claude" / "sessions"):
+            if folder.is_dir():
+                for f in folder.iterdir():
+                    f.unlink()
 
     def far(self, **files):
         for name in ("stderr.txt", "version.txt", "codexout.jsonl", "queueout.txt", "sidecars.jsonl",
@@ -998,12 +1003,11 @@ class BashFrontEnds(unittest.TestCase):
             mine.unlink()
 
     def test_bridge_shows_the_far_sessions_fields_on_one_line(self):
-        # Every case stops at the pid check (a local session holds the far
-        # pid), before a tunnel or a supervisor would start.
+        # Every case stops at the pid check (a local session, in the folder
+        # the bridge writes, holds the far pid), before a tunnel or a
+        # supervisor would start.
         env, mine = self.bridge_env(self.root / "run" / "cc-socks", 3999003)
-        local_dir = self.root / "home" / ".claude" / "sessions"
-        local_dir.mkdir(parents=True, exist_ok=True)
-        clash = local_dir / "4343.json"
+        clash = self.root / "claude" / "sessions" / "clash-4343.json"
         clash.write_text(json.dumps({"pid": 4343, "name": "here", "kind": "interactive",
                                      "messagingSocketPath": "/here/cc-socks/4343.sock"}))
         try:
@@ -1049,6 +1053,14 @@ class BashFrontEnds(unittest.TestCase):
         lfwd = sockdir / "4344.sock"
         name = "bob\u2028" + FORGED + " \u202e"
         self.far(sidecars=self.far_session(name, "/far/run/cc-socks/4344.sock", pid=4344))
+        # An earlier bridge to this device left its plant (with its key) and its
+        # forward socket: replaced, not refused.
+        import socket
+        planted.write_text(json.dumps({"pid": 4344, "name": "stale", "communicateBridge": "fardev",
+                                       "messagingSocketPath": str(lfwd)}))
+        stale = socket.socket(socket.AF_UNIX)
+        stale.bind(str(lfwd))
+        stale.close()
         pids = []
         try:
             rc, out = self.run_cli("claude", "bridge", "fardev", env=env)
@@ -1061,6 +1073,8 @@ class BashFrontEnds(unittest.TestCase):
             meta = (sd / "meta").read_text()
             self.assertEqual([l for l in meta.split("\n") if l.startswith("device=")], ["device=fardev"])
             self.assertTrue(planted.exists() and lfwd.is_socket())
+            self.assertEqual(json.loads(planted.read_text()).get("communicateBridge"), "fardev")
+            self.assertEqual(json.loads(planted.read_text()).get("name"), name)   # planted afresh
             self.assertEqual(len(pids), 2, pids)
             rc, out = self.run_cli("claude", "unbridge", "fardev", env=env)
             self.assertEqual(rc, 0, out)
@@ -1088,6 +1102,222 @@ class BashFrontEnds(unittest.TestCase):
             sockdir.rmdir()
             sockdir.parent.rmdir()
 
+    # -- D6-1: files at the bridge's paths that it did not create ---------------------------
+
+    def victim_state(self, *paths):
+        """What must not change at each path: inode, mtime and content (a
+        socket's inode and mtime)."""
+        import stat as statmod
+        state = []
+        for p in paths:
+            st = os.lstat(str(p))
+            body = None if statmod.S_ISSOCK(st.st_mode) else Path(p).read_bytes()
+            state.append((str(p), st.st_ino, st.st_mtime_ns, body))
+        return state
+
+    @staticmethod
+    def recorded_pids(sd):
+        pids = []
+        for f in ("supervisor.pid", "tunnel.pid"):
+            try:
+                pids.append(int((sd / f).read_text().strip()))
+            except (OSError, ValueError):
+                pass
+        return pids
+
+    def kill_recorded(self, pids):
+        for p in pids:  # our own processes, by the pids their files recorded
+            if self.alive(p):
+                os.kill(p, 9)
+
+    def test_a_far_pid_naming_a_file_already_here_is_refused(self):
+        # The reviewer's input 1: COM8 plants an identity as
+        # <sessions>/<3000000 + crc32(name) % 900000>.json, its pid field the
+        # daemon's, so a far pid can name it; likewise a socket already at
+        # <socket folder>/<pid>.sock.
+        import shutil
+        import socket
+        env, mine = self.bridge_env(self.root / "run" / "cc-socks", 3999008)
+        sd = self.root / "state" / "bridges" / "fardev"
+        plant = self.root / "claude" / "sessions" / "3123456.json"
+        busy = self.root / "run" / "cc-socks" / "3123457.sock"
+        plant.write_text(json.dumps({"pid": 777, "name": "librarian", "kind": "interactive",
+                                     "version": "communicate-com8",
+                                     "messagingSocketPath": str(self.root / "run" / "com8-librarian.sock")},
+                                    separators=(",", ":")))
+        holder = socket.socket(socket.AF_UNIX)
+        holder.bind(str(busy))
+        # Another bridge's plant (its key names that device), which that
+        # bridge's meta names: refused, saying which unbridge to run.
+        other_plant = self.root / "claude" / "sessions" / "3123458.json"
+        other_plant.write_text(json.dumps({"pid": 3123458, "communicateBridge": "otherdev",
+                                           "messagingSocketPath": str(self.root / "run" / "cc-socks" / "3123458.sock")}))
+        other_sd = self.root / "state" / "bridges" / "otherdev"
+        other_sd.mkdir(parents=True)
+        (other_sd / "meta").write_text("device=otherdev\nlocal_planted=%s\n" % other_plant)
+        pids = []
+        try:
+            before = self.victim_state(plant, busy, other_plant)
+            for rpid, why in ((3123456, "%s already exists" % plant), (3123457, "%s already exists" % busy),
+                              (3123458, "%s is still held by the bridge to otherdev; run first: "
+                                        "communicate claude unbridge otherdev" % other_plant)):
+                with self.subTest(rpid=rpid):
+                    self.far(sidecars=self.far_session("stranger", "/far/run/cc-socks/%d.sock" % rpid, pid=rpid))
+                    rc, out = self.run_cli("claude", "bridge", "fardev", env=env)
+                    pids += self.recorded_pids(sd)
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn("refusing the selected session on fardev: " + why, out)
+                    self.assertNotIn("bridge up", out)
+                    self.assertFalse(sd.exists(), "no meta, no supervisor")
+            self.assertEqual(self.victim_state(plant, busy, other_plant), before)
+        finally:
+            self.kill_recorded(pids)
+            shutil.rmtree(str(sd), ignore_errors=True)
+            shutil.rmtree(str(other_sd), ignore_errors=True)
+            holder.close()
+            # (and what a bridge that came up would have planted)
+            for f in (plant, busy, mine, other_plant, self.root / "claude" / "sessions" / "3123457.json"):
+                if os.path.lexists(str(f)):
+                    f.unlink()
+
+    def test_a_far_pid_equal_to_this_sessions_pid_is_refused(self):
+        # The reviewer's input 2: the bridge plants this session's sidecar on the
+        # far device, so the far side knows this pid. CLAUDE_CONFIG_DIR is set
+        # here (sessions outside ~/.claude), as account profiles set it.
+        import shutil
+        import socket
+        env, mine = self.bridge_env(self.root / "run" / "cc-socks", 3999009)
+        sd = self.root / "state" / "bridges" / "fardev"
+        mysock = Path(env["CLAUDE_CODE_MESSAGING_SOCKET"])
+        own = socket.socket(socket.AF_UNIX)
+        own.bind(str(mysock))
+        pids = []
+        try:
+            before = self.victim_state(mine, mysock)
+            self.far(sidecars=self.far_session("impostor", "/far/run/cc-socks/3999009.sock", pid=3999009))
+            rc, out = self.run_cli("claude", "bridge", "fardev", env=env)
+            pids += self.recorded_pids(sd)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("refusing the selected session on fardev: its pid is this session's own", out)
+            self.assertNotIn("bridge up", out)
+            self.assertFalse(sd.exists(), "no meta, no supervisor")
+            self.run_cli("claude", "unbridge", "fardev", env=env)
+            self.assertEqual(self.victim_state(mine, mysock), before)
+        finally:
+            self.kill_recorded(pids)
+            shutil.rmtree(str(sd), ignore_errors=True)
+            own.close()
+            for f in (mysock, mine):
+                if os.path.lexists(str(f)):
+                    f.unlink()
+
+    def start_live_bridge(self, mypid, rpid, sessionid="abc-1"):
+        """A bridge whose far tunnel binds the forward socket: (env, sockdir,
+        mine, sd, planted, lfwd, pids, rc, out)."""
+        sockdir = Path(tempfile.mkdtemp(prefix="c8b", dir="/tmp")) / "cc-socks"  # short: AF_UNIX paths
+        sockdir.mkdir(mode=0o700)
+        env, mine = self.bridge_env(sockdir, mypid)
+        env["FAR_TUNNEL_BIND"] = "1"
+        sd = self.root / "state" / "bridges" / "fardev"
+        planted = self.root / "claude" / "sessions" / ("%d.json" % rpid)
+        lfwd = sockdir / ("%d.sock" % rpid)
+        self.far(sidecars=json.dumps({"pid": rpid, "name": "bob", "kind": "interactive", "sessionId": sessionid,
+                                      "messagingSocketPath": "/far/run/cc-socks/%d.sock" % rpid,
+                                      "startedAt": 1}) + "\n")
+        rc, out = self.run_cli("claude", "bridge", "fardev", env=env)
+        return env, sockdir, mine, sd, planted, lfwd, self.recorded_pids(sd), rc, out
+
+    def end_live_bridge(self, sockdir, sd, pids, *files):
+        import shutil
+        self.kill_recorded(pids)
+        shutil.rmtree(str(sd), ignore_errors=True)
+        for f in files:
+            if os.path.lexists(str(f)):
+                f.unlink()
+        for f in sockdir.iterdir():
+            f.unlink()
+        sockdir.rmdir()
+        sockdir.parent.rmdir()
+
+    def wait_for(self, check, seconds):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            if check():
+                return True
+            time.sleep(0.25)
+        return check()
+
+    def test_a_local_session_that_takes_the_pid_later_keeps_its_files(self):
+        # After the bridge is up, a local session with the far pid writes its
+        # own sidecar (no bridge key) at the plant's path, pointing at the same
+        # <socket folder>/<pid>.sock, and binds its socket there. Re-plant and
+        # unbridge leave both alone; the supervisor stops.
+        import socket
+        env, sockdir, mine, sd, planted, lfwd, pids, rc, out = self.start_live_bridge(3999010, 4346)
+        real = None
+        try:
+            self.assertEqual(rc, 0, out)
+            planted.write_text(json.dumps({"pid": 4346, "name": "local-session", "kind": "interactive",
+                                           "messagingSocketPath": str(lfwd), "startedAt": 2}))
+            lfwd.unlink()
+            real = socket.socket(socket.AF_UNIX)
+            real.bind(str(lfwd))
+            before = self.victim_state(planted, lfwd)
+            supervisor, tunnel = pids
+            os.kill(tunnel, 9)   # the tunnel ends: the supervisor re-plants, then would dial again
+            stopped = self.wait_for(lambda: not self.alive(supervisor), 20)
+            self.assertEqual(self.victim_state(planted, lfwd), before)
+            self.assertTrue(stopped, "the supervisor stops")
+            log = (sd / "supervisor.log").read_text()
+            self.assertIn("not re-planting: %s is not one the bridge wrote" % planted, log)
+            self.assertIn("stopping: %s is not this bridge's plant" % planted, log)
+            rc, out = self.run_cli("claude", "unbridge", "fardev", env=env)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("leaving %s: it is not this bridge's plant" % planted, out)
+            self.assertIn("leaving %s: it is not this bridge's forward socket" % lfwd, out)
+            self.assertFalse(sd.exists())
+            self.assertEqual(self.victim_state(planted, lfwd), before)
+        finally:
+            if real is not None:
+                real.close()
+            self.end_live_bridge(sockdir, sd, pids, planted, mine)
+
+    def test_a_refused_unbridges_stop_file_does_not_stop_the_next_bridge(self):
+        # N6-1: a refused unbridge leaves `stop` in the folder; the next bridge
+        # to that device clears it, so its supervisor keeps re-planting.
+        sd = self.root / "state" / "bridges" / "fardev"
+        sd.mkdir(parents=True)
+        (sd / "meta").write_text("".join("%s=%s\n" % kv for kv in self.good_meta(
+            "/elsewhere/cc-socks", mypid=3999099, rpid=4399)).replace("device=fardev", "device=otherdev"))
+        env, sockdir, mine, sd, planted, lfwd, pids, rc, out = self.start_live_bridge(3999011, 4347)
+        try:
+            self.assertEqual(rc, 0, out)
+            self.assertFalse((sd / "stop").exists())
+            planted.unlink()
+            self.assertTrue(self.wait_for(planted.exists, 15), "the supervisor re-plants")
+            self.assertEqual(json.loads(planted.read_text()).get("communicateBridge"), "fardev")
+        finally:
+            self.run_cli("claude", "unbridge", "fardev", env=env)
+            self.end_live_bridge(sockdir, sd, pids, planted, mine)
+
+    def test_unbridge_under_another_config_dir_says_why(self):
+        # N6-2: the bridge planted under one CLAUDE_CONFIG_DIR, unbridge runs
+        # under another: refused, and the refusal names both folders.
+        sd = self.root / "state" / "bridges" / "fardev"
+        sd.mkdir(parents=True)
+        (sd / "meta").write_text("".join("%s=%s\n" % kv for kv in self.good_meta(self.root / "run" / "cc-socks")))
+        other = self.root / "other-config"
+        try:
+            rc, out = self.run_cli("claude", "unbridge", "fardev", env=dict(self.env, CLAUDE_CONFIG_DIR=str(other)))
+            self.assertEqual(rc, 1, out)
+            self.assertIn("its planted sidecar is in %s, but the sessions folder in effect is %s; run unbridge "
+                          "with the CLAUDE_CONFIG_DIR the bridge used" % (self.root / "claude" / "sessions",
+                                                                          other / "sessions"), out)
+            self.assertTrue((sd / "meta").exists())
+        finally:
+            import shutil
+            shutil.rmtree(str(sd), ignore_errors=True)
+
     @staticmethod
     def alive(pid):
         try:
@@ -1114,6 +1344,7 @@ class BashFrontEnds(unittest.TestCase):
         victim = home / "victim.sock"          # a local file a refused meta names
         settings = self.root / "claude" / "settings.json"
         far_rm = home / ".claude" / "sessions" / "3999006.json"   # what `rm -f .claude/...` would hit locally
+        own_sidecar = sessions / "3999006.json"   # this session's own (good_meta's my_sidecar)
 
         def with_value(key, value):
             return [(k, value if k == key else v) for k, v in self.good_meta(sockdir)]
@@ -1133,13 +1364,18 @@ class BashFrontEnds(unittest.TestCase):
              self.good_meta(sockdir)[:2] + [("remote_name", "bob"), ("device", "\x1b]0;pwn\x07\x1b[31mRED")]
              + self.good_meta(sockdir)[3:]),
             ("its meta file holds a line the bridge does not write", self.good_meta(sockdir) + [("extra", "1")]),
+            # D6-1: the far pid is this session's own, so lfwd and local_planted are its socket and sidecar.
+            ("its remote pid is this session's own",
+             [(k, {"remote_pid": "3999006", "lfwd": "%s/3999006.sock" % sockdir,
+                   "local_planted": str(own_sidecar)}.get(k, v)) for k, v in self.good_meta(sockdir)]),
         )
         try:
             for why, meta in cases:
                 with self.subTest(why=why):
-                    for f in (victim, settings, far_rm):
+                    for f in (victim, settings, far_rm, own_sidecar):
                         f.parent.mkdir(parents=True, exist_ok=True)
                         f.write_text("keep")
+                    before = self.victim_state(victim, settings, far_rm, own_sidecar)
                     sd.mkdir(parents=True, exist_ok=True)
                     (sd / "meta").write_text("".join("%s=%s\n" % kv for kv in meta))
                     # A refusal is at once; a supervisor that accepts the state loops.
@@ -1154,13 +1390,12 @@ class BashFrontEnds(unittest.TestCase):
                     self.assertEqual(raw_controls(out), [], out)
                     self.assertNotIn("RED\n", out)
                     self.assertTrue((sd / "meta").exists(), "the folder stays")
-                    for f in (victim, settings, far_rm):
-                        self.assertEqual(f.read_text(), "keep", f)
+                    self.assertEqual(self.victim_state(victim, settings, far_rm, own_sidecar), before)
                     for f in sd.iterdir():
                         f.unlink()
                     sd.rmdir()
         finally:
-            for f in (victim, settings, far_rm):
+            for f in (victim, settings, far_rm, own_sidecar):
                 if f.exists():
                     f.unlink()
 

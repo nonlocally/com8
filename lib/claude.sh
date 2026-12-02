@@ -13,9 +13,17 @@
 #   4. A supervisor keeps the tunnel up and re-plants sidecars so the periodic
 #      "dead peer" sweep self-heals.
 
-# Stream every remote sidecar object, newline-delimited, to stdout.
+# Stream every sidecar object on a device, newline-delimited, to stdout. On
+# this machine it is the folder Claude Code and the bridge write,
+# comm_sessions_dir (CLAUDE_CONFIG_DIR's when that is set), so every local
+# check looks where the bridge plants.
 _claude_sidecars_on() {
   local dev="$1"
+  if comm_is_local "$dev"; then
+    local f
+    for f in "$(comm_sessions_dir)"/*.json; do [ -e "$f" ] && cat "$f" && echo; done
+    return 0
+  fi
   on_device "$dev" 'for f in "$HOME"/.claude/sessions/*.json; do [ -e "$f" ] && cat "$f" && echo; done'
 }
 
@@ -114,8 +122,16 @@ _bridge_state_dir() {
 
 # Rewrite the messagingSocketPath field of a sidecar JSON (stdin -> stdout), so a
 # planted sidecar points at the local forward path rather than the peer's path.
-_rewrite_sock() {
-  python3 -c 'import sys,json; d=json.load(sys.stdin); d["messagingSocketPath"]=sys.argv[1]; json.dump(d,sys.stdout)' "$1"
+# Given a device, it also writes the one key only the bridge writes,
+# communicateBridge=<device>, over any such key in the far JSON: the mark by
+# which re-plant and unbridge know their own plant from a session's sidecar
+# (which can point at the same <socket folder>/<pid>.sock).
+_rewrite_sock() { # <socket> [bridge-device]
+  python3 -I -B -c 'import sys,json
+d=json.load(sys.stdin); d["messagingSocketPath"]=sys.argv[1]
+if len(sys.argv) > 2:
+    d["communicateBridge"]=sys.argv[2]
+json.dump(d,sys.stdout)' "$@"
 }
 
 # Sanity-check a remote-supplied socket path before we bind/forward/remove it.
@@ -218,14 +234,64 @@ _bridge_meta_problem() { # <state-folder>
   if ! _bridge_pid_ok "$bm_remote_pid"; then printf 'its remote pid is not a positive integer'; return; fi
   if ! _bridge_own_sock_ok "$bm_mpath"; then printf 'its own socket is not <folder>/cc-socks/<pid>.sock'; return; fi
   mypid="${bm_mpath##*/}"; mypid="${mypid%.sock}"
+  if [ "$bm_remote_pid" = "$mypid" ]; then printf "its remote pid is this session's own"; return; fi
   if [ "$bm_lfwd" != "${bm_mpath%/*}/$bm_remote_pid.sock" ]; then printf 'its forward socket is not <socket folder>/<remote pid>.sock'; return; fi
-  if [ "$bm_local_planted" != "$sessions/$bm_remote_pid.json" ]; then printf 'its planted sidecar is not <sessions>/<remote pid>.json'; return; fi
+  if [ "$bm_local_planted" != "$sessions/$bm_remote_pid.json" ]; then
+    if [ "${bm_local_planted##*/}" = "$bm_remote_pid.json" ]; then
+      # A bridge made under another CLAUDE_CONFIG_DIR: say which folders.
+      printf 'its planted sidecar is in %s, but the sessions folder in effect is %s; run unbridge with the CLAUDE_CONFIG_DIR the bridge used' \
+        "$(printf '%s' "${bm_local_planted%/*}" | comm_show_far --line)" "$sessions"
+    else
+      printf 'its planted sidecar is not <sessions>/<remote pid>.json'
+    fi
+    return
+  fi
   if ! _valid_sockpath "$bm_rpath" || _comm_has_control "$bm_rpath"; then printf 'its far socket path is not a cc-socks socket'; return; fi
   if [ "$bm_rfwd" != "${bm_rpath%/*}/$mypid.sock" ]; then printf 'its reverse socket is not <far socket folder>/<own pid>.sock'; return; fi
   if [ "${bm_my_sidecar%/*}" != "$sessions" ] || [[ ! "${bm_my_sidecar##*/}" =~ ^[^/]+\.json$ ]]; then
     printf 'its own sidecar is not a file in <sessions>'; return
   fi
   if _comm_has_control "$bm_remote_name"; then printf 'its remote name holds a control character'; return; fi
+}
+
+# Whether <file> is a plant of the bridge to <dev>: a regular file, not a
+# link, carrying communicateBridge=<dev>, the key only _rewrite_sock writes.
+_bridge_planted_ours() { # <file> <dev>
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  python3 -I -B -c 'import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        d = json.load(f)
+except Exception:
+    sys.exit(1)
+sys.exit(0 if isinstance(d, dict) and d.get("communicateBridge") == sys.argv[2] else 1)' "$1" "$2"
+}
+
+# Whether the forward socket <lfwd> is the bridge's to replace or remove: a
+# socket (not a link), not this session's own (<mpath>, and
+# $CLAUDE_CODE_MESSAGING_SOCKET when set), and no sidecar without the bridge's
+# key for <dev> sits at <planted> (a local session would own that pid).
+_bridge_fwd_ours() { # <lfwd> <planted> <mpath> <dev>
+  [ -S "$1" ] && [ ! -L "$1" ] || return 1
+  [ "$1" != "$3" ] && [ "$1" != "${CLAUDE_CODE_MESSAGING_SOCKET:-}" ] || return 1
+  if [ -e "$2" ] || [ -L "$2" ]; then
+    _bridge_planted_ours "$2" "$4" || return 1
+  fi
+  return 0
+}
+
+# The device of this machine's bridge whose meta names <planted> or <lfwd>
+# (shown as one line), or nothing.
+_bridge_holder_of() { # <planted> <lfwd>
+  local meta
+  for meta in "$COMM_STATE"/bridges/*/meta; do
+    [ -f "$meta" ] || continue
+    _bridge_meta_read "$meta"
+    if [ "$bm_local_planted" = "$1" ] || [ "$bm_lfwd" = "$2" ]; then
+      printf '%s' "$bm_device" | comm_show_far --line
+      return 0
+    fi
+  done
 }
 
 # Establish the bridge. Usage: claude_bridge <device> [selector]
@@ -272,6 +338,28 @@ claude_bridge() {
   ldir="$(comm_socket_dir)"; rdir="${rpath%/*}"
   lfwd="$ldir/$rpid.sock"; rfwd="$rdir/$mypid.sock"
   [ "$ldir" != "$rdir" ] && warn "socket dirs differ (mine=$ldir theirs=$(printf '%s' "$rdir" | comm_show_far --line)); messages flow, receipts may be suppressed"
+  # The bridge creates <sessions>/<pid>.json and <socket folder>/<pid>.sock,
+  # and unbridge removes them: never this session's own, and never over a
+  # file that is already there (a COM8 identity's sidecar, another session's
+  # socket, an earlier bridge's leftovers).
+  [ "$rpid" != "$mypid" ] || die "refusing the selected session on $dev: its pid is this session's own"
+  # An earlier bridge to this device may have left its own plant (marked with
+  # its key) and, beside it, its forward socket: those are replaced. Anything
+  # else there is refused; a socket with no such plant beside it among them.
+  local planted taken="" holder stale=0
+  planted="$(comm_sessions_dir)/$rpid.json"
+  if [ -e "$planted" ] || [ -L "$planted" ]; then
+    if _bridge_planted_ours "$planted" "$dev"; then stale=1; else taken="$planted"; fi
+  fi
+  if [ -z "$taken" ] && { [ -e "$lfwd" ] || [ -L "$lfwd" ]; }; then
+    if [ "$stale" != 1 ] || ! _bridge_fwd_ours "$lfwd" "$planted" "$mysock" "$dev"; then taken="$lfwd"; fi
+  fi
+  if [ -n "$taken" ]; then
+    holder="$(_bridge_holder_of "$planted" "$lfwd")"
+    [ -z "$holder" ] || die "refusing the selected session on $dev: $taken is still held by the bridge to $holder; run first: communicate claude unbridge $holder"
+    die "refusing the selected session on $dev: $taken already exists, and the bridge never replaces a file it did not create"
+  fi
+  rm -f "$planted" "$lfwd"   # nothing, or this device's stale plant and forward socket (checked above)
   [ -n "$(_claude_pick local "$rpid")" ] && die "local pid $(printf '%s' "$rpid" | comm_show_far --line) collides with the remote session id; cannot bridge safely"
 
   comm_ensure_socket_dir "$ldir"
@@ -289,6 +377,9 @@ claude_bridge() {
   } > "$sd/meta"
 
   log "planting sidecars + launching supervised tunnel ..."
+  # A stop file left by an earlier unbridge (one that was refused) would end
+  # the new supervisor after its first cycle.
+  rm -f "$sd/stop"
   # Launch the supervisor detached. It owns the tunnel + periodic re-planting.
   nohup "$COMM_HOME/bin/communicate" __supervise-claude "$dev" >"$sd/supervisor.log" 2>&1 &
   local sup=$!
@@ -336,7 +427,13 @@ _claude_supervise() {
     # its socket path rewritten to our forward path.
     local j; j="$(_claude_pick "$dev" "$remote_pid" 2>/dev/null)"
     if [ -n "$j" ] && [ "$(printf '%s' "$j" | _claude_far_sidecar_check 2>/dev/null)" = "ok" ]; then
-      printf '%s' "$j" | _rewrite_sock "$lfwd" > "$local_planted" 2>/dev/null || true
+      # Written only where nothing is yet, or over this bridge's own plant.
+      if { [ ! -e "$local_planted" ] && [ ! -L "$local_planted" ]; } \
+          || _bridge_planted_ours "$local_planted" "$dev"; then
+        printf '%s' "$j" | _rewrite_sock "$lfwd" "$dev" > "$local_planted" 2>/dev/null || true
+      else
+        err "not re-planting: $local_planted is not one the bridge wrote"
+      fi
     fi
     # Remote: our sidecar, socket path rewritten to the remote forward path.
     _rewrite_sock "$rfwd" < "$my_sidecar" 2>/dev/null | write_file_on "$dev" ".claude/sessions/$mypid.json" 2>/dev/null || true
@@ -346,6 +443,17 @@ _claude_supervise() {
   trap 'touch "$sd/stop"; [ -n "$tpid" ] && kill "$tpid" 2>/dev/null; exit 0' TERM INT
   while :; do
     _replant
+    # The pid may since belong to a local session (its sidecar, without the
+    # bridge's key, at the plant's path), and StreamLocalBindUnlink replaces
+    # what is at the forward path: only ever the bridge's own. Else stop.
+    if { [ -e "$local_planted" ] || [ -L "$local_planted" ]; } && ! _bridge_planted_ours "$local_planted" "$dev"; then
+      err "stopping: $local_planted is not this bridge's plant (a local session may hold pid $remote_pid now)"
+      break
+    fi
+    if { [ -e "$lfwd" ] || [ -L "$lfwd" ]; } && ! _bridge_fwd_ours "$lfwd" "$local_planted" "$mpath" "$dev"; then
+      err "stopping: $lfwd is not this bridge's forward socket, and the tunnel would replace it"
+      break
+    fi
     ssh "${COMM_SSH_OPTS[@]}" -o StreamLocalBindUnlink=yes -o ExitOnForwardFailure=yes -N \
         -L "$lfwd:$rpath" -R "$rfwd:$mpath" -- "$dev" 2> >(comm_show_far >&2) &
     tpid=$!
@@ -393,14 +501,29 @@ claude_unbridge() {
       continue
     fi
     local device="$bm_device" remote_pid="$bm_remote_pid" lfwd="$bm_lfwd" rfwd="$bm_rfwd"
-    local local_planted="$bm_local_planted"
-    local mypid="${bm_mpath##*/}"; mypid="${mypid%.sock}"
+    local local_planted="$bm_local_planted" mpath="$bm_mpath"
+    local mypid="${mpath##*/}"; mypid="${mypid%.sock}"
     sleep 1
-    # Remove the sidecars we planted (never touch real ones).
-    rm -f "$local_planted" 2>/dev/null || true
+    # Only what the bridge made is removed: its plant (marked with its key for
+    # this device) and its forward socket. Anything else at those paths (a
+    # local session that holds the pid now, this session's own files) is
+    # left, and said.
+    if [ -e "$local_planted" ] || [ -L "$local_planted" ]; then
+      if _bridge_planted_ours "$local_planted" "$device"; then
+        rm -f "$local_planted" 2>/dev/null || true
+      else
+        warn "leaving $local_planted: it is not this bridge's plant"
+      fi
+    fi
     on_device "$device" "rm -f .claude/sessions/$mypid.json" 2>/dev/null || true
-    # Remove forwarded sockets (ours), never a real local session's socket.
-    [ -S "$lfwd" ] && [ -z "$(_claude_pick local "$remote_pid")" ] && rm -f "$lfwd" 2>/dev/null || true
+    if [ -e "$lfwd" ] || [ -L "$lfwd" ]; then
+      if _bridge_fwd_ours "$lfwd" "$local_planted" "$mpath" "$device" \
+          && [ -z "$(_claude_pick local "$remote_pid")" ]; then
+        rm -f "$lfwd" 2>/dev/null || true
+      else
+        warn "leaving $lfwd: it is not this bridge's forward socket"
+      fi
+    fi
     on_device "$device" "rm -f $(comm_shq "$rfwd")" 2>/dev/null || true
     rm -rf "$sd"
     ok "bridge to $shown_dev removed"
