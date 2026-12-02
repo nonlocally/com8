@@ -3925,10 +3925,11 @@ _framed = com8_text.framed
 
 
 def _err_text(r, default="failed"):
-    """A daemon's error for the terminal. It can carry another machine's words
-    (a send or reply relayed to a far daemon, a link, a seat), so it is one
-    line through _shown, as the ask, seat and link-check errors are: no
-    control character and no line break of its own reach the screen."""
+    """A daemon's error for the terminal, at every CLI print of one. It can
+    carry another machine's words (a send or reply relayed to a far daemon, a
+    link, a seat), so it is one line through _shown: a trailing line break is
+    dropped, and no control character and no line break of its own reach the
+    screen."""
     err = r.get("err") or default
     if isinstance(err, str):
         err = err.rstrip("\n")
@@ -4834,7 +4835,7 @@ def _cli_pair(args):
     else:
         r = _call(dict({"op": "link", "device": fardev}, **transport))
         if not r.get("ok"):
-            print("  [4/7] link here -> there    FAILED: %s" % _shown(r.get("err") or "failed", 300))
+            print("  [4/7] link here -> there    FAILED: %s" % _err_text(r, "failed"))
             return 1
         print("  [4/7] link here -> there    created (%s)"
               % (transport.get("addr") or transport.get("sock")))
@@ -4898,7 +4899,7 @@ def _cli_pair(args):
         fwd_ms = None
         fail = 1
     else:
-        fwd_line = "here->there FAILED (%s)" % _shown(fwd.get("err"), 500)
+        fwd_line = "here->there FAILED (%s)" % _err_text(fwd, "failed")
         fail = 1
     rev_ms = None
     if not far_current:
@@ -4917,7 +4918,7 @@ def _cli_pair(args):
                     rev_ms = rev["rtt_ms"]
                     rev_line = "there->here %d ms" % rev_ms
                 elif not rev.get("ok"):
-                    rev_line = "there->here FAILED (%s)" % _shown(rev.get("err"), 500)
+                    rev_line = "there->here FAILED (%s)" % _err_text(rev, "failed")
             except ValueError:
                 pass
         if rev_ms is None:
@@ -5132,7 +5133,7 @@ def _cli_connect(args):
             # Never leave the loop silently open: if we can't sign a card
             # (e.g. OpenSSH < 8.0), say so and name the manual fallback.
             print("\n! Could not produce your counter-code (%s)."
-                  % (mineS.get("err") or "card signing failed"))
+                  % _err_text(mineS, "card signing failed"))
             print("  Send @%s your card another way:  communicate com8 federate "
                   "invite %s   (or update OpenSSH to >= 8.0 for signed cards)"
                   % (handle, handle))
@@ -5155,7 +5156,7 @@ def _cli_connect(args):
         if chk.get("transport") == "up" and chk.get("err"):
             # The wire worked; the far daemon answered with a real error —
             # show it instead of mislabeling a measured state as pending.
-            print("• transport up, but the far daemon errored: %s" % _shown(chk["err"]))
+            print("• transport up, but the far daemon errored: %s" % _err_text(chk, "far error"))
         else:
             print("• transport pending — expected on first contact: their side "
                   "hasn't linked back yet.\n  Mail you send will queue durably "
@@ -5676,7 +5677,7 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
             report.append("  seat      : resumed in %s" % _shown(r.get("seat")))
         else:
             report.append("  seat      : not spawned (%s) — resume there: claude --resume %s"
-                  % (_shown(r.get("err"), 300), sid))
+                  % (_err_text(r, "failed"), sid))
     elif sid:
         report.append("  resume    : (on %s) cd %s && claude --resume %s"
               % (dev, rproj if transcript else "~", sid))
@@ -5852,7 +5853,7 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
         if as_json:
             print(json.dumps(reply))
         else:
-            _say((reply.get("err") or "timeout") + "\n")
+            _say(_err_text(reply, "timeout") + "\n")
         return code
 
     req = {"op": "wait", "name": name, "timeout": to, "unread": True}
@@ -6191,7 +6192,7 @@ def cli_call(argv):
             print("reply from %s:" % _shown(r.get("from") or rest[0]))
             print(_framed(r.get("reply", "")))
         else:
-            sys.stderr.write(_shown(r.get("err") or "failed", 500) + "\n")
+            sys.stderr.write(_err_text(r, "failed") + "\n")
         return 0 if r.get("ok") else 1
     if op == "reply":
         literal = []
@@ -6446,7 +6447,7 @@ def cli_call(argv):
             r = _call(req, timeout=40)
             # A remote seat op returns the far daemon's own result: shown.
             print(json.dumps(r) if want_json else
-                  _shown(r.get("seat")) if r.get("ok") else _shown(r.get("err") or "failed", 500))
+                  _shown(r.get("seat")) if r.get("ok") else _err_text(r, "failed"))
             return 0 if r.get("ok") else 1
         if sub in ("send",):
             if len(sargs) < 2:
@@ -6457,7 +6458,7 @@ def cli_call(argv):
             if r.get("ok"):
                 print("sent")
                 return 0
-            sys.stderr.write(_shown(r.get("err") or "failed", 500) + "\n")
+            sys.stderr.write(_err_text(r, "failed") + "\n")
             return 2 if r.get("sent") else 1
         if sub == "read":
             raw = "--raw" in sargs
@@ -6478,12 +6479,12 @@ def cli_call(argv):
                 # --json is how a tool takes the content.
                 print(_shown_body(r.get("screen", "")))
                 return 0
-            sys.stderr.write(_shown(r.get("err") or "failed", 500) + "\n")
+            sys.stderr.write(_err_text(r, "failed") + "\n")
             return 1
         if sub == "state":
             req["seat"] = sargs[0] if sargs else ""
             r = _call(req)
-            print(_shown(r.get("state")) if r.get("ok") else _shown(r.get("err") or "failed", 500))
+            print(_shown(r.get("state")) if r.get("ok") else _err_text(r, "failed"))
             return 0 if r.get("ok") else 1
         if sub == "wait":
             to = 120.0
@@ -6497,7 +6498,7 @@ def cli_call(argv):
             req.update({"seat": sargs[0] if sargs else "",
                         "decision": "deny" if "--deny" in sargs else "allow"})
             r = _call(req)
-            print(_shown(r.get("responded")) if r.get("ok") else _shown(r.get("err") or "failed", 500))
+            print(_shown(r.get("responded")) if r.get("ok") else _err_text(r, "failed"))
             return 0 if r.get("ok") else 1
         if sub == "bind":
             relay = "--relay" in sargs
@@ -6509,12 +6510,12 @@ def cli_call(argv):
             req.update({"seat": pos[0], "name": pos[1], "relay": relay})
             r = _call(req)
             print(("bound (mail relay ON)" if relay else "bound")
-                  if r.get("ok") else _shown(r.get("err") or "failed", 500))
+                  if r.get("ok") else _err_text(r, "failed"))
             return 0 if r.get("ok") else 1
         if sub in ("kill", "interrupt"):
             req["seat"] = sargs[0] if sargs else ""
             r = _call(req)
-            print("ok" if r.get("ok") else _shown(r.get("err") or "failed", 500))
+            print("ok" if r.get("ok") else _err_text(r, "failed"))
             return 0 if r.get("ok") else 1
         sys.stderr.write("unknown seat op: %s\n" % sub)
         return 1
@@ -6677,7 +6678,7 @@ def cli_call(argv):
                       % (args[0], r.get("rtt_ms", -1)))
             else:
                 # A far daemon's own error text can come back here: shown.
-                sys.stderr.write(_shown(r.get("err") or "link check failed", 500) + "\n")
+                sys.stderr.write(_err_text(r, "link check failed") + "\n")
             return 0 if r.get("ok") else 1
         req = {"op": op, "device": args[0]}
         if "--sock" in args:

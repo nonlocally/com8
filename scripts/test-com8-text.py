@@ -162,7 +162,8 @@ class DaemonErrors(unittest.TestCase):
     reply relayed to a far daemon, a link, a spawned seat's text): every one
     reaches the terminal as one escaped line, and a legitimate one unchanged."""
 
-    HOSTILE_ERR = "refused: \x1b[2J\x1b]0;owned\x07 \u009b31m \u202eevil\r\nFAKE: ok"
+    # Its line break is followed by a line COM8 prints itself (send's answer).
+    HOSTILE_ERR = "refused: \x1b[2J\x1b]0;owned\x07 \u009b31m \u202eevil\r\nrouted: bob@beta"
     LEGIT_ERR = "refused 'bob@beta': \u0645\u0631\u062d\u0628\u0627 \u4f60\u597d (no route to beta)"
 
     # Each cli_call site that writes a daemon's error, by the words that reach it.
@@ -186,6 +187,15 @@ class DaemonErrors(unittest.TestCase):
         ("init", ["init", "--handle", "me"]),
         ("link", ["link", "beta", "--addr", "user@host"]),
         ("unlink", ["unlink", "beta"]),
+        ("ask", ["ask", "bob", "q", "--from", "alice"]),
+        ("seat spawn", ["seat", "spawn", "--device", "beta", "--", "bash"]),
+        ("seat send", ["seat", "send", "beta:%1", "hi"]),
+        ("seat read", ["seat", "read", "beta:%1"]),
+        ("seat state", ["seat", "state", "beta:%1"]),
+        ("seat respond", ["seat", "respond", "beta:%1"]),
+        ("seat bind", ["seat", "bind", "beta:%1", "alice"]),
+        ("seat kill", ["seat", "kill", "beta:%1"]),
+        ("link --check", ["link", "beta", "--check"]),
     )
 
     def test_each_daemon_error_reaches_the_terminal_escaped(self):
@@ -197,6 +207,7 @@ class DaemonErrors(unittest.TestCase):
                 self.assertIn("\\x1b[2J", out)
                 self.assertIn(MARKER, out)
                 self.assertEqual(out.count("\n"), 1, out)  # no line of its own
+                self.assertFalse(any(line.startswith("routed:") for line in out.split("\n")), out)
 
     def test_a_legitimate_daemon_error_is_unchanged(self):
         for site, argv in self.SITES:
@@ -231,7 +242,7 @@ class DaemonErrors(unittest.TestCase):
             if want is not None:
                 self.assertEqual(out, want)
 
-    def test_pairs_link_step_shows_the_daemons_error_escaped(self):
+    def pair_with_link_error(self, err):
         def far_side(addr, cmd, timeout=25):
             if cmd == "true":
                 return 0, ""
@@ -245,7 +256,7 @@ class DaemonErrors(unittest.TestCase):
             if req.get("op") == "user":
                 return {"ok": True, "device": "mydev", "user": {"handle": "me"}}
             if req.get("op") == "link":
-                return {"ok": False, "err": self.HOSTILE_ERR}
+                return {"ok": False, "err": err}
             return {"ok": False, "err": "fixture"}
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as state, \
@@ -255,8 +266,97 @@ class DaemonErrors(unittest.TestCase):
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             rc = com8._cli_pair(["user@host", "--addr-me", "me@hub"])
         self.assertEqual(rc, 1, out.getvalue())
-        self.assertIn("link here -> there    FAILED: refused: \\x1b[2J", out.getvalue())
-        self.assertEqual(raw_controls(out.getvalue()), [], out.getvalue())
+        return out.getvalue()
+
+    def test_pairs_link_step_shows_the_daemons_error_escaped(self):
+        out = self.pair_with_link_error(self.HOSTILE_ERR)
+        self.assertIn("link here -> there    FAILED: refused: \\x1b[2J", out)
+        self.assertEqual(raw_controls(out), [], out)
+        self.assertFalse(any(line.startswith("routed:") for line in out.split("\n")), out)
+
+    def test_pairs_link_step_drops_an_errors_trailing_line_break(self):
+        out = self.pair_with_link_error("invalid device name\n")
+        self.assertIn("link here -> there    FAILED: invalid device name\n", out)
+        self.assertNotIn(MARKER, out)
+
+    def pair_round_trips(self, err):
+        """pair through step 7, with both round-trip checks answering `err`."""
+        def far_side(addr, cmd, timeout=25):
+            if cmd == "true":
+                return 0, ""
+            if "current/vendor/bin/com8;" in cmd:
+                return 0, "/far/share/communicate/current/vendor/bin/com8"
+            if "status --json" in cmd:
+                return 0, json.dumps({"self": {"device": "fardev", "version": com8.COM8_VERSION}})
+            if " --check --json" in cmd:
+                return 0, json.dumps({"ok": False, "err": err})
+            return 0, ""
+
+        def near_daemon(req, timeout=10.0):
+            op = req.get("op")
+            if op == "user":
+                return {"ok": True, "device": "mydev", "user": {"handle": "me"}}
+            if op == "link":
+                return {"ok": True}
+            if op == "link-check":
+                return {"ok": False, "transport": "up", "err": err}
+            return {"ok": False, "err": "fixture"}
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as state, \
+                mock.patch.object(com8, "_pair_ssh", far_side), \
+                mock.patch.object(com8, "_call", near_daemon), \
+                mock.patch.dict(os.environ, {"COMM_STATE": state}), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            com8._cli_pair(["user@host", "--addr-me", "me@hub"])
+        return out.getvalue()
+
+    def test_pairs_round_trip_errors_are_shown_on_one_line(self):
+        out = self.pair_round_trips(self.HOSTILE_ERR)
+        self.assertIn("here->there FAILED (refused: \\x1b[2J", out)
+        self.assertIn("there->here FAILED (refused: \\x1b[2J", out)
+        self.assertEqual(raw_controls(out), [], out)
+        self.assertFalse(any(line.startswith("routed:") for line in out.split("\n")), out)
+        out = self.pair_round_trips("far broke\n")
+        self.assertIn("here->there FAILED (far broke)    there->here FAILED (far broke)\n", out)
+        self.assertNotIn(MARKER, out)
+
+    def test_a_refused_pull_shows_the_daemons_error_on_one_line(self):
+        # `wait --unread` talks to the daemon's socket itself: a stand-in
+        # daemon answers the one request with a refusal.
+        import socket
+        import threading
+        sock_path = os.path.join(com8.state_root(), "com8.sock")
+        os.makedirs(os.path.dirname(sock_path), exist_ok=True)
+        for err, want in ((self.HOSTILE_ERR, None), ("not claimed here\n", "not claimed here\n"),
+                          (self.LEGIT_ERR, self.LEGIT_ERR + "\n")):
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            if os.path.exists(sock_path):
+                os.unlink(sock_path)
+            server.bind(sock_path)
+            server.listen(1)
+
+            def answer(server=server, err=err):
+                conn, _ = server.accept()
+                with conn:
+                    conn.recv(65536)
+                    conn.sendall((json.dumps({"ok": False, "err": err}) + "\n").encode("utf-8"))
+            worker = threading.Thread(target=answer)
+            worker.start()
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = com8.cli_call(["wait", "alice", "--unread", "--timeout", "1"])
+            finally:
+                worker.join(timeout=10)
+                server.close()
+                os.unlink(sock_path)
+            self.assertEqual(rc, 1, out.getvalue())
+            self.assertEqual(raw_controls(out.getvalue()), [], out.getvalue())
+            if want is None:
+                self.assertEqual(out.getvalue().count("\n"), 1, out.getvalue())
+                self.assertIn(MARKER, out.getvalue())
+            else:
+                self.assertEqual(out.getvalue(), want)
 
 
 class SeatRead(unittest.TestCase):
@@ -367,6 +467,14 @@ class Move(unittest.TestCase):
                             seat={"ok": True, "seat": "beta:%3"})
         self.assertIn("  seat      : resumed in beta:%3\n", out)
         self.assertNotIn(MARKER, out)
+
+    def test_the_far_seats_error_drops_its_trailing_line_break(self):
+        rc, out = self.move("/home/u", {"merged_delivered": 1, "merged_undelivered": 0},
+                            seat={"ok": False, "err": "no tmux here\n"})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("  seat      : not spawned (no tmux here) \u2014 resume there", out)
+        self.assertNotIn(MARKER, out)
+
 
 class Pair(unittest.TestCase):
     """pair's step 2 names the version a far installed release reports."""

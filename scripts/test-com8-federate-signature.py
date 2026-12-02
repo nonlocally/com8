@@ -560,6 +560,41 @@ class CardFieldsAreShownSafely(CardFixture):
                 self.assertNoRawControls(out)
                 self.assertEqual((keys, record), ("", None), name)
 
+    def test_the_counter_codes_signing_error_is_shown_on_one_line(self):
+        # connect's own daemon could not sign this device's card: its error,
+        # escaped and on one line, its trailing line break dropped.
+        real_call = com8._call
+        for name, err in (("cc-esc", "cannot sign: " + self.ESC_DEVICE), ("cc-plain", "ssh-keygen too old\n")):
+            def unsigned(req, timeout=10.0, err=err):
+                if req.get("op") == "card" and req.get("signed"):
+                    return {"ok": False, "err": err}
+                return real_call(req, timeout)
+            with mock.patch.object(com8, "_call", unsigned):
+                rc, out, keys, record = self.connect(name, signed_card(fleet=name, user=name))
+            self.assertIn("Could not produce your counter-code (", out, name)
+            if name == "cc-plain":
+                self.assertIn("Could not produce your counter-code (ssh-keygen too old).", out)
+                self.assertNoRawControls(out, marked=False)
+            else:
+                self.assertNoRawControls(out)
+
+    def test_the_far_daemons_error_after_connect_is_shown_on_one_line(self):
+        # The link's check reached the far daemon, which answered an error.
+        real_call = com8._call
+        for name, err in (("fe-esc", "far says: " + self.ESC_DEVICE), ("fe-plain", "far broke\n")):
+            def far_error(req, timeout=10.0, err=err):
+                if req.get("op") == "link-check":
+                    return {"ok": False, "transport": "up", "err": err}
+                return real_call(req, timeout)
+            with mock.patch.object(com8, "_call", far_error):
+                rc, out, keys, record = self.connect(name, signed_card(fleet=name, user=name))
+            self.assertIn("transport up, but the far daemon errored: ", out, name)
+            if name == "fe-plain":
+                self.assertIn("the far daemon errored: far broke\n", out)
+                self.assertNoRawControls(out, marked=False)
+            else:
+                self.assertNoRawControls(out)
+
     def test_an_address_refusal_shows_the_address_escaped(self):
         card = signed_card(fleet="show-e", user="show-e", addr="me@\x1b[31mhost\nFAKE: ok")
         for verb in (self.accept, self.connect):
