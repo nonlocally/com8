@@ -17,6 +17,10 @@ python3 "$ROOT/scripts/test-model-connections.py"
 python3 "$ROOT/scripts/test-com8-seat-unit.py"
 python3 "$ROOT/scripts/test-com8-seat-cli.py"
 python3 "$ROOT/scripts/test-com8-control-token.py"
+python3 -B "$ROOT/scripts/test-com8-ssh-addr.py"
+python3 -B "$ROOT/scripts/test-com8-federate-signature.py"
+python3 -B "$ROOT/scripts/test-com8-mailbox-names.py"
+python3 -B "$ROOT/scripts/test-com8-text.py"
 python3 "$ROOT/scripts/test-com8-lifecycle.py"
 python3 "$ROOT/scripts/test-com8-pull.py"
 python3 -B "$ROOT/scripts/test-com8-send-from.py"
@@ -38,7 +42,10 @@ for suite in com8-seat-menu com8-core com8-seat com8-spawn com8-ask com8-link co
 done
 bash "$ROOT/scripts/test-com8-move.sh"
 bash "$ROOT/scripts/test-ask.sh"
+bash "$ROOT/scripts/test-codex-thread.sh"
 bash "$ROOT/scripts/test-bus.sh"
 node "$ROOT/scripts/test-com8-mcp-interface.mjs"
+node "$ROOT/scripts/test-com8-mcp-codex-thread.mjs"
+node "$ROOT/scripts/test-com8-mcp-reply-token.mjs"
 npm --prefix "$ROOT/packages/communicate" test
 printf 'PASS: retained core, namespace, seat, bus and package regressions\n'

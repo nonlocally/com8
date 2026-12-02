@@ -10,6 +10,7 @@ KERNEL_FILES = tuple(sorted((
     "com8_adopt.py",
     "com8_payload.py",
     "com8_seat.py",
+    "com8_text.py",
     "com8_workspace.py",
     "model_connections.py",
 )))

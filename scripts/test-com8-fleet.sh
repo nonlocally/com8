@@ -103,7 +103,8 @@ c={"v":1,"kind":"com8-card","fleet":"evil","device":"evilbox","addr":"e@evilbox"
    "pubkey":"ssh-ed25519 AAAAreal keyx\nssh-ed25519 AAAABACKDOOR attacker@evil"}
 print(base64.b64encode(json.dumps(c).encode()).decode())')"
 FAKEHOME="$T/fakehome"; mkdir -p "$FAKEHOME/.ssh"
-inj="$(HOME="$FAKEHOME" bcomm com8 federate accept evil --card "$BADCARD" --yes 2>&1)"
+# --allow-unsigned: this unsigned card must reach the key guard itself.
+inj="$(HOME="$FAKEHOME" bcomm com8 federate accept evil --card "$BADCARD" --yes --allow-unsigned 2>&1)"
 if printf '%s' "$inj" | grep -qi 'refusing card\|not a single'; then ok "newline-injected pubkey refused"; else bad "injection not refused (got: $inj)"; fi
 if [ ! -f "$FAKEHOME/.ssh/authorized_keys" ] || ! grep -q 'BACKDOOR' "$FAKEHOME/.ssh/authorized_keys" 2>/dev/null; then ok "no backdoor key written"; else bad "BACKDOOR key landed in authorized_keys"; fi
 

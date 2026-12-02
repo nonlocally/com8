@@ -134,7 +134,7 @@ else bad "poison dead-lettered"; fi
 echo "== ssh transport dial (golden command + graceful failure)"
 cmd="$(acomm com8 link gamma --addr fake@nowhere.invalid --print-cmd 2>/dev/null)"
 case "$cmd" in
-  "ssh -N -o BatchMode=yes -o ConnectTimeout=8 -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StreamLocalBindMask=0177 -o StreamLocalBindUnlink=yes -L $A_STATE/com8/links/gamma.sock:<REMOTE_HOME>/.local/state/communicate/com8/in/alpha.sock fake@nowhere.invalid")
+  "ssh -N -o BatchMode=yes -o ConnectTimeout=8 -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StreamLocalBindMask=0177 -o StreamLocalBindUnlink=yes -L $A_STATE/com8/links/gamma.sock:<REMOTE_HOME>/.local/state/communicate/com8/in/alpha.sock -- fake@nowhere.invalid")
     ok "golden ssh dial command";;
   *) bad "golden ssh dial command (got: $cmd)";;
 esac
