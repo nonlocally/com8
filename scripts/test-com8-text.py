@@ -851,6 +851,44 @@ class BashFrontEnds(unittest.TestCase):
         return json.dumps({"pid": pid, "name": name, "kind": "interactive",
                            "messagingSocketPath": path, "startedAt": 1}) + "\n"
 
+    def test_a_hostile_far_sidecar_is_refused_before_anything_is_written(self):
+        env, mine = self.bridge_env(self.root / "run" / "cc-socks", 3999005)
+        sd = self.root / "state" / "bridges" / "fardev"
+        cases = (
+            # pid = name = ../settings: picked as the newest, it would name ~/.claude/settings.json.
+            ({"pid": "../settings", "name": "../settings", "kind": "interactive",
+              "messagingSocketPath": "/far/run/cc-socks/1.sock", "startedAt": 99}, "its pid is not a positive integer"),
+            ({"pid": 0, "name": "zero", "kind": "interactive",
+              "messagingSocketPath": "/far/run/cc-socks/1.sock", "startedAt": 1}, "its pid is not a positive integer"),
+            ({"pid": 4343.0, "name": "float", "kind": "interactive",
+              "messagingSocketPath": "/far/run/cc-socks/1.sock", "startedAt": 1}, "its pid is not a positive integer"),
+            # D5-1: a line break in the name would add a device= line to meta.
+            ({"pid": 4343, "name": "bob\ndevice=\x1b]0;pwn\x07\x1b[31mRED\n" + FORGED, "kind": "interactive",
+              "messagingSocketPath": "/far/run/cc-socks/4343.sock", "startedAt": 1}, "its name holds a control character"),
+            ({"pid": 4343, "name": "bob", "kind": "interactive",
+              "messagingSocketPath": "/x\ndevice=local\n/cc-socks/4343.sock", "startedAt": 1},
+             "its socket path holds a control character"),
+        )
+        try:
+            for sidecar, why in cases:
+                with self.subTest(why=why, pid=sidecar["pid"]):
+                    self.far(sidecars=json.dumps(sidecar) + "\n")
+                    rc, out = self.run_cli("claude", "bridge", "fardev", env=env)
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn("refusing the selected session on fardev: " + why, out)
+                    self.assertEqual(raw_controls(out), [], out)
+                    self.assertEqual(forged_lines(out), [], out)
+                    self.assertNotIn("RED", out)
+                    self.assertFalse(sd.exists(), "no meta, no supervisor")
+                    self.assertFalse((self.root / "claude" / "settings.json").exists())
+                    self.assertFalse((self.root / "home" / ".claude" / "settings.json").exists())
+                    self.assertEqual(sorted(p.name for p in (self.root / "claude" / "sessions").iterdir()),
+                                     [mine.name])
+                    rc, out = self.run_cli("claude", "unbridge", "fardev", env=env)
+                    self.assertEqual(raw_controls(out), [], out)
+        finally:
+            mine.unlink()
+
     def test_bridge_shows_the_far_sessions_fields_on_one_line(self):
         # Every case stops at the pid check (a local session holds the far
         # pid), before a tunnel or a supervisor would start.
@@ -959,6 +997,64 @@ class BashFrontEnds(unittest.TestCase):
                 ("lfwd", "%s/%d.sock" % (sockdir, rpid)), ("rfwd", "/far/run/cc-socks/%d.sock" % mypid),
                 ("my_sidecar", str(sessions / ("%d.json" % mypid))),
                 ("local_planted", str(sessions / ("%d.json" % rpid)))]
+
+    def test_the_supervisor_and_unbridge_refuse_a_meta_the_bridge_did_not_write(self):
+        sockdir = self.root / "run" / "cc-socks"
+        sessions = self.root / "claude" / "sessions"
+        sd = self.root / "state" / "bridges" / "fardev"
+        home = self.root / "home"
+        victim = home / "victim.sock"          # a local file a refused meta names
+        settings = self.root / "claude" / "settings.json"
+        far_rm = home / ".claude" / "sessions" / "3999006.json"   # what `rm -f .claude/...` would hit locally
+
+        def with_value(key, value):
+            return [(k, value if k == key else v) for k, v in self.good_meta(sockdir)]
+        cases = (
+            ("its remote pid is not a positive integer",
+             [(k, {"remote_pid": "../settings", "lfwd": "%s/../settings.sock" % sockdir,
+                   "local_planted": "%s/../settings.json" % sessions}.get(k, v)) for k, v in self.good_meta(sockdir)]),
+            ("its planted sidecar is not <sessions>/<remote pid>.json", with_value("local_planted", str(settings))),
+            ("its forward socket is not <socket folder>/<remote pid>.sock", with_value("lfwd", str(victim))),
+            ("its own socket is not <folder>/cc-socks/<pid>.sock", with_value("mpath", "%s/abc.sock" % sockdir)),
+            ("its device is this machine", with_value("device", "local")),
+            ("its device is not the one this folder belongs to", with_value("device", "otherdev")),
+            # A pre-F1 meta: a line break in remote_name added a second device= line.
+            ("its meta file names device more than once",
+             self.good_meta(sockdir) + [("device", "local"), ("rfwd", str(victim))]),
+            ("its meta file names device more than once",
+             self.good_meta(sockdir)[:2] + [("remote_name", "bob"), ("device", "\x1b]0;pwn\x07\x1b[31mRED")]
+             + self.good_meta(sockdir)[3:]),
+            ("its meta file holds a line the bridge does not write", self.good_meta(sockdir) + [("extra", "1")]),
+        )
+        try:
+            for why, meta in cases:
+                with self.subTest(why=why):
+                    for f in (victim, settings, far_rm):
+                        f.parent.mkdir(parents=True, exist_ok=True)
+                        f.write_text("keep")
+                    sd.mkdir(parents=True, exist_ok=True)
+                    (sd / "meta").write_text("".join("%s=%s\n" % kv for kv in meta))
+                    # A refusal is at once; a supervisor that accepts the state loops.
+                    rc, out = self.run_cli("__supervise-claude", "fardev", timeout=20)
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn("refusing the bridge state for fardev: " + why, out)
+                    self.assertFalse((sd / "tunnel.pid").exists(), out)
+                    rc, out = self.run_cli("claude", "unbridge", "fardev", cwd=str(home))
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn("its folder is left in place", out)
+                    self.assertIn(why, out)
+                    self.assertEqual(raw_controls(out), [], out)
+                    self.assertNotIn("RED\n", out)
+                    self.assertTrue((sd / "meta").exists(), "the folder stays")
+                    for f in (victim, settings, far_rm):
+                        self.assertEqual(f.read_text(), "keep", f)
+                    for f in sd.iterdir():
+                        f.unlink()
+                    sd.rmdir()
+        finally:
+            for f in (victim, settings, far_rm):
+                if f.exists():
+                    f.unlink()
 
     def test_the_bridge_tunnels_stderr_is_shown_escaped(self):
         # The supervisor's tunnel (:218), its log being whole-output far text
