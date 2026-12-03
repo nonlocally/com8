@@ -10,6 +10,7 @@ Every test has a real isolated daemon and stand-in sessions: processes that writ
 their own child, as the session's MCP server does. No model, no tmux and no network. Tests named on the command line
 (ClaimSessionTest.test_...) are the only ones run.
 """
+import calendar
 import json
 import os
 from pathlib import Path
@@ -911,14 +912,43 @@ class ClaimSessionTest(unittest.TestCase):
         session.rewrite_record(sessionId="conversation-1")
         self.never_pushed(session, "not for the new process", seconds=2)
 
+    @staticmethod
+    def ps_start(pid):
+        """`ps -o lstart=` for `pid`, read in UTC as the daemon reads it, and how long ps took."""
+        began = time.monotonic()
+        try:
+            out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=10,
+                                 env=dict(os.environ, LC_ALL="C", TZ="UTC")).stdout.strip()
+        except (OSError, subprocess.SubprocessError) as e:
+            out = "unreadable: %s" % e
+        return out, time.monotonic() - began
+
+    def reused_pid_view(self, first, later, record, seen):
+        """The daemon's view in the reused-pid test: the two processes' starts, the record's, the binding, and the
+        end of the daemon's log."""
+        lines = ["later (pid %d) start when its record was written: %r (ps took %.2f s)" % ((later.pid,) + seen)]
+        for label, pid in (("later", later.pid), ("first", first.pid)):
+            lines.append("%s (pid %d) start now: %r (ps took %.2f s)" % ((label, pid) + self.ps_start(pid)))
+        at = record.get("startedAt")
+        lines.append("record procStart %r, startedAt %r (%s UTC)" % (
+            record.get("procStart"), at, time.strftime("%H:%M:%S", time.gmtime(at / 1000.0))
+            if isinstance(at, (int, float)) else "?"))
+        try:
+            lines.append("binding: saved %r; status %r" % (self.saved("alice").get("session"),
+                                                          self.identity("alice").get("bound_session")))
+        except (AssertionError, OSError, ValueError, KeyError) as e:
+            lines.append("binding: unreadable (%s)" % e)
+        log = self.temp / "state/com8/daemon.log"
+        tail = log.read_text(errors="replace").splitlines()[-25:] if log.exists() else ["(no daemon.log)"]
+        return "\n".join(lines + ["daemon.log, last lines:"] + ["  " + line for line in tail])
+
     def test_a_record_left_at_a_reused_pid_is_not_a_live_binding(self):
         # A session crashed while the daemon was down, leaving its record and socket file; its pid now belongs to an
         # unrelated process that started later. The binding saved with the name must not come back as live.
         first = Session(self, "a")
         self.assertEqual(first.claim_through_mcp("alice")["rc"], 0)
         self.stop_daemon()
-        time.sleep(2.5)  # what now runs at the pid started after the record was written
-        later = subprocess.Popen(["sleep", "300"])
+        later = subprocess.Popen(["sleep", "300"])  # what now runs at the pid
         self.addCleanup(later.wait, 10)
         self.addCleanup(later.kill)  # this test's own child, by its handle
         record = json.loads((self.temp / "sessions" / ("%d.json" % first.pid)).read_text())
@@ -926,13 +956,24 @@ class ClaimSessionTest(unittest.TestCase):
         leftover = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         leftover.bind(str(stale))
         leftover.close()  # the socket file stays and nothing listens, as after a crash
-        record.update(pid=later.pid, messagingSocketPath=str(stale))
+        # The record, and the binding made from it, say their process started a minute before the one now at the
+        # pid. The daemon reads starts from `ps -o lstart` in whole seconds and takes starts within 2 s for one
+        # process, so a gap of seconds could read as none (a 2.5-s wait here once read as exactly 2 s).
+        earlier = calendar.timegm(time.strptime(" ".join(record["procStart"].split()), "%a %b %d %H:%M:%S %Y")) - 60
+        shifted = {"startedAt": record["startedAt"] - 60 * 1000,
+                   "procStart": time.strftime("%a %b %d %H:%M:%S %Y", time.gmtime(earlier))}
+        record.update(pid=later.pid, messagingSocketPath=str(stale), **shifted)
         (self.temp / "sessions" / ("%d.json" % later.pid)).write_text(json.dumps(record))
         saved = json.loads((self.temp / "state/com8/identities.json").read_text())
-        saved["alice"]["session"]["pid"] = later.pid
+        saved["alice"]["session"].update(pid=later.pid, **shifted)
         (self.temp / "state/com8/identities.json").write_text(json.dumps(saved))
+        seen = self.ps_start(later.pid)
         self.com8("start")
-        self.wait_for(lambda: self.saved("alice").get("session") is None, "a leftover record kept the binding live")
+        try:
+            self.wait_for(lambda: self.saved("alice").get("session") is None, "a leftover record kept the binding live")
+        except AssertionError as failure:
+            # A failure says what the daemon had to go on, so a run elsewhere (CI) explains itself.
+            self.fail("%s\n%s" % (failure, self.reused_pid_view(first, later, record, seen)))
         self.assertIsNone(self.identity("alice")["bound_session"])
         second = Session(self, "b", session_id="two")
         taken = second.claim_through_mcp("alice")
