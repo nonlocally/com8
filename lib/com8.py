@@ -4776,11 +4776,13 @@ def _err_text(r, default="failed"):
     carry another machine's words (a send or reply relayed to a far daemon, a
     link, a seat), so it is one line through _shown: a trailing line break is
     dropped, and no control character and no line break of its own reach the
-    screen."""
+    screen. A link's re-point and re-key refusals are shown whole: they hold a
+    command to paste and up to three addresses, and their last sentence is the
+    advice the refusal exists for. Their cap is only for pathological input."""
     err = r.get("err") or default
     if isinstance(err, str):
         err = err.rstrip("\n")
-    return _shown(err, 500)
+    return _shown(err, 1500 if r.get("refused") in ("repoint", "rekey") else 500)
 
 
 _SSH_ADDR_CHARS = re.compile(r"[A-Za-z0-9_.@:%+/\[\]-]{1,255}\Z")

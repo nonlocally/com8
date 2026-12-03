@@ -235,6 +235,23 @@ class LinkRepointTest(unittest.TestCase):
         self.assertEqual(self.pasted(message), ["link", "alice", "--addr", glob, "--repoint"])
         # And it says how a card's new inbound folder is taken up: accept the card again afterwards.
         self.assertIn("accept the card again", message)
+        # Printed whole, to its closing advice.
+        self.assertIn("(COM8_SELF on that device) first.", message)
+        self.assertNotIn("...(+", message)
+
+    def test_a_refusal_with_a_long_address_is_printed_whole(self):
+        far = "you@" + ".".join("host-%d-%s" % (i, "x" * 50) for i in range(4)) + ".invalid"
+        self.assertGreater(len(far), 200)
+        self.assertEqual(self.call("link", "studio", "--addr", "you@a.invalid").returncode, 0)
+        r = self.call("link", "studio", "--addr", far)
+        self.assertNotEqual(r.returncode, 0)
+        message = r.stderr.rstrip("\n")
+        self.assertNotIn("\n", message)
+        self.assertNotIn("...(+", message)
+        self.assertEqual(message.count(far), 2, message)
+        self.assertTrue(message.endswith("(COM8_SELF on that device) first."), message)
+        self.assertEqual(self.pasted(message), ["link", "studio", "--addr", far, "--repoint"])
+        self.assertEqual(self.link("studio")["addr"], "you@a.invalid")
 
     def pin(self, fleet):
         try:
