@@ -38,8 +38,14 @@ def lifecycle(operation, communicate, state, *, timeout=10, env=None):
             pid = int(paths[0].read_text().strip())
             if pid <= 1:
                 raise ValueError("invalid owned fixture PID")
-        result = subprocess.run([str(communicate), "com8", operation], env=env,
-                                capture_output=True, text=True, timeout=timeout)
+        command = [str(communicate), "com8", operation]
+        limit = timeout
+        if operation == "stop":
+            # stop waits for the daemon to exit, within this bound, and says so
+            # when it does not; the slack lets it say so before it is cut off.
+            command += ["--timeout", str(timeout)]
+            limit = timeout + 5
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=limit)
         output = (result.stdout + result.stderr)[-4096:]
         if result.returncode:
             raise RuntimeError(f"{operation} exited {result.returncode}")

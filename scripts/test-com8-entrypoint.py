@@ -59,6 +59,32 @@ class EntrypointTest(unittest.TestCase):
         self.assertEqual(result.returncode, 127)
         self.assertIn("unavailable", result.stderr)
 
+    def test_package_commands_name_a_missing_node(self):
+        source = self.root / "packages/communicate/src"
+        source.mkdir(parents=True)
+        (source / "com8.mjs").write_text("")
+        # Only what bin/com8 itself runs: an absence test builds its own PATH, so no node can be on it.
+        tools = Path(self.temp.name) / "tools"
+        tools.mkdir()
+        for tool in ("dirname", "readlink"):
+            (tools / tool).symlink_to(shutil.which(tool))
+        result = subprocess.run([shutil.which("bash"), str(self.cli), "setup", "--dry-run"], capture_output=True, text=True,
+                                env={"PATH": str(tools), "HOME": self.temp.name, "COM8_PACKAGE_CLI": ""})
+        self.assertEqual(result.returncode, 127, result.stderr)
+        self.assertIn("com8: COM8 needs Node.js 20 or later, and no node command is on PATH.", result.stderr)
+        self.assertIn("https://nodejs.org/", result.stderr)
+        self.assertNotIn("exec: node", result.stderr)
+
+    def test_upgrade_goes_to_the_package_cli(self):
+        # upgrade is a lifecycle command: the kernel never sees it.
+        package = Path(self.temp.name) / "package.mjs"
+        package.write_text("console.log(JSON.stringify(process.argv.slice(2)));\n")
+        result = subprocess.run([str(self.cli), "upgrade", "--version", "0.7.1", "--dry-run"], capture_output=True,
+                                text=True, env={**os.environ, "COM8_PACKAGE_CLI": str(package)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["upgrade", "--version", "0.7.1", "--dry-run"])
+        self.assertIn("com8 upgrade", self.run_cli("--help").stdout)
+
     def test_help_needs_no_runtime(self):
         result = self.run_cli("--help")
         self.assertEqual(result.returncode, 0, result.stderr)

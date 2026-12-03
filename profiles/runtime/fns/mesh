@@ -412,7 +412,7 @@ _mesh_probe() {
     local ip; ip=$(_mesh_device_ip "$device")
     local suser; suser=$(_mesh_device_user "$device")
     local -a sopts=(); read -ra sopts <<< "$(_mesh_ssh_opts "$device")"
-    result=$(ssh "${sopts[@]}" "$suser@$ip" -- bash -c "$probe_script" 2>/dev/null)
+    result=$(ssh "${sopts[@]}" -- "$suser@$ip" bash -c "$probe_script" 2>/dev/null)
   fi
 
   if [[ -n "$result" ]] && echo "$result" | jq . >/dev/null 2>&1; then
@@ -1170,7 +1170,7 @@ _mesh_vnc_manual() {
     echo "mesh: tunneling VNC over SSH ($user@$host:$remote_port -> localhost:$local_port)"
     if ! ssh -f -o ExitOnForwardFailure=yes \
           -L "$local_port:localhost:$remote_port" \
-          -p "$port" "$user@$host" "sleep $wait"; then
+          -p "$port" -- "$user@$host" "sleep $wait"; then
       echo "mesh: SSH tunnel failed — is a VNC server on $name listening on localhost:$remote_port?"
       return 1
     fi

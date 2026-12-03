@@ -12,14 +12,33 @@
 
 _codex_state_dir() { printf '%s/codex\n' "$COMM_STATE"; }
 
+# A thread name becomes part of a file name in the codex state folder, and it
+# can come from an agent (the MCP codex_ask tool): letters, digits and . _ -
+# only (spelled out, not as ranges, so no locale widens them). Refused before
+# any path is built, and shown only through printf %q.
+_codex_check_thread() {
+  case "$1" in
+    ""|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*)
+      die "invalid codex thread $(printf %q "$1"): use letters, digits and . _ - only";;
+  esac
+}
+
+# The thread-id file for <device, thread>, always directly inside the codex
+# state folder: the thread is checked here, where the path is built, so every
+# entry (MCP, `codex ask --thread`, any script) is covered, and the result
+# must sit in that folder. Called as $(...): callers must stop on failure.
 _codex_thread_file() {
-  local dev="$1" thread="$2"
-  printf '%s/%s.%s.id\n' "$(_codex_state_dir)" "$(printf '%s' "$dev" | tr '/@: ' '____')" "$thread"
+  local dev="$1" thread="$2" dir file
+  _codex_check_thread "$thread"
+  dir="$(_codex_state_dir)"
+  file="$dir/$(printf '%s' "$dev" | tr '/@: ' '____').$thread.id"
+  [ "${file%/*}" = "$dir" ] || die "refusing codex thread file outside $dir"
+  printf '%s\n' "$file"
 }
 
 # Parse codex --json JSONL on stdin -> "<thread_id>\t<final agent text>".
 _codex_parse() {
-  python3 -c '
+  python3 -I -B -c '
 import sys, json
 tid = ""; text = ""
 for line in sys.stdin:
@@ -102,15 +121,23 @@ target, message = sys.stdin.buffer.read().split(b"\0", 1)
 p = subprocess.run(["codex", "queue", "--thread=" + target.decode(),
                     "--message=" + message.decode()])
 raise SystemExit(p.returncode)'
-  local remote_cmd="${pp}python3 -c $(comm_shq "$py")"
+  local remote_cmd="${pp}python3 -I -B -c $(comm_shq "$py")"
 
+  # Whatever codex queue (and, remotely, the far device) prints is shown
+  # through comm_show_far; the queue's own exit status is kept.
+  local st
   if comm_is_local "$dev"; then
-    printf '%s\0%s' "$target" "$text" | bash -c "$remote_cmd"
+    printf '%s\0%s' "$target" "$text" | bash -c "$remote_cmd" 2>&1 | comm_show_far
+    st=("${PIPESTATUS[@]}")
   else
     # Force no PTY: a host-level RequestTTY setting could otherwise transform
     # or buffer the NUL-delimited binary payload.
-    printf '%s\0%s' "$target" "$text" | ssh -T "${COMM_SSH_OPTS[@]}" "$dev" "$remote_cmd"
+    comm_check_dev "$dev"
+    printf '%s\0%s' "$target" "$text" | ssh -T "${COMM_SSH_OPTS[@]}" -- "$dev" "$remote_cmd" 2>&1 | comm_show_far
+    st=("${PIPESTATUS[@]}")
   fi
+  [ "${st[1]}" -eq 0 ] || return "${st[1]}"
+  return "${st[2]}"
 }
 
 # Ask a Codex agent a question and print its reply.
@@ -134,12 +161,13 @@ codex_ask() {
     esac
   done
   [ "${#msg[@]}" -gt 0 ] || die "empty message"
+  _codex_check_thread "$thread"
   device_reachable "$dev" || die "device '$dev' not reachable over ssh"
   [ -n "$(codex_probe "$dev")" ] || die "codex is not installed on '$dev'"
 
   local text; text="$(printf '%s ' "${msg[@]}")"; text="${text% }"
   local sandbox="read-only"; [ "$auto" -eq 1 ] && sandbox="workspace-write"
-  local tf; tf="$(_codex_thread_file "$dev" "$thread")"; mkdir -p "$(dirname "$tf")"
+  local tf; tf="$(_codex_thread_file "$dev" "$thread")" || exit 1; mkdir -p "$(dirname "$tf")"
   local tid=""; [ "$fresh" -eq 0 ] && [ -f "$tf" ] && tid="$(cat "$tf")"
 
   local mopt=""; [ -n "$model" ] && mopt="-m $(comm_shq "$model")"
@@ -156,7 +184,8 @@ codex_ask() {
   if comm_is_local "$dev"; then
     out="$(printf '%s' "$text" | bash -c "$remote_cmd" 2>/dev/null)"; rc=$?
   else
-    out="$(printf '%s' "$text" | ssh "${COMM_SSH_OPTS[@]}" "$dev" "$remote_cmd" 2>/dev/null)"; rc=$?
+    comm_check_dev "$dev"
+    out="$(printf '%s' "$text" | ssh "${COMM_SSH_OPTS[@]}" -- "$dev" "$remote_cmd" 2>/dev/null)"; rc=$?
   fi
   if [ "$rc" -ne 0 ] && [ -z "$out" ]; then
     # Resume can fail if the stored session rolled off; retry fresh once.
@@ -171,7 +200,7 @@ codex_ask() {
   parsed="$(printf '%s' "$out" | _codex_parse)"
   newtid="${parsed%%$'\t'*}"; reply="${parsed#*$'\t'}"
   [ -n "$newtid" ] && printf '%s' "$newtid" > "$tf"
-  printf '%s\n' "$reply"
+  printf '%s\n' "$reply" | comm_show_far   # the far codex's reply
 }
 
 # Forget stored Codex thread ids. Usage: codex_forget <device|all>

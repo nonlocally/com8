@@ -1,34 +1,123 @@
 // setup/doctor for @aadarwal/communicate — stabilize the payload, register
 // both ecosystems, reversibly. Never touches CLI-owned plugin state files;
 // never hand-edits ~/.codex/config.toml.
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, symlinkSync, renameSync, readlinkSync, realpathSync, chmodSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, symlinkSync, renameSync, readlinkSync, realpathSync, chmodSync, lstatSync, statSync, accessSync, constants,
+  openSync, closeSync, writeSync, fchmodSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { copyRuntimeDependencies, hasRuntimeDependencies } from "./runtime-deps.mjs";
 import { home, dataRoot, currentLink, ledgerPath, readJson, writeJson, hash, linkTarget, switchCurrent,
-  withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus } from "./lifecycle.mjs";
-import { communicateCli } from "./paths.mjs";
+  withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus, serviceDomainReport, launchdPreflight, servicePathReport, servicePython,
+  resolveDevice, describeDevice, python } from "./lifecycle.mjs";
+import { communicateCli, kernelFile } from "./paths.mjs";
+import { activeRelease, launcherPackage, compareVersions, quote, readRegular, GUARD_SINCE, wantsHelp } from "./runtime-selection.mjs";
 import { buildIntegration, removeIntegration } from "./integration.mjs";
 import { readCodexSettings, writeCodexSettings } from "./codex-settings.mjs";
 import { antigravityStore, antigravityRun, antigravityPlan, antigravityUninstall, antigravityLeave, antigravityShipped,
   antigravityStatus, antigravityLeftovers } from "./antigravity.mjs";
 import { inspectBus, busSummary, busStateDir, stopBus } from "./bus-setup.mjs";
+import { toolReport } from "./ownership.mjs";
+import { clientConfig, ClientConfigRefusal, describeConfig, watchLink } from "./client-config.mjs";
 
 const pkgDir = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const pkg = JSON.parse(readFileSync(path.join(pkgDir, "package.json"), "utf8"));
 const settingsPath = () => path.join(process.env.CLAUDE_CONFIG_DIR || path.join(home(), ".claude"), "settings.json");
 const codexHome = () => process.env.CODEX_HOME || path.join(home(), ".codex");
+const codexConfigPath = () => path.join(codexHome(), "config.toml");
 const MARKET_ID = "communicate";
 const PLUGIN_ID = "communicate@communicate";
 
 const log = (s) => console.log(s);
 const clientExec = (command, args) => spawnSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30000 });
 const hasCodex = () => clientExec("codex", ["--version"]).status === 0;
+// Where the daemon binds its own sockets (identity plants), from the kernel's resolver. Never fatal to doctor.
+const SOCKET_SOURCES = { explicit: "set by COM8_SOCK_DIR", recorded: "kept where an earlier daemon's identities live",
+  runtime: "this account's XDG_RUNTIME_DIR", "per-user": "this account's own folder" };
+// Names longer than the room left by the folder's path do not fit the platform's socket-path cap.
+const socketRoom = (dir) => (process.platform === "darwin" ? 103 : 107) - Buffer.byteLength(path.join(dir, "com8-")) - ".sock".length;
+// Doctor and setup's plan run the kernel only with a python3 that no other account can change, as the service does.
+// With none on PATH they say why a row is not shown, and how to accept one (COM8_PYTHON).
+const kernelPython = () => {
+  try { return { py: python() }; }
+  catch (error) {
+    return { refused: "not shown: COM8 runs its kernel only with a python3 that no other account can change. " +
+      error.message.replace(/^The service needs a Python 3\.9 or later that no other account can change\. /, "") };
+  }
+};
+const socketLine = (daemon) => {
+  if (daemon?.ok && daemon.self?.sock_dir)
+    return `${daemon.self.sock_dir} (${SOCKET_SOURCES[daemon.self.sock_dir_source] || "reported by the running daemon"}; names up to ${daemon.self.name_room ?? socketRoom(daemon.self.sock_dir)} bytes fit)`;
+  const { py, refused } = kernelPython();
+  if (refused) return refused;
+  try {
+    const r = spawnSync(py, ["-B", kernelFile, "sockdir", "--json"], { encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"] });
+    const answer = JSON.parse(r.stdout);
+    return `${answer.sock_dir} (${SOCKET_SOURCES[answer.source] || answer.source}; names up to ${socketRoom(answer.sock_dir)} bytes fit); the daemon is not running`;
+  } catch (error) { return `unknown (${error.message})`; }
+};
+// The name this device's daemon runs (or will run) under, from the one shared resolver. Never fatal to a plan.
+const deviceLine = () => {
+  const { py, refused } = kernelPython();
+  if (refused) return refused;
+  try { return describeDevice(resolveDevice({ py })); }
+  catch (error) { return `unknown (${error.message})`; }
+};
 
-function parseFlags(argv) {
-  const f = { claude: false, codex: false, antigravity: false, dryRun: false, uninstall: false, purge: false, yes: false, service: false, noClients: false, serviceInherit: [] };
+// -h/--help is answered before any flag is read, so it never changes or inspects anything. The predicate is the one the
+// older-launcher guard uses (runtime-selection.mjs), so both read a help request the same way.
+export { wantsHelp };
+const HELP = {
+  setup: `Usage: com8 setup [options]
+       com8 update [options]
+Install or refresh COM8 from this release, make it current, and register clients. update takes the same options.
+  --claude, --codex, --antigravity  register only the named clients. Without them, setup registers Claude Code
+                                    and Codex, and update keeps the clients this installation registered
+  --no-clients                      install COM8 without registering a client
+  --service | --no-service          install or refresh the per-user daemon service, or leave it as it is
+  --service-inherit=NAME            pass NAME from this shell to the service (PATH, COM8_SOCK_DIR,
+                                    COM8_SESSIONS_DIR, CLAUDE_CONFIG_DIR, CODEX_HOME, COM8_TMUX_SOCKET,
+                                    COM8_DIAL_HOST)
+  --service-new-path                compose the service PATH again from where setup finds the programs now,
+                                    instead of reusing the saved one; implies --service
+  --service-domain=gui|user|auto    macOS: move the service to that launchd domain and keep it there on later
+                                    setups while the domain exists; auto clears the choice; implies --service
+  --allow-downgrade                 install this package although the active release is newer
+  --dry-run                         print the plan; change nothing and run no client CLI
+  -y, --yes                         apply without asking
+  -h, --help                        show this help
+Guided setup: com8 setup --guided, or --install-missing [--terminal] [--mesh] [--ghostty] [--model]
+  [--login-claude] [--login-codex] [--bus=local|HTTPS_ORIGIN | --bus-invite-file=FILE]. See docs/INSTALL.md.`,
+  uninstall: `Usage: com8 uninstall [--claude|--codex|--antigravity] [--purge] [--dry-run]
+Remove what setup installed and still owns: client registrations, executable links and the managed service.
+Identities, mail, credentials and configuration are kept.
+  --claude, --codex, --antigravity  remove only that client's registration
+  --purge                           also delete the retained release payloads (full uninstall only)
+  --dry-run                         print what would be removed and change nothing
+  -h, --help                        show this help`,
+  rollback: `Usage: com8 rollback [--dry-run]
+Make the retained previous release current again, with its client registrations and service.
+  --dry-run   print what would be restored and change nothing
+  -h, --help  show this help`,
+  doctor: `Usage: com8 doctor [--clients] [--online]
+Report the installed release, client registrations, the daemon, the service, the bus and the tools COM8 uses.
+It changes nothing and never starts a daemon or a bus worker. It makes no network request and runs no client
+binary unless asked. By default it reads files, asks the local daemon over its socket and runs ps and id. On
+macOS, with a managed service, it also runs launchctl print to see where the service is. When the daemon is not
+running, it runs COM8's kernel with a python3 that no other account can change, to show the device name and the
+socket folder; on a Mac that reads the hardware identifier with ioreg. By default it never runs a python3 another
+account could change.
+  --clients   also ask the client CLIs this installation registered (claude plugin list; codex --version,
+              plugin list and marketplace list; agy plugin list)
+  --online    also ask the saved bus hub whether this device's enrollment works (an authenticated request)
+  -h, --help  show this help`,
+};
+export const printHelp = (command) => log(HELP[command]);
+
+function parseFlags(argv, { update = false } = {}) {
+  const f = { claude: false, codex: false, antigravity: false, dryRun: false, uninstall: false, purge: false, yes: false, service: false, noClients: false, serviceInherit: [], serviceNewPath: false };
   for (const a of argv) {
     if (a === "--claude") f.claude = true;
     else if (a === "--codex") f.codex = true;
@@ -39,9 +128,18 @@ function parseFlags(argv) {
     else if (a === "--service") f.service = true;
     else if (a === "--no-service") { f.service = false; f.noService = true; }
     else if (a === "--no-clients") f.noClients = true;
+    // Compose the service PATH again rather than replay the saved one; implies --service.
+    else if (a === "--service-new-path") { f.serviceNewPath = true; f.service = true; }
+    // Move the launchd service to this domain, even while it runs, and keep it
+    // there on later setups; auto clears that choice. Implies --service.
+    else if (a.startsWith("--service-domain=")) {
+      f.serviceDomain = a.slice("--service-domain=".length);
+      if (!["gui", "user", "auto"].includes(f.serviceDomain)) throw new Error("--service-domain takes gui, user or auto");
+      f.service = true;
+    }
     else if (a.startsWith("--service-inherit=")) {
       const name = a.slice("--service-inherit=".length);
-      if (!["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET"].includes(name))
+      if (!["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET", "COM8_DIAL_HOST"].includes(name))
         throw new Error(`unsupported service environment variable: ${name}`);
       f.serviceInherit.push(name);
     }
@@ -49,12 +147,21 @@ function parseFlags(argv) {
     else throw new Error(`unknown flag: ${a}`);
   }
   if (f.noClients && (f.claude || f.codex || f.antigravity)) throw new Error("--no-clients cannot be combined with --claude, --codex or --antigravity");
+  if (f.serviceNewPath && f.noService) throw new Error("--service-new-path and --no-service cannot be combined");
+  if (f.serviceDomain && f.noService) throw new Error("--service-domain and --no-service cannot be combined");
+  if (f.serviceNewPath && f.serviceInherit.includes("PATH"))
+    throw new Error("--service-new-path composes the service PATH and --service-inherit=PATH copies this shell's; choose one");
+  if (f.serviceDomain && process.platform !== "darwin") throw new Error("--service-domain applies to macOS launchd services only");
   if (f.service && f.noService) throw new Error("--service and --no-service cannot be combined");
   f.selective = f.claude || f.codex || f.antigravity;
   if (f.purge && f.selective) throw new Error("--purge requires full uninstall; do not combine it with --claude, --codex or --antigravity");
-  // With no client named, setup registers Claude Code and Codex. Antigravity CLI is registered when it is named;
-  // once it is, every later setup, update and full uninstall includes it (see runSetup).
-  if (!f.noClients && !f.selective) { f.claude = true; f.codex = true; }
+  // With no client named, setup registers Claude Code and Codex, and update keeps the clients this installation
+  // registered (runSetup reads them). Antigravity CLI is registered when it is named; once it is, every later setup,
+  // update and full uninstall includes it (see runSetup).
+  if (!f.noClients && !f.selective) {
+    if (update && !f.uninstall) f.fromRecord = true;
+    else { f.claude = true; f.codex = true; }
+  }
   if (f.purge && !f.uninstall) throw new Error("--purge only applies to uninstall; identity state is always preserved");
   return f;
 }
@@ -70,8 +177,12 @@ function stabilize(dry) {
   const hasDeps = hasRuntimeDependencies(pkgDir);
   if (!hasDeps) throw new Error("MCP runtime dependencies are missing; install the release package before setup");
   if (dry) {
-    log(`[dry-run] would copy payload -> ${dest} (vendor, src, package.json${hasDeps ? ", node_modules" : ""})`);
-    log(`[dry-run] would point symlink ${currentLink()} -> ${dest}`);
+    // Say what the real run does: a staged release is verified, not copied again.
+    log(existsSync(dest) ? `[dry-run] payload already staged at ${dest}; would verify it`
+      : `[dry-run] would copy payload -> ${dest} (vendor, src, package.json${hasDeps ? ", node_modules" : ""})`);
+    let current = null;
+    try { current = linkTarget(); } catch { /* the real run refuses it */ }
+    log(current === dest ? `[dry-run] ${currentLink()} already points at ${dest}` : `[dry-run] would point symlink ${currentLink()} -> ${dest}`);
     return dest;
   }
   // Verify the source artifact before staging. Never replace an immutable
@@ -96,7 +207,7 @@ function stabilize(dry) {
   const tmp = dest + `.tmp-${process.pid}`;
   rmSync(tmp, { recursive: true, force: true });
   mkdirSync(tmp, { recursive: true });
-  for (const item of ["vendor", "src", "package.json", "LICENSE"]) cpSync(path.join(pkgDir, item), path.join(tmp, item), { recursive: true });
+  for (const item of ["vendor", "src", "package.json", "LICENSE"]) cpSync(path.join(pkgDir, item), path.join(tmp, item), { recursive: true, verbatimSymlinks: true });
   for (const file of ["cli.mjs", "com8.mjs"]) chmodSync(path.join(tmp, "src", file), 0o755);
   if (hasDeps) copyRuntimeDependencies(pkgDir, tmp);
   // The release's plugin launcher is relative to its bundled Node source.
@@ -107,24 +218,31 @@ function stabilize(dry) {
 }
 
 function readSettings() {
-  const p = settingsPath();
-  assertManagedPath(p);
+  const p = clientConfig("claude", settingsPath()).file;
   if (!existsSync(p)) return {};
   try { return JSON.parse(readFileSync(p, "utf8")); }
   catch { throw new Error(`refusing to touch unparsable ${p} — fix it first`); }
 }
 
 function writeSettings(obj, dry, why) {
-  const p = settingsPath();
-  assertManagedPath(p);
-  if (dry) { log(`[dry-run] would ${why} in ${p}`); return; }
+  const config = clientConfig("claude", settingsPath());
+  const p = config.file, where = describeConfig(config);
+  if (dry) { log(`[dry-run] would ${why} in ${where}`); return; }
   mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
-  const hadSettings = existsSync(p);
-  if (hadSettings) writeFileSync(`${p}.communicate-backup-${process.hrtime.bigint()}-${process.pid}`, readFileSync(p), { mode: 0o600, flag: "wx" });
-  const temp = `${p}.tmp-${process.pid}`;
-  writeFileSync(temp, JSON.stringify(obj, null, 2) + "\n", { mode: 0o600, flag: "wx" });
-  renameSync(temp, p);
-  log(`${why} in ${p} (${hadSettings ? "private backup written" : "private file created"})`);
+  const hadSettings = existsSync(config.write);
+  // The backup holds what the file (a link's target) held. It sits beside settingsPath(), never in the folder a link
+  // leads to, such as a dotfiles repository.
+  if (hadSettings) writeFileSync(`${p}.communicate-backup-${process.hrtime.bigint()}-${process.pid}`, readFileSync(config.write), { mode: 0o600, flag: "wx" });
+  // Replaced in one step beside the file itself, so a link keeps leading to it. The temporary file has a name nobody
+  // can guess, and a linked file's mode is set through its descriptor, so nothing follows a name swapped meanwhile.
+  const temp = `${config.write}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+  const fd = openSync(temp, "wx", 0o600);
+  try {
+    if (config.link) fchmodSync(fd, statSync(config.write).mode & 0o777);
+    writeSync(fd, JSON.stringify(obj, null, 2) + "\n");
+  } finally { closeSync(fd); }
+  renameSync(temp, config.write);
+  log(`${why} in ${where} (${hadSettings ? "private backup written" : "private file created"})`);
 }
 
 function claudePlugin() {
@@ -174,6 +292,15 @@ function checkClaudeOwnership(record, snapshot) {
 const shippedPlugins = () => JSON.parse(readFileSync(path.join(pkgDir, "vendor/plugins/.claude-plugin/marketplace.json"), "utf8"))
   .plugins.map((plugin) => `${plugin.name}@${MARKET_ID}`);
 
+// The plugin IDs a local marketplace lists, or null when its list cannot be read (another kind of source, or none).
+function marketplacePlugins(source) {
+  if (source?.source !== "directory" || !source.path) return null;
+  try {
+    const plugins = JSON.parse(readFileSync(path.join(source.path, ".claude-plugin/marketplace.json"), "utf8")).plugins;
+    return Array.isArray(plugins) ? new Set(plugins.map((plugin) => `${plugin.name}@${MARKET_ID}`)) : null;
+  } catch { return null; }
+}
+
 function claudeInstall(dry, integration) {
   const marketRoot = integration ? path.join(integration.root, "plugins") : path.join(currentLink(), "vendor", "plugins");
   log(`Claude configuration: ${path.dirname(settingsPath())}${process.env.CLAUDE_CONFIG_DIR ? " (CLAUDE_CONFIG_DIR)" : ""}`);
@@ -183,16 +310,25 @@ function claudeInstall(dry, integration) {
   const previousSource = previous?.path || previous?.repo || previous?.url;
   if (previousSource && previousSource !== marketRoot) {
     const shipped = new Set(shippedPlugins());
-    const stranded = Object.entries(s.enabledPlugins || {})
+    const missing = Object.entries(s.enabledPlugins || {})
       .filter(([id, enabled]) => enabled === true && id.endsWith(`@${MARKET_ID}`) && !shipped.has(id)).map(([id]) => id);
+    // Only a plugin the previous marketplace lists stops resolving because of this run; one it does not list was
+    // already unresolved. When its list cannot be read, the warning does not blame this run.
+    const listed = marketplacePlugins(previous);
+    const stranded = listed ? missing.filter((id) => listed.has(id)) : missing;
     if (stranded.length)
       log(`warning: ${dry ? "setup would replace" : "replacing"} the existing Claude marketplace "${MARKET_ID}" (${previousSource}). ` +
-        `These enabled plugins come from it and stop resolving while COM8 is installed: ${stranded.join(", ")}. ` +
+        (listed ? `These enabled plugins come from it and stop resolving while COM8 is installed: ${stranded.join(", ")}. `
+          : `Its plugin list could not be read. These enabled plugins are not in COM8's marketplace, so they do not resolve while COM8 is installed (they may not have resolved before either): ${stranded.join(", ")}. `) +
         `They stay enabled in ${settingsPath()}; com8 uninstall restores the previous marketplace.`);
   }
+  // add, replace (naming what was there) or rewrite unchanged: the plan says which.
+  const market = `extraKnownMarketplaces.${MARKET_ID}`;
+  const change = !previous ? `add ${market}` : previousSource === marketRoot ? `rewrite ${market} (unchanged)`
+    : `replace ${market} (was ${previousSource ?? "an entry without a source"})`;
   s.extraKnownMarketplaces = { ...(s.extraKnownMarketplaces || {}), [MARKET_ID]: { source: { source: "directory", path: marketRoot } } };
   s.enabledPlugins = { ...(s.enabledPlugins || {}), [PLUGIN_ID]: true };
-  writeSettings(s, dry, `add extraKnownMarketplaces.${MARKET_ID} + enabledPlugins["${PLUGIN_ID}"]`);
+  writeSettings(s, dry, `${change} + enabledPlugins["${PLUGIN_ID}"]`);
   const commands = [["plugin", "marketplace", "add", marketRoot], ["plugin", "update", PLUGIN_ID, "--scope", "user"]];
   if (dry) {
     for (const args of commands) log(`[dry-run] would run: claude ${args.join(" ")}`);
@@ -278,7 +414,7 @@ const sameLocalRoot = (a, b) => typeof a === "string" && typeof b === "string" &
   (existsSync(a) ? realpathSync(a) : path.resolve(a)) === (existsSync(b) ? realpathSync(b) : path.resolve(b));
 async function snapshotCodex({ preflight = true } = {}) {
   if (!executable("codex")) return null;
-  assertManagedPath(path.join(codexHome(), "config.toml"));
+  clientConfig("codex", codexConfigPath());
   // Codex rejects an explicit CODEX_HOME that does not exist, even for list.
   // Do this only during selected client setup/restoration, after path checks;
   // dry-run and doctor must not create a client home. Existing modes stay intact.
@@ -300,11 +436,12 @@ function checkCodexOwnership(record, snapshot) {
 }
 
 async function codexInstall(dry, integration, before) {
-  assertManagedPath(path.join(codexHome(), "config.toml"));
-  log(`Codex configuration: ${codexHome()}${process.env.CODEX_HOME ? " (CODEX_HOME)" : ""}`);
+  const config = clientConfig("codex", codexConfigPath());
+  log(`Codex configuration: ${codexHome()}${process.env.CODEX_HOME ? " (CODEX_HOME)" : ""}${config.link ? `; config.toml is a symlink, so Codex is given ${config.link.target} to write` : ""}`);
   const marketRoot = integration?.root || path.join(currentLink(), "vendor");
   const cmds = [["plugin", "marketplace", "add", marketRoot], ["plugin", "add", PLUGIN_ID]];
-  if (!hasCodex()) {
+  // A dry run executes no client binary: it looks the CLI up on PATH.
+  if (!(dry ? executable("codex") : hasCodex())) {
     log("codex CLI not found — run these once it is installed:");
     for (const c of cmds) log(`  codex ${c.join(" ")}`);
     log("After installing Codex, rerun this archive's communicate setup --codex to register its local MCP payload.");
@@ -340,7 +477,7 @@ async function codexInstall(dry, integration, before) {
 }
 
 async function codexUninstall(dry, record = {}) {
-  assertManagedPath(path.join(codexHome(), "config.toml"));
+  clientConfig("codex", codexConfigPath());
   if (!executable("codex")) { log("kept Codex registration: its CLI is unavailable to verify ownership"); return false; }
   const market = codexMarketplace(true);
   const ownedRoot = record.marketRoot || path.join(currentLink(), "vendor");
@@ -431,7 +568,7 @@ function restoreService(record) {
     cpSync(record.backup, record.path);
     if (record.previousMode !== undefined) chmodSync(record.path, record.previousMode);
     loadService(record, { active: record.previousActive ?? true, enabled: record.previousEnabled ?? true,
-      unitFileState: record.previousUnitFileState });
+      unitFileState: record.previousUnitFileState, domain: record.previousDomain });
   } else rmSync(record.path, { force: true });
 }
 
@@ -455,25 +592,89 @@ function remainingAfterUninstall() {
   return lines;
 }
 
+// node, python3, tmux and the login shell with their owners: every row in a plan, otherwise only the warnings.
+function showTools({ all }) {
+  const tools = toolReport();
+  if (all) {
+    log("Tools COM8 runs, as found on PATH:");
+    for (const tool of tools) log(`  ${tool.name.padEnd(12)} ${tool.line}`);
+  }
+  for (const tool of tools) if (tool.warning) log(`warning: ${tool.warning}`);
+}
+
+// A client this installation registered that this run leaves as it is keeps the copy of an earlier setup: say so.
+function notRefreshed(f) {
+  const clients = readJson(ledgerPath()).clients || {}, lines = [];
+  for (const [id, label, flag] of [["claude", "Claude Code", "--claude"], ["codex", "Codex", "--codex"], ["antigravity", "Antigravity CLI", "--antigravity"]]) {
+    const record = clients[id];
+    if (!record || (id === "antigravity" ? f.antigravity || !f.noClients : f[id])) continue;
+    const held = id === "antigravity" ? `COM8's plugin ${record.version || "from an earlier setup"}` : record.marketRoot ? `registered to ${record.marketRoot}` : "registered by an earlier setup";
+    lines.push(`note: ${label} stays ${held}; this run does not refresh it (com8 update ${flag} does)`);
+  }
+  return lines;
+}
+
+// Each selected client's file, checked before anything changes. A refusal is kept to show in the plan, then stops
+// setup: { claude: config | { file, refusal }, codex: ... }.
+function clientConfigs(f) {
+  const found = {};
+  for (const [client, selected, file] of [["claude", f.claude, settingsPath()], ["codex", f.codex, codexConfigPath()]]) {
+    if (!selected) continue;
+    try { found[client] = clientConfig(client, file); }
+    catch (error) { if (!(error instanceof ClientConfigRefusal)) throw error; found[client] = { file, refusal: error }; }
+  }
+  return found;
+}
+function refusalMessage(refused) {
+  const names = refused.map((config) => config.refusal.client);
+  const options = [["claude", "--claude", "Claude Code"], ["codex", "--codex", "Codex"]].filter(([id]) => !names.includes(id))
+    .map(([, flag, label]) => `com8 setup ${flag} registers only ${label}`);
+  options.push("com8 setup --no-clients installs COM8 without registering a client");
+  return [...refused.map((config) => config.refusal.message), `Nothing was changed. Fix that and run setup again, or: ${options.join("; ")}.`].join("\n");
+}
+
 // Plain `com8 setup` without a terminal applies its default selection, which
 // automation relies on. Say what that selection does before changing anything.
-function showDefaultPlan(f) {
+// Any other run shows the same plan before it refuses a client's file.
+function showDefaultPlan(f, configs = {}, { narrated = true } = {}) {
   const saved = readJson(ledgerPath());
-  log("No interactive terminal, so setup applies its default plan:");
+  log(narrated ? "No interactive terminal, so setup applies its default plan:" : "Setup plan:");
   log(`  - stage COM8 ${pkg.version} in ${dataRoot()} and make it current`);
-  if (f.claude) log(executable("claude") ? `  - register COM8 with Claude Code (${settingsPath()})` : "  - skip Claude Code: its CLI is not on PATH");
-  if (f.codex) log(executable("codex") ? `  - register COM8 with Codex (${codexHome()})` : "  - skip Codex: its CLI is not on PATH");
+  // Plain setup registers the default clients even where an earlier setup chose fewer; update keeps that choice.
+  const added = narrated && existsSync(ledgerPath()) ? [["claude", "Claude Code"], ["codex", "Codex"]]
+    .filter(([id]) => f[id] && !saved.clients?.[id] && executable(id)).map(([, label]) => label) : [];
+  if (added.length) log(`  - note: this installation has not registered ${added.join(" or ")}; plain setup adds ${added.length > 1 ? "them" : "it"}, while com8 update keeps the registered clients`);
+  const client = (id, label, cli, where) => {
+    if (configs[id]?.refusal) log(`  - ${label}: setup refuses to write ${configs[id].file} (why below)`);
+    else log(executable(cli) ? `  - register COM8 with ${label} (${configs[id] ? describeConfig(configs[id]) : where})` : `  - skip ${label}: its CLI is not on PATH`);
+  };
+  if (f.claude) client("claude", "Claude Code", "claude", settingsPath());
+  if (f.codex) client("codex", "Codex", "codex", codexHome());
   if (f.antigravity || saved.clients?.antigravity) log(executable("agy") ? `  - install the COM8 plugin in Antigravity CLI (${antigravityStore()})` : "  - skip Antigravity CLI: agy is not on PATH");
   log(!f.noService && (f.service || saved.service) ? "  - refresh the installed daemon service" : "  - leave the daemon service unchanged");
+  log(`  - this device's COM8 name: ${deviceLine()}`);
+  showTools({ all: true });
   log("Preview without changes: com8 setup --dry-run. Choose clients with --claude, --codex, --antigravity or --no-clients, or run com8 setup in a terminal for guided setup.");
 }
 
-export async function runSetup(argv, { narratePlan = false } = {}) {
-  const f = parseFlags(argv);
-  if (!f.uninstall && f.claude) assertManagedPath(settingsPath());
-  if (!f.uninstall && f.codex) assertManagedPath(path.join(codexHome(), "config.toml"));
+export async function runSetup(argv, { narratePlan = false, update = false, shellPath } = {}) {
+  if (wantsHelp(argv)) return printHelp(argv.includes("--uninstall") ? "uninstall" : "setup");
+  const f = parseFlags(argv, { update });
+  if (f.fromRecord) {
+    // update with no client named keeps the clients this installation registered: a person who chose --no-clients,
+    // or one client, keeps that choice. With no installation recorded yet it registers the default clients.
+    const recorded = existsSync(ledgerPath()) ? readJson(ledgerPath()).clients || {} : null;
+    f.claude = recorded ? !!recorded.claude : true;
+    f.codex = recorded ? !!recorded.codex : true;
+    if (recorded && !f.claude && !f.codex && !recorded.antigravity)
+      log("This installation has no client registered, and update keeps it so. com8 setup --claude or --codex registers one.");
+  }
+  const configs = f.uninstall ? {} : clientConfigs(f);
+  const refused = Object.values(configs).filter((config) => config.refusal);
+  if (!f.dryRun && !f.uninstall && (narratePlan || refused.length)) showDefaultPlan(f, configs, { narrated: narratePlan });
+  if (refused.length && !f.dryRun) throw new Error(refusalMessage(refused));
   if (!f.uninstall && f.antigravity) assertManagedPath(antigravityStore());
-  if (narratePlan && !f.dryRun && !f.uninstall) showDefaultPlan(f);
+  if (!f.uninstall) for (const line of notRefreshed(f)) log(line);
   if (f.dryRun) {
     if (f.uninstall) {
       log(`[dry-run] would remove only owned registrations and executable links; preserve ${stateRoot()}`);
@@ -486,14 +687,26 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       const saved = readJson(ledgerPath());
       const antigravity = f.antigravity || (!f.noClients && !!saved.clients?.antigravity);
       const integration = (f.claude || f.codex || antigravity) ? buildIntegration(pkgDir, { dry: true }) : null;
-      if (f.claude) claudeInstall(true, integration);
-      if (f.codex) await codexInstall(true, integration);
+      if (f.claude) {
+        if (configs.claude.refusal) log(`[dry-run] would refuse Claude Code: setup will not write ${configs.claude.file} (why below)`);
+        else claudeInstall(true, integration);
+      }
+      if (f.codex) {
+        if (configs.codex.refusal) log(`[dry-run] would refuse Codex: setup will not write ${configs.codex.file} (why below)`);
+        else await codexInstall(true, integration);
+      }
       if (antigravity) antigravityPlan(integration, saved.clients?.antigravity, { named: f.antigravity, log });
-      if (!f.noService && (f.service || saved.service)) await installService(true, undefined, saved.service, { inherit: f.serviceInherit });
+      if (!f.noService && (f.service || saved.service)) await installService(true, undefined, saved.service, { inherit: f.serviceInherit, newPath: f.serviceNewPath, serviceDomain: f.serviceDomain });
+      log(`[dry-run] this device's COM8 name: ${deviceLine()}`);
+      showTools({ all: true });
+      if (refused.length) throw new Error(refusalMessage(refused));
     }
     return;
   }
-  await withInstallLock(async () => {
+  if (!f.uninstall && !narratePlan) showTools({ all: false });
+  // Client CLIs write these files too; say afterwards if one replaced a link.
+  const watched = [f.claude && settingsPath(), f.codex && codexConfigPath()].filter(Boolean).map(watchLink);
+  try { await withInstallLock(async () => {
     const saved = readJson(ledgerPath(), { schema: 1, releases: [], clients: {}, links: {} });
     saved.clients ||= {}; saved.links ||= {}; saved.releases ||= []; saved.integrations ||= [];
     if (f.uninstall) {
@@ -574,6 +787,9 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       if (!f.selective) for (const line of remainingAfterUninstall()) log(line);
       return;
     }
+    // The service's Python and, on a Mac, its launchd domain are checked here,
+    // before setup stages or changes anything, so a refusal changes nothing.
+    if (!f.noService && (f.service || saved.service)) servicePreflight(saved.service, f.serviceDomain);
     const previous = linkTarget();
     const claudeBefore = f.claude ? snapshotClaude() : null;
     const before = claudeBefore?.settings || {};
@@ -643,7 +859,7 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
         symlinkSync(next.links[file], file);
       }
       if (!f.noService && (f.service || saved.service)) {
-        next.service = await installService(false, () => switchCurrent(previous), saved.service, { inherit: f.serviceInherit });
+        next.service = await installService(false, () => switchCurrent(previous), saved.service, { inherit: f.serviceInherit, newPath: f.serviceNewPath, serviceDomain: f.serviceDomain });
         serviceChanged = next.service !== saved.service;
       }
       next.current = dest;
@@ -658,8 +874,16 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       // The ledger is saved: this run's copy of what the client held is not needed, unless it is the original's.
       antigravity?.settle(next.clients.antigravity);
       log(`current -> ${dest}`);
-      log(`CLI: ${path.join(bins, "com8")} (add ${bins} to PATH if needed)`);
+      log(`CLI: ${path.join(bins, "com8")}`);
+      // Activation is complete and recorded: a report that cannot be made must not undo it.
+      try {
+        for (const [key, text] of pathFindings("com8", "com8.mjs", shellPath))
+          log(key === "link" ? `     ${text}` : `${key === "release" ? "com8 on PATH" : key}: ${text}`);
+        const leftovers = homiLeftovers(shellPath).length;
+        if (leftovers) log(`HOMI-era leftovers: ${leftovers} found; com8 doctor lists them with the steps to remove them by hand (COM8 never removes them)`);
+      } catch (error) { log(`note: could not inspect com8 on PATH (${error.message}); com8 doctor reports it`); }
       log(serviceChanged ? "durable daemon service installed" : "daemon service unchanged; use com8 start or com8 setup --service when needed");
+      log(`this device's COM8 name: ${deviceLine()}`);
       log("done — run the installed com8 doctor; local operation needs no hosted invitation.");
     } catch (error) {
       switchCurrent(previous);
@@ -685,10 +909,18 @@ export async function runSetup(argv, { narratePlan = false } = {}) {
       if (!recoveryFailures.length && integration?.created && !saved.integrations.some((item) => item.root === integration.root)) removeIntegration(integration);
       throw new Error(`Activation failed; previous payload restored. ${error.message}${recoveryFailures.length ? " Client registry recovery needs attention: " + recoveryFailures.join("; ") : ""}`);
     }
-  });
+  }); } finally { for (const report of watched) { const line = report(); if (line) log(line); } }
+}
+
+function servicePreflight(record, serviceDomain) {
+  const chosen = servicePython({ accepted: record?.pythonAccepted });
+  if (chosen.note) log(chosen.note);
+  const placement = launchdPreflight(record, serviceDomain);
+  if (placement?.note) log(placement.note);
 }
 
 export async function runRollback(argv = []) {
+  if (wantsHelp(argv)) return printHelp("rollback");
   if (argv.some((a) => a !== "--dry-run")) throw new Error("usage: com8 rollback [--dry-run]");
   const saved = readJson(ledgerPath());
   if (!saved.previous) throw new Error("No retained previous release to roll back to");
@@ -701,7 +933,9 @@ export async function runRollback(argv = []) {
   // Do not replace its service's code pointer with a directory lacking com8.py.
   if (legacy && saved.service) throw new Error("Legacy rollback requires restoring or removing the managed daemon service first; the old package has no durable kernel. No pointer or client changes made. Keep the retained new archive for lifecycle commands.");
   if (argv.includes("--dry-run")) { log(`[dry-run] would restore ${saved.previous}; identities and mail stay at ${stateRoot()}`); return; }
-  await withInstallLock(async () => {
+  const watched = [saved.clients?.claude && settingsPath(), saved.clients?.codex && codexConfigPath()].filter(Boolean).map(watchLink);
+  try { await withInstallLock(async () => {
+    if (saved.service) servicePreflight(saved.service);
     const from = linkTarget();
     const claudeBefore = saved.clients?.claude ? snapshotClaude() : null;
     if (claudeBefore) checkClaudeOwnership(saved.clients.claude, claudeBefore);
@@ -780,87 +1014,265 @@ export async function runRollback(argv = []) {
       if (!failures.length && integration?.created) removeIntegration(integration);
       throw new Error(`Rollback activation failed; original payload restored: ${error.message}${failures.length ? "; client registry recovery needs attention: " + failures.join("; ") : ""}`);
     }
-  });
+  }); } finally { for (const report of watched) { const line = report(); if (line) log(line); } }
 }
 
-export async function runDoctor() {
+// Reading the launchers on PATH: each is identified from the package files beside it and never run. One older than
+// the active release installs itself over it on setup or update (launchers before GUARD_SINCE without asking), so setup and
+// doctor name the full path to use instead and the line or link that puts the active release's launcher first.
+// Report only: COM8 changes no PATH and no shell file, and removes nothing it did not install.
+const homeRelative = (dir) => dir === home() || dir.startsWith(home() + path.sep) ? "$HOME" + dir.slice(home().length) : dir;
+const pathLine = (dir) => /["$`\\]/.test(dir) ? `export PATH=${quote(dir)}:"$PATH"` : `export PATH="${homeRelative(dir)}:$PATH"`;
+const present = (file) => { try { lstatSync(file); return true; } catch { return false; } };
+// The PATH being reported: the shell's, which guided setup passes on, since it runs setup and doctor with the
+// directories of the tools it selected put first.
+const pathDirs = (shellPath) => (shellPath ?? process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+function firstOnPath(name, shellPath) {
+  for (const dir of pathDirs(shellPath)) {
+    const file = path.join(dir, name);
+    // As a shell does, only an executable regular file (or a link to one) counts; a directory or a FIFO does not.
+    try { accessSync(file, constants.X_OK); if (statSync(file).isFile()) return file; } catch {}
+  }
+  return null;
+}
+// A HOMI-era shim names homi in its link or its (small) text; COM8's launchers never do.
+function homiShaped(file) {
+  try {
+    if (lstatSync(file).isSymbolicLink() && /homi/i.test(readlinkSync(file))) return true;
+    const real = realpathSync(file);
+    const stat = statSync(real);
+    return stat.isFile() && stat.size <= 65536 && /homi/i.test(readFileSync(real, "utf8"));
+  } catch { return false; }
+}
+
+function pathFindings(command, entry, shellPath) {
+  const active = activeRelease(entry);
+  if (!active) return [];
+  const found = firstOnPath(command, shellPath), pkg = found ? launcherPackage(found) : null;
+  if (pkg && pkg.dir === active.dir) return [];
+  const out = [], own = active.launcher;
+  if (pkg) {
+    let owner = null;
+    try { owner = statSync(pkg.real).uid; } catch {}
+    const foreign = owner !== null && owner !== process.getuid(), order = compareVersions(pkg.version, active.version);
+    const what = pkg.version ? `COM8 ${pkg.version} (${pkg.dir})` : homiShaped(found) ? "a HOMI-era shim, not a COM8 launcher" : "not the active release's launcher; no COM8 package files are beside it";
+    out.push(["release", `${found} is ${what}${foreign ? ", owned by another account" : ""}` +
+      (order === -1 ? `: OLDER than the active release COM8 ${active.version}`
+        : order === 1 ? `: newer than the active release COM8 ${active.version}; activate it with ${quote(found)} update`
+        : order === 0 ? ": the same version as the active release, from another copy" : "")]);
+    // A newer copy needs activating, not avoiding; another copy of this version is harmless while it stays the user's.
+    if (order === 1 || (order === 0 && !foreign)) return out;
+    const guarded = compareVersions(pkg.version, GUARD_SINCE) !== -1;
+    out.push(["warning", (order !== -1 ? "While that copy comes first on PATH, "
+      : guarded ? `its setup and update refuse to install COM8 ${pkg.version} over ${active.version}, but launchers before ${GUARD_SINCE} do not. Until that copy is upgraded or removed from PATH, `
+      : `its setup or update installs COM8 ${pkg.version} over ${active.version} without asking. Until that copy is upgraded or removed from PATH, `) +
+      `run setup, update, uninstall, rollback and doctor by the full path of the active release's launcher: ${quote(own)}`]);
+    if (order === -1 || foreign) out.push(["fix", foreign ? `${pkg.real} belongs to another account, so only that account can upgrade or remove it`
+      : `upgrade or remove ${found}${pkg.real.includes(`${path.sep}Cellar${path.sep}`) ? " (a Homebrew copy: brew upgrade nonlocally/tap/com8, or brew uninstall it)" : ""}`]);
+  }
+  if (path.basename(own) !== command) return out;
+  const bin = path.dirname(own), dirs = pathDirs(shellPath).map((dir) => path.resolve(dir));
+  const ahead = found ? dirs.slice(0, Math.max(0, dirs.indexOf(path.resolve(path.dirname(found))))) : dirs;
+  out.push(["fix", `${found ? `put ${command} from the active release first: ` : `${command} is not on PATH: `}add this line to your shell startup file: ${pathLine(bin)}`]);
+  const link = ahead.find((dir) => {
+    if (dir === bin || !(dir === home() || dir.startsWith(home() + path.sep)) || present(path.join(dir, command))) return false;
+    try { const stat = statSync(dir); return stat.isDirectory() && stat.uid === process.getuid(); } catch { return false; }
+  });
+  if (link) out.push(["link", `or link it from ${link}, which ${found ? "comes earlier" : "is"} on PATH: ln -s ${quote(own)} ${quote(path.join(link, command))}`]);
+  return out;
+}
+
+// What the HOMI-named releases (before 0.6.0) may have left: commands, a login service, state and an old payload.
+// Listed with the step to remove each by hand (docs/INSTALL.md, "Leftovers from HOMI"); COM8 never removes them.
+function homiLeftovers(shellPath) {
+  const rows = [], seen = new Set();
+  // A link that an earlier setup recorded in this installation's ledger is removed by com8 uninstall as well.
+  let recorded = [];
+  try { recorded = Object.keys(readJson(ledgerPath()).links || {}).map((link) => path.resolve(link)); } catch {}
+  for (const dir of [...pathDirs(shellPath), path.join(home(), ".local/bin"), path.join(dataRoot(), "bin")])
+    for (const name of ["homi", "communicate", "com8"]) {
+      const file = path.join(path.resolve(dir), name);
+      if (seen.has(file) || !present(file)) continue;
+      // A homi command is a link or a regular file; a shim named communicate or com8 must also be HOMI-shaped.
+      if (name === "homi" ? !(lstatSync(file).isSymbolicLink() || lstatSync(file).isFile()) : launcherPackage(file)?.version || !homiShaped(file)) continue;
+      seen.add(file);
+      let link = null, leads = true;
+      try { if (lstatSync(file).isSymbolicLink()) link = readlinkSync(file); } catch {}
+      try { realpathSync(file); } catch { leads = false; }
+      rows.push(["HOMI command", `${file}${link === null ? "" : ` -> ${link}`}${leads ? "" : " (broken)"}${firstOnPath(name, shellPath) === file ? `, the first ${name} on PATH` : ""}; ` +
+        `${recorded.includes(file) ? "com8 uninstall removes it, or remove it by hand" : "remove it by hand when unused"}: rm ${quote(file)}`]);
+    }
+  const darwin = process.platform === "darwin";
+  const units = darwin ? path.join(home(), "Library/LaunchAgents") : path.join(process.env.XDG_CONFIG_HOME || path.join(home(), ".config"), "systemd/user");
+  let names = [];
+  try { names = readdirSync(units).filter((name) => darwin ? /^com\.communicate\.homi(\..+)?\.plist$/.test(name) : /^communicate-homi(-.+)?\.service$/.test(name)); } catch {}
+  for (const name of names) {
+    const file = path.join(units, name);
+    let text = "";
+    try { text = readRegular(file); } catch {}
+    const starts = darwin ? /<key>RunAtLoad<\/key>\s*<true\/>/.test(text) || /<key>KeepAlive<\/key>\s*<(true\/|dict)>/.test(text) : /WantedBy=/.test(text);
+    rows.push(["HOMI service", `${file}${starts ? " starts the HOMI daemon at login" : ""}; remove it by hand: ` + (darwin
+      ? `launchctl bootout "gui/$(id -u)/"${quote(name.slice(0, -".plist".length))}; rm ${quote(file)}`
+      : `systemctl --user disable --now ${quote(name)}; rm ${quote(file)}; systemctl --user daemon-reload`)]);
+  }
+  const state = path.join(stateRoot(), "homi");
+  if (existsSync(state)) rows.push(["HOMI state", `${state} holds HOMI identities and saved messages, which COM8 does not read; keep it while you need them, then move it out of the way by hand`]);
+  const payload = path.join(home(), ".local/share/homi");
+  if (existsSync(payload)) rows.push(["HOMI payload", `${payload}; once no HOMI service or command uses it, remove it by hand: rm -r ${quote(payload)}`]);
+  return rows;
+}
+
+export async function runDoctor(argv = [], { shellPath } = {}) {
+  if (wantsHelp(argv)) return printHelp("doctor");
+  const ask = { clients: false, online: false };
+  for (const a of argv) {
+    if (a === "--clients") ask.clients = true;
+    else if (a === "--online") ask.online = true;
+    else throw new Error(`unknown doctor flag: ${a} (see com8 doctor --help)`);
+  }
+  // Doctor is a diagnosis. A check that fails is one row that says why, and every other check still runs.
   const rows = [];
-  const cur = currentLink();
-  const payloadOk = existsSync(cur) && existsSync(path.join(cur, "vendor", "bin", "communicate"));
-  const ver = payloadOk && existsSync(path.join(cur, "vendor", "VERSION")) ? readFileSync(path.join(cur, "vendor", "VERSION"), "utf8").trim() : "-";
-  rows.push(["invoked package", pkgDir]);
-  rows.push(["selected CLI", communicateCli]);
-  rows.push(["package version", pkg.version]);
-  rows.push(["payload", payloadOk ? `ok (${ver} at ${realpathSync(cur)})` : "MISSING — run setup"]);
-  rows.push(["runtime state", stateRoot()]);
-  const bus = inspectBus();
-  rows.push(["bus connection", busSummary(bus)]);
-  if (bus.user) rows.push(["bus account", bus.user]);
-  if (bus.device) rows.push(["bus device", bus.device]);
-  if (bus.deviceId) rows.push(["bus device ID", bus.deviceId]);
-  if (bus.configured) rows.push(["bus worker", bus.workerRecent ? "recent heartbeat (not proof of model activity)" : "no recent heartbeat; registration starts its worker"]);
-  const lock = installLockStatus();
-  rows.push(["installation lock", lock ? `${lock.path}: pid=${lock.pid ?? "unknown"}, ${lock.status}, started=${lock.started || "unrecorded"}` : "none"]);
-  if (lock) rows.push(["lock recovery", lock.recovery]);
-  rows.push(["Claude configuration", path.dirname(settingsPath())]);
-  rows.push(["Codex configuration", codexHome()]);
-  const legacyPointer = path.join(dataRoot(), "repo-path");
-  if (existsSync(legacyPointer)) rows.push(["legacy checkout pointer", readFileSync(legacyPointer, "utf8").trim()]);
-  for (const command of ["com8", "communicate"]) {
-    const resolved = executable(command);
-    rows.push([`${command} on PATH`, resolved ? `${resolved} -> ${realpathSync(resolved)}` : "not on PATH"]);
+  let failed = false;
+  const check = async (label, inspect) => {
+    try { for (const row of (await inspect()) || []) rows.push(row); }
+    catch (error) { failed = true; rows.push([label, `FAILED: ${String(error?.message ?? error).replace(/\s+/g, " ").trim()}`]); }
+  };
+  try {
+    const cur = currentLink();
+    let payloadOk = false;
+    rows.push(["invoked package", pkgDir]);
+    rows.push(["selected CLI", communicateCli]);
+    rows.push(["package version", pkg.version]);
+    await check("payload", () => {
+      payloadOk = existsSync(cur) && existsSync(path.join(cur, "vendor", "bin", "communicate"));
+      const ver = payloadOk && existsSync(path.join(cur, "vendor", "VERSION")) ? readFileSync(path.join(cur, "vendor", "VERSION"), "utf8").trim() : "-";
+      return [["payload", payloadOk ? `ok (${ver} at ${realpathSync(cur)})` : "MISSING — run setup"]];
+    });
+    rows.push(["runtime state", stateRoot()]);
+    await check("bus connection", () => {
+      // Offline, the saved selection is read from its file; only --online contacts the hub.
+      const bus = inspectBus({ offline: !ask.online });
+      const found = [["bus connection", `${busSummary(bus)}${bus.configured && !ask.online ? "; not contacted (com8 doctor --online checks it)" : ""}`]];
+      if (bus.user) found.push(["bus account", bus.user]);
+      if (bus.device) found.push(["bus device", bus.device]);
+      if (bus.deviceId) found.push(["bus device ID", bus.deviceId]);
+      if (bus.configured) found.push(["bus worker", !ask.online ? "not inspected offline; doctor never starts it"
+        : bus.workerRecent ? "recent heartbeat (not proof of model activity)" : "no recent heartbeat; registration starts its worker; doctor never starts it"]);
+      return found;
+    });
+    await check("installation lock", () => {
+      const lock = installLockStatus();
+      return [["installation lock", lock ? `${lock.path}: pid=${lock.pid ?? "unknown"}, ${lock.status}, started=${lock.started || "unrecorded"}` : "none"],
+        ...(lock ? [["lock recovery", lock.recovery]] : [])];
+    });
+    rows.push(["Claude configuration", path.dirname(settingsPath())]);
+    rows.push(["Codex configuration", codexHome()]);
+    await check("legacy checkout pointer", () => {
+      const legacyPointer = path.join(dataRoot(), "repo-path");
+      return existsSync(legacyPointer) ? [["legacy checkout pointer", readFileSync(legacyPointer, "utf8").trim()]] : [];
+    });
+    for (const command of ["com8", "communicate"]) await check(`${command} on PATH`, () => {
+      const resolved = firstOnPath(command, shellPath);
+      return [[`${command} on PATH`, resolved ? `${resolved} -> ${realpathSync(resolved)}` : "not on PATH"]];
+    });
+    await check("PATH launchers", () => {
+      const found = [];
+      for (const [command, entry] of [["com8", "com8.mjs"], ["communicate", "cli.mjs"]])
+        for (const [key, text] of pathFindings(command, entry, shellPath)) found.push([`${command} on PATH ${key}`, text]);
+      return [...found, ...homiLeftovers(shellPath)];
+    });
+    if (payloadOk) await check("source commit", () => {
+      const manifest = readJson(path.join(cur, "vendor/release.json"));
+      return [["source commit", `${manifest.source?.commit || "unknown"}${manifest.source?.dirty ? " (modified checkout)" : ""}`],
+        ["installed MCP", path.join(cur, "src/cli.mjs")], ["installed daemon", path.join(cur, "vendor/lib/com8.py")]];
+    });
+    await check("Codex config", () => {
+      const config = clientConfig("codex", codexConfigPath());
+      return config.link ? [["Codex config", `symlink to ${config.link.target}; setup writes through it`]] : [];
+    });
+    await check("Claude settings", () => {
+      const config = clientConfig("claude", settingsPath());
+      const s = readSettings();
+      return [["Claude settings", config.link ? `symlink to ${config.link.target}; setup writes through it` : existsSync(config.file) ? config.file : "none yet"],
+        ["claude marketplace", s.extraKnownMarketplaces?.[MARKET_ID]?.source?.path || "not registered"],
+        ["claude plugin enabled", s.enabledPlugins?.[PLUGIN_ID] ? "ok" : "not enabled"]];
+    });
+    // Client CLIs run only with --clients, and only for the clients this installation registered.
+    let recorded = {};
+    await check("recorded clients", () => { recorded = readJson(ledgerPath()).clients || {}; });
+    const notAsked = (cli) => { const found = executable(cli); return found ? `${cli} at ${found}; not run (com8 doctor --clients runs it)` : `${cli} CLI not on PATH`; };
+    const notRecorded = (cli) => { const found = executable(cli); return `not registered by this installation${found ? `; ${cli} at ${found} not run` : ""}`; };
+    await check("codex plugin", () => {
+      if (!recorded.codex) return [["codex plugin", notRecorded("codex")]];
+      if (!ask.clients) return [["codex plugin", `registered by this installation; ${notAsked("codex")}`]];
+      if (!hasCodex()) return [["codex plugin", "codex CLI not found"]];
+      const found = [["Codex CLI version", clientExec("codex", ["--version"]).stdout.trim()]];
+      try {
+        const state = codexPlugin();
+        found.push(["codex plugin", !state.installed ? "not installed" : state.enabled ? "installed and enabled" : "installed but disabled"]);
+      } catch { found.push(["codex plugin", "unknown (installed/enabled inspection unsupported or failed)"]); }
+      found.push(["codex marketplace", codexMarketplace()?.root || "not registered/unknown"]);
+      return found;
+    });
+    await check("antigravity plugin", () => {
+      if (!recorded.antigravity) return executable("agy") ? [["antigravity plugin", notRecorded("agy")]] : [];
+      return [["antigravity plugin", antigravityStatus(recorded.antigravity, { inspect: ask.clients })]];
+    });
+    await check("Claude cached version", () => {
+      if (!recorded.claude) return [["Claude cached version", notRecorded("claude")]];
+      if (!ask.clients) return [["Claude cached version", notAsked("claude")]];
+      if (!executable("claude")) return [];
+      const r = spawnSync("claude", ["plugin", "list", "--json"], { encoding: "utf8", timeout: 10000 });
+      try { return [["Claude cached version", JSON.parse(r.stdout).find((p) => p.id === PLUGIN_ID)?.version || "not installed"]]; } catch { return []; }
+    });
+    let daemon = null;
+    await check("running daemon", async () => {
+      daemon = await daemonRequest();
+      const found = [["running daemon", daemon?.ok ? `pid=${daemon.self?.pid} kernel=${daemon.self?.version} release=${daemon.self?.release || "unreported"} state=${daemon.self?.state_root}` : "not running (not started by doctor)"]];
+      found.push(["device name", daemon?.ok && daemon.self?.device
+        ? describeDevice({ device: daemon.self.device, source: daemon.self.device_source || "running" })
+        : `${deviceLine()}; the daemon is not running`]);
+      found.push(["COM8 sockets", socketLine(daemon)]);
+      const parked = Object.entries(daemon?.parked || {});
+      if (parked.length) {
+        found.push(["names not answering", parked.map(([name, entry]) => `${name}: ${entry.err}`).join("; ")]);
+        process.exitCode = 1;
+      }
+      if (daemon?.self?.source_file) found.push(["daemon loaded source", daemon.self.source_file]);
+      if (daemon?.self?.source_commit) found.push(["daemon loaded commit", daemon.self.source_commit]);
+      if (daemon?.self?.user?.handle) found.push(["user claimed", `@${daemon.self.user.handle}`]);
+      if (payloadOk && daemon?.ok) {
+        const kernel = path.join(cur, "vendor/lib/com8.py");
+        if (existsSync(kernel)) found.push(["daemon release parity", daemon.self.source_file === realpathSync(kernel) ? "current" : "different/unreported source; restart explicitly with com8 setup --service"]);
+        else found.push(["daemon release parity", "legacy communication payload has no durable kernel"]);
+      }
+      return found;
+    });
+    await check("orphaned legacy state", () => {
+      const orphan = path.join(process.env.XDG_STATE_HOME || path.join(home(), ".local/state"), "com8");
+      if (path.resolve(orphan) === path.join(path.resolve(stateRoot()), "com8") || !existsSync(path.join(orphan, "mail"))) return [];
+      failed = true;
+      return [["orphaned legacy state", `${orphan} contains mail; inspect before migration or removal`]];
+    });
+    if (daemon?.self?.pid) await check("daemon executable", () => {
+      const r = spawnSync("ps", ["-p", String(daemon.self.pid), "-o", "command="], { encoding: "utf8", timeout: 5000 });
+      return [["daemon executable", r.status === 0 ? r.stdout.trim() : "process unavailable"]];
+    });
+    await check("installation record", () => {
+      const ledger = readJson(ledgerPath());
+      const serviceDomain = serviceDomainReport(ledger.service);
+      const servicePath = servicePathReport(ledger.service);
+      return [...(ledger.integration ? [["client projection", `${ledger.integration.pluginVersion} at ${ledger.integration.root}`],
+        ["MCP runtime paths", JSON.stringify(ledger.integration.environment)]] : []),
+      ["managed service", ledger.service?.path || "none installed by this setup"],
+      ...(serviceDomain ? [["service domain", serviceDomain]] : []), ...(servicePath ? [["service PATH", servicePath]] : [])];
+    });
+    rows.push(["bash", executable("bash") || "unavailable (capability requires it)"]);
+    await check("tools", () => toolReport().map(({ name, line, warning }) => [name, warning ? `${line}; warning: ${warning}` : line]));
+    for (const bin of ["ssh", "gh", "tailscale"]) rows.push([bin, executable(bin) || "unavailable (capability requires it)"]);
+    rows.push(["client activation", "start fresh client sessions to load refreshed integrations; cached files do not prove a running client loaded them"]);
+  } finally {
+    for (const [k, v] of rows) console.log(`  ${k.padEnd(24)} ${v}`);
+    if (failed) process.exitCode = 1;
   }
-  if (payloadOk) {
-    const manifest = readJson(path.join(cur, "vendor/release.json"));
-    rows.push(["source commit", `${manifest.source?.commit || "unknown"}${manifest.source?.dirty ? " (modified checkout)" : ""}`]);
-    rows.push(["installed MCP", path.join(cur, "src/cli.mjs")]);
-    rows.push(["installed daemon", path.join(cur, "vendor/lib/com8.py")]);
-  }
-  const s = readSettings();
-  rows.push(["claude marketplace", s.extraKnownMarketplaces?.[MARKET_ID]?.source?.path || "not registered"]);
-  rows.push(["claude plugin enabled", s.enabledPlugins?.[PLUGIN_ID] ? "ok" : "not enabled"]);
-  if (hasCodex()) {
-    rows.push(["Codex CLI version", clientExec("codex", ["--version"]).stdout.trim()]);
-    try {
-      const state = codexPlugin();
-      rows.push(["codex plugin", !state.installed ? "not installed" : state.enabled ? "installed and enabled" : "installed but disabled"]);
-    } catch { rows.push(["codex plugin", "unknown (installed/enabled inspection unsupported or failed)"]); }
-    rows.push(["codex marketplace", codexMarketplace()?.root || "not registered/unknown"]);
-  } else rows.push(["codex plugin", "codex CLI not found"]);
-  const agyRecord = readJson(ledgerPath()).clients?.antigravity;
-  if (executable("agy") || agyRecord) rows.push(["antigravity plugin", antigravityStatus(agyRecord)]);
-  if (executable("claude")) {
-    const r = spawnSync("claude", ["plugin", "list", "--json"], { encoding: "utf8", timeout: 10000 });
-    try { rows.push(["Claude cached version", JSON.parse(r.stdout).find((p) => p.id === PLUGIN_ID)?.version || "not installed"]); } catch {}
-  }
-  const daemon = await daemonRequest();
-  rows.push(["running daemon", daemon?.ok ? `pid=${daemon.self?.pid} kernel=${daemon.self?.version} release=${daemon.self?.release || "unreported"} state=${daemon.self?.state_root}` : "not running (not started by doctor)"]);
-  if (daemon?.self?.source_file) rows.push(["daemon loaded source", daemon.self.source_file]);
-  if (daemon?.self?.source_commit) rows.push(["daemon loaded commit", daemon.self.source_commit]);
-  if (daemon?.self?.user?.handle) rows.push(["user claimed", `@${daemon.self.user.handle}`]);
-  if (payloadOk && daemon?.ok) {
-    const kernel = path.join(cur, "vendor/lib/com8.py");
-    if (existsSync(kernel)) {
-      const expected = realpathSync(kernel);
-      rows.push(["daemon release parity", daemon.self.source_file === expected ? "current" : "different/unreported source; restart explicitly with com8 setup --service"]);
-    } else rows.push(["daemon release parity", "legacy communication payload has no durable kernel"]);
-  }
-  const orphan = path.join(process.env.XDG_STATE_HOME || path.join(home(), ".local/state"), "com8");
-  if (path.resolve(orphan) !== path.join(path.resolve(stateRoot()), "com8") && existsSync(path.join(orphan, "mail"))) {
-    rows.push(["orphaned legacy state", `${orphan} contains mail; inspect before migration or removal`]);
-    process.exitCode = 1;
-  }
-  if (daemon?.self?.pid) {
-    const r = spawnSync("ps", ["-p", String(daemon.self.pid), "-o", "command="], { encoding: "utf8", timeout: 5000 });
-    rows.push(["daemon executable", r.status === 0 ? r.stdout.trim() : "process unavailable"]);
-  }
-  const ledger = readJson(ledgerPath());
-  if (ledger.integration) {
-    rows.push(["client projection", `${ledger.integration.pluginVersion} at ${ledger.integration.root}`]);
-    rows.push(["MCP runtime paths", JSON.stringify(ledger.integration.environment)]);
-  }
-  rows.push(["managed service", ledger.service?.path || "none installed by this setup"]);
-  for (const bin of ["bash", "python3", "node", "tmux", "ssh", "gh", "tailscale"]) rows.push([bin, executable(bin) || "unavailable (capability requires it)"]);
-  rows.push(["client activation", "start fresh client sessions to load refreshed integrations; cached files do not prove a running client loaded them"]);
-  for (const [k, v] of rows) console.log(`  ${k.padEnd(24)} ${v}`);
 }

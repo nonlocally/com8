@@ -268,7 +268,12 @@ const TOOLS: Tool[] = [
     description:
       "Answer a question you received via ask. The message you got carries a return token — pass it here with your answer, and the asker's blocked call resolves. This is how a worker records a CONFIRMED result.",
     schema: {
-      token: z.string().describe("the return token from the incoming message"),
+      // The asker names a mailbox: an identity name, as the daemon also requires.
+      token: z
+        .string()
+        .regex(/^(?:[a-z0-9][a-z0-9._-]{0,63}(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,63})?~)?[A-Za-z0-9_-]{1,64}$/,
+               "a reply token is <asker>@<device>~<id> as it arrived with the question")
+        .describe("the return token from the incoming message"),
       text: z.string(),
       from: z.string().optional(),
     },

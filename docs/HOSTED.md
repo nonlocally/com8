@@ -97,7 +97,8 @@ not have an invitation yet, finish the local installation and connect later.
 Provider sign-in and bus enrollment are separate: your provider authenticates
 model use, while the bus invitation admits this device to a shared space.
 
-Run `com8 doctor` to inspect the installation and selected connection. Then
+Run `com8 doctor --online` to inspect the installation and confirm the selected
+connection (an authenticated request to that hub). Then
 open a fresh Claude Code CLI or Codex CLI session so it loads the installed
 COM8 instructions.
 

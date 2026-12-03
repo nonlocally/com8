@@ -171,7 +171,7 @@ FAKE
 cat > "$FAKEBIN/scp" <<'FAKE'
 #!/usr/bin/env bash
 files=()
-for a in "$@"; do case "$a" in -q|-o|BatchMode=yes) ;; *) files+=("$a");; esac; done
+for a in "$@"; do case "$a" in -q|-o|BatchMode=yes|--) ;; *) files+=("$a");; esac; done
 dest="${files[${#files[@]}-1]}"; unset 'files[${#files[@]}-1]'
 dest="${dest#*:}"; case "$dest" in "~"*) dest="$FAR_HOME${dest#\~}";; esac
 mkdir -p "$dest" && cp "${files[@]}" "$dest"/

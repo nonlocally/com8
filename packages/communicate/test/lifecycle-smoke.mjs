@@ -75,7 +75,7 @@ try {
   for (const name of ["src", "vendor", "package.json", "LICENSE"]) fs.cpSync(path.join(pkg, name), path.join(next, name), { recursive: true });
   fs.symlinkSync(path.join(pkg, "node_modules"), path.join(next, "node_modules"));
   const metadata = JSON.parse(fs.readFileSync(path.join(next, "package.json")));
-  metadata.version = "0.3.1-fixture";
+  metadata.version = "99.0.0-fixture";
   fs.writeFileSync(path.join(next, "package.json"), JSON.stringify(metadata));
   for (const kind of [".claude-plugin", ".codex-plugin", ".antigravity-plugin"]) {
     const p = path.join(next, "vendor/plugins/communicate", kind, "plugin.json");
@@ -124,7 +124,7 @@ if (a.includes('bootstrap') || a.includes('start')) {
  const target=fs.realpathSync(path.join(process.env.COMMUNICATE_DATA,'current'));
  fs.appendFileSync(path.join(process.env.HOME,'service-calls'),target+'\\n');
  const version=JSON.parse(fs.readFileSync(path.join(target,'package.json'))).version;
- if (version==='0.3.1-fixture') process.exit(9);
+ if (version==='99.0.0-fixture') process.exit(9);
  job.active=true;
 }
 fs.writeFileSync(state,JSON.stringify(job));

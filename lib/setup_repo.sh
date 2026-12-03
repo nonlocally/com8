@@ -11,7 +11,7 @@ _sr_settings() { printf '%s/settings.json' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 # syntaxes in Claude and Codex. It is local installer state, not plugin source.
 _sr_repo_pointer() {
   local mode="$1" dry="$2"
-  python3 - "$mode" "$dry" "$COMM_HOME" "${COMMUNICATE_DATA:-$HOME/.local/share/communicate}" <<'PY'
+  python3 -I -B - "$mode" "$dry" "$COMM_HOME" "${COMMUNICATE_DATA:-$HOME/.local/share/communicate}" <<'PY'
 import os, sys, tempfile
 mode, dry, repo, root = sys.argv[1:]
 dest = os.path.join(root, "repo-path")
@@ -41,7 +41,7 @@ PY
 # merge-not-clobber, refuse an unparsable file.
 _sr_claude() {
   local mode="$1" dry="$2" market_root="$COMM_HOME/plugins"
-  python3 - "$mode" "$dry" "$market_root" "$(_sr_settings)" <<'PY'
+  python3 -I -B - "$mode" "$dry" "$market_root" "$(_sr_settings)" <<'PY'
 import json, os, shutil, sys, time
 mode, dry, market_root, sp = sys.argv[1:5]
 dry = dry == "1"
@@ -81,7 +81,7 @@ _sr_run_codex() { # <args...> -> ok/fail, logged
 # Enabled settings alone do not refresh Claude's versioned plugin cache. Let
 # its CLI own installation state, including upgrades from a packaged payload.
 _sr_claude_refresh() {
-  python3 - "$1" "$COMM_HOME/plugins" <<'PY'
+  python3 -I -B - "$1" "$COMM_HOME/plugins" <<'PY'
 import json, pathlib, shutil, subprocess, sys
 dry, root = sys.argv[1:]
 commands = [["plugin", "marketplace", "add", root],
