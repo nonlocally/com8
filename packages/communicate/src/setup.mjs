@@ -13,7 +13,7 @@ import { home, dataRoot, currentLink, ledgerPath, readJson, writeJson, hash, lin
   withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus, serviceDomainReport, launchdPreflight, servicePathReport, servicePython,
   resolveDevice, describeDevice, python } from "./lifecycle.mjs";
 import { communicateCli, kernelFile } from "./paths.mjs";
-import { activeRelease, launcherPackage, compareVersions, quote, readRegular, GUARD_SINCE } from "./runtime-selection.mjs";
+import { activeRelease, launcherPackage, compareVersions, quote, readRegular, GUARD_SINCE, wantsHelp } from "./runtime-selection.mjs";
 import { buildIntegration, removeIntegration } from "./integration.mjs";
 import { readCodexSettings, writeCodexSettings } from "./codex-settings.mjs";
 import { antigravityStore, antigravityRun, antigravityPlan, antigravityUninstall, antigravityLeave, antigravityShipped,
@@ -53,8 +53,9 @@ const deviceLine = () => {
   catch (error) { return `unknown (${error.message})`; }
 };
 
-// -h/--help is answered before any flag is read, so it never changes or inspects anything.
-export const wantsHelp = (argv) => argv.some((a) => a === "-h" || a === "--help");
+// -h/--help is answered before any flag is read, so it never changes or inspects anything. The predicate is the one the
+// older-launcher guard uses (runtime-selection.mjs), so both read a help request the same way.
+export { wantsHelp };
 const HELP = {
   setup: `Usage: com8 setup [options]
        com8 update [options]

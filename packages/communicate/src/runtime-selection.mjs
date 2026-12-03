@@ -160,20 +160,27 @@ function ownLauncher(entry) {
   return `${quote(process.execPath)} ${quote(path.join(root, "src", entry))}`;
 }
 
+// A help request, as setup and every other command read it: -h or --help as a whole argument. setup.mjs uses this one.
+export const wantsHelp = (argv) => argv.some((a) => a === "-h" || a === "--help");
+
 // Lifecycle commands run this package's own code, as before, with one exception:
 // a package older than the active release never acts on that release. setup and
 // update would install the older package over it, so they refuse unless
-// --allow-downgrade is given (rollback is the supported way back). doctor,
+// --allow-downgrade is given (rollback is the supported way back); their help is
+// the active release's to answer. doctor,
 // uninstall and rollback are about the installation itself, so the active
 // release, which wrote that state, runs them. Returns the arguments for this
 // package's own code, or null when the active release ran the command.
 export function lifecycleArgs(entry, command, args) {
   const installs = command === "setup" || command === "update";
   const own = installs ? args.filter((a) => a !== "--allow-downgrade") : args;
+  // Help for setup and update is answered by the active release, as its doctor, uninstall and rollback are. It is
+  // handed only `<command> --help`, so a help request can never install, whatever else is on the line.
+  const help = installs && !own.includes("--uninstall") && wantsHelp(own);
   const active = activeRelease(entry);
   if (!active || active.dir === fs.realpathSync(pkgDir) || compareVersions(packageVersion, active.version) !== -1) return own;
   const name = LAUNCHERS[entry] || "com8";
-  if (installs && !own.includes("--uninstall")) {
+  if (installs && !own.includes("--uninstall") && !help) {
     if (args.includes("--allow-downgrade")) return own;
     throw new Error([
       `refusing to ${command} with COM8 ${packageVersion} (${path.resolve(pkgDir)}): the active release is COM8 ${active.version}, so this would replace it with an older one.`,
@@ -185,7 +192,7 @@ export function lifecycleArgs(entry, command, args) {
   if (!fs.existsSync(active.entry))
     throw new Error(`the active release COM8 ${active.version} at ${active.dir} has no ${entry}; this older ${name} ${packageVersion} will not ${command} it. Reinstall the active release, or install this one over it with ${ownLauncher(entry)} setup --allow-downgrade.`);
   console.error(`${name}: this launcher is COM8 ${packageVersion}; the active release COM8 ${active.version} runs ${command} instead: ${quote(active.launcher)}`);
-  const result = spawnSync(process.execPath, [active.entry, command, ...own], { stdio: "inherit" });
+  const result = spawnSync(process.execPath, [active.entry, command, ...(help ? ["--help"] : own)], { stdio: "inherit" });
   if (result.error) throw result.error;
   process.exitCode = result.status ?? 1;
   return null;

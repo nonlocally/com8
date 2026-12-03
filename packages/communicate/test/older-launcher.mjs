@@ -40,7 +40,9 @@ function artifact(name, version, edit = () => {}) {
   return root;
 }
 const older = artifact("older artifact", OLDER, (root) => fs.appendFileSync(path.join(root, "src/setup.mjs"), `\nconsole.error(${JSON.stringify(OLDER_CODE)});\n`));
-const newer = artifact("newer artifact", NEWER);
+// The newer package writes down the arguments its setup code is run with, when a case asks (COM8_TEST_ARGV_LOG).
+const newer = artifact("newer artifact", NEWER, (root) => fs.appendFileSync(path.join(root, "src/setup.mjs"),
+  "\nif (process.env.COM8_TEST_ARGV_LOG) (await import(\"node:fs\")).appendFileSync(process.env.COM8_TEST_ARGV_LOG, JSON.stringify(process.argv.slice(2)) + \"\\n\");\n"));
 const tools = path.join(temp, "tools");
 fs.mkdirSync(tools);
 fs.symlinkSync(process.execPath, path.join(tools, "node"));
@@ -121,6 +123,41 @@ const cases = {
       }
     const dry = f.run(path.join(older, "src/com8.mjs"), ["setup", "--no-clients", "--dry-run"], false);
     assert(!dry.stdout.includes("[dry-run]") && dry.stderr.includes("refusing to setup"), "a dry run previewed the downgrade instead of refusing");
+  },
+  "help for setup and update from an older package is answered by the active release, which is handed only the help request"() {
+    const f = fixture(), { newerRelease } = f.install();
+    // Every file under the data root and the state, with its size and modification time.
+    const listing = () => {
+      const lines = [];
+      const walk = (dir) => {
+        if (!fs.existsSync(dir)) return;
+        for (const name of fs.readdirSync(dir).sort()) {
+          const file = path.join(dir, name), stat = fs.lstatSync(file);
+          lines.push(`${file} ${stat.isSymbolicLink() ? "-> " + fs.readlinkSync(file) : stat.size} ${stat.mtimeMs}`);
+          if (stat.isDirectory()) walk(file);
+        }
+      };
+      walk(f.data); walk(f.env.COMM_STATE);
+      return lines.join("\n");
+    };
+    const argvLog = path.join(f.home, "argv.log"), before = listing();
+    for (const [entry, name] of [["com8.mjs", "com8"], ["cli.mjs", "communicate"]])
+      for (const args of [["setup", "--help"], ["setup", "-h"], ["update", "--help"]]) {
+        const r = f.run(path.join(older, "src", entry), args, true, { COM8_TEST_ARGV_LOG: argvLog });
+        assert(r.stdout.includes("Usage: com8 setup"), `${name} ${args.join(" ")}: no help:\n${r.stdout}\n${r.stderr}`);
+        assert(r.stderr.includes(`this launcher is COM8 ${OLDER}; the active release COM8 ${NEWER} runs ${args[0]} instead: ${quote(f.launcher(name))}`), r.stderr);
+        assert(!r.stderr.includes(OLDER_CODE), `${name} ${args.join(" ")}: the older package's lifecycle code ran`);
+      }
+    // Whatever else is on the line, the active release is handed only the help request.
+    f.run(path.join(older, "src/com8.mjs"), ["setup", "--yes", "--no-clients", "--no-service", "--help"], true, { COM8_TEST_ARGV_LOG: argvLog });
+    assert.deepEqual(fs.readFileSync(argvLog, "utf8").trim().split("\n").map((line) => JSON.parse(line)),
+      [["setup", "--help"], ["setup", "--help"], ["update", "--help"], ["setup", "--help"], ["setup", "--help"], ["update", "--help"], ["setup", "--help"]]);
+    fs.rmSync(argvLog);
+    assert.equal(listing(), before, "a help request changed the data root or the state");
+    assert.equal(f.current(), newerRelease);
+    // Plain setup from the older package is still refused, with the same message.
+    const r = f.run(path.join(older, "src/com8.mjs"), ["setup", "--no-clients", "--no-service"], false);
+    assert(r.stderr.includes(`refusing to setup with COM8 ${OLDER}`) && r.stderr.includes("add --allow-downgrade"), r.stderr);
   },
   "--allow-downgrade installs the older package; the same and a newer version proceed as before"() {
     const f = fixture(), { olderRelease, newerRelease } = f.install();
