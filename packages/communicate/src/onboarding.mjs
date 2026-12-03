@@ -430,7 +430,7 @@ export async function runOnboarding(argv, injected = {}) {
         if (stdinTTY && !await confirm(`Enroll this installation at ${hub} using this invitation?`)) return null;
         return { description: `invited enrollment at ${hub}`, apply: () => applySelectedBus({ mode: "invite", code }) };
       },
-      doctor: async () => { await withSelectedPath(async () => (await import("./setup.mjs")).runDoctor({ shellPath })); },
+      doctor: async () => { await withSelectedPath(async () => (await import("./setup.mjs")).runDoctor([], { shellPath })); },
       installScript: (step, options) => installScript(step, options, injected.run || runOnboardingCommand),
       inspectLogin: async (provider) => {
         const r = spawnSync(find(provider) || provider, provider === "claude" ? ["auth", "status"] : ["login", "status"], { env: environment(), stdio: "ignore", timeout: 10000 });

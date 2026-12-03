@@ -38,18 +38,31 @@ const SOCKET_SOURCES = { explicit: "set by COM8_SOCK_DIR", recorded: "kept where
   runtime: "this account's XDG_RUNTIME_DIR", "per-user": "this account's own folder" };
 // Names longer than the room left by the folder's path do not fit the platform's socket-path cap.
 const socketRoom = (dir) => (process.platform === "darwin" ? 103 : 107) - Buffer.byteLength(path.join(dir, "com8-")) - ".sock".length;
+// Doctor and setup's plan run the kernel only with a python3 that no other account can change, as the service does.
+// With none on PATH they say why a row is not shown, and how to accept one (COM8_PYTHON).
+const kernelPython = () => {
+  try { return { py: python() }; }
+  catch (error) {
+    return { refused: "not shown: COM8 runs its kernel only with a python3 that no other account can change. " +
+      error.message.replace(/^The service needs a Python 3\.9 or later that no other account can change\. /, "") };
+  }
+};
 const socketLine = (daemon) => {
   if (daemon?.ok && daemon.self?.sock_dir)
     return `${daemon.self.sock_dir} (${SOCKET_SOURCES[daemon.self.sock_dir_source] || "reported by the running daemon"}; names up to ${daemon.self.name_room ?? socketRoom(daemon.self.sock_dir)} bytes fit)`;
+  const { py, refused } = kernelPython();
+  if (refused) return refused;
   try {
-    const r = spawnSync(python(), ["-B", kernelFile, "sockdir", "--json"], { encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"] });
+    const r = spawnSync(py, ["-B", kernelFile, "sockdir", "--json"], { encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"] });
     const answer = JSON.parse(r.stdout);
     return `${answer.sock_dir} (${SOCKET_SOURCES[answer.source] || answer.source}; names up to ${socketRoom(answer.sock_dir)} bytes fit); the daemon is not running`;
   } catch (error) { return `unknown (${error.message})`; }
 };
 // The name this device's daemon runs (or will run) under, from the one shared resolver. Never fatal to a plan.
 const deviceLine = () => {
-  try { return describeDevice(resolveDevice()); }
+  const { py, refused } = kernelPython();
+  if (refused) return refused;
+  try { return describeDevice(resolveDevice({ py })); }
   catch (error) { return `unknown (${error.message})`; }
 };
 
@@ -1158,11 +1171,12 @@ export async function runDoctor(argv = [], { shellPath } = {}) {
       const resolved = firstOnPath(command, shellPath);
       return [[`${command} on PATH`, resolved ? `${resolved} -> ${realpathSync(resolved)}` : "not on PATH"]];
     });
-    try {
+    await check("PATH launchers", () => {
+      const found = [];
       for (const [command, entry] of [["com8", "com8.mjs"], ["communicate", "cli.mjs"]])
-        for (const [key, text] of pathFindings(command, entry, shellPath)) rows.push([`${command} on PATH ${key}`, text]);
-      rows.push(...homiLeftovers(shellPath));
-    } catch (error) { rows.push(["PATH launchers", `could not be inspected: ${error.message}`]); }
+        for (const [key, text] of pathFindings(command, entry, shellPath)) found.push([`${command} on PATH ${key}`, text]);
+      return [...found, ...homiLeftovers(shellPath)];
+    });
     if (payloadOk) await check("source commit", () => {
       const manifest = readJson(path.join(cur, "vendor/release.json"));
       return [["source commit", `${manifest.source?.commit || "unknown"}${manifest.source?.dirty ? " (modified checkout)" : ""}`],

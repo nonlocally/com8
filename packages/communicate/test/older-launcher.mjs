@@ -360,7 +360,7 @@ const cases = {
     f.install();
     const s = shadowedHome(f), setup = JSON.stringify(pathToFileURL(path.join(pkg, "src/setup.mjs")).href);
     const doctor = (...shell) => spawnSync(process.execPath, ["--input-type=module", "-e",
-      `const { runDoctor } = await import(${setup}); await runDoctor(process.argv[1] ? { shellPath: process.argv[1] } : undefined);`, ...shell],
+      `const { runDoctor } = await import(${setup}); await runDoctor([], process.argv[1] ? { shellPath: process.argv[1] } : undefined);`, ...shell],
       { env: { ...f.env, PATH: [tools, "/usr/bin", "/bin"].join(path.delimiter) }, encoding: "utf8", timeout: 60000 });
     const passed = doctor(s.PATH), plain = doctor();
     assert.equal(passed.status, 0, passed.stderr);

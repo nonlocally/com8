@@ -184,6 +184,109 @@ for (const [name, prepare] of [
   });
 }
 
+// ---- After the merges: the doctor every branch added to (integration I6) ----
+
+const runScript = (box, file, env = box.env) => new Promise((resolve) => {
+  const child = spawn(process.execPath, [file], { env, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "", err = "";
+  child.stdout.on("data", (chunk) => { out += chunk; });
+  child.stderr.on("data", (chunk) => { err += chunk; });
+  child.on("close", (code) => resolve({ status: code, stdout: out, stderr: err }));
+});
+const row = (stdout, label) => stdout.split("\n").find((line) => line.startsWith(`  ${label} `))?.slice(2 + label.length).trim();
+
+test("guided setup's doctor step runs the real doctor", async () => {
+  const box = sandbox();
+  // Guided setup with no client and no service. Its steps are stand-ins except the doctor, which is the real one.
+  const guide = path.join(box.home, "guide.mjs");
+  fs.writeFileSync(guide, `import { runOnboarding } from ${JSON.stringify(path.join(pkg, "src/onboarding.mjs"))};
+const tools = { node: { path: process.execPath, version: process.versions.node }, python3: { path: "/usr/bin/python3", version: "3.12.0" }, bash: { path: "/bin/bash", version: "5.2.0" } };
+const result = await runOnboarding(["--guided", "--no-clients", "--no-service", "--yes"], { stdinTTY: false, stdoutTTY: false,
+  confirm: async () => true, ask: async () => undefined, probe: () => ({ platform: process.platform, tools, home: process.env.HOME, uid: process.getuid() }),
+  setup: async (args) => console.log("setup " + JSON.stringify(args)), inspectLogin: async () => true, login: async () => {} });
+console.log("status=" + result.status);
+`);
+  const { status, stdout, stderr } = await runScript(box, guide);
+  assert.equal(status, 0, stdout + stderr);
+  assert.match(stdout, /status=complete/, stdout);
+  for (const label of ["invoked package", "running daemon", "device name", "managed service", "client activation"])
+    assert(row(stdout, label) !== undefined, `the guided doctor printed no ${label} row\n${stdout}${stderr}`);
+  assert(!stderr.includes("TypeError"), stderr);
+});
+
+test("doctor's PATH launchers check, when it cannot complete, is one FAILED row and doctor exits 1", async () => {
+  const box = sandbox();
+  // A HOMI-era `homi` on PATH that the system cannot read the second time it is looked at (fault injected below).
+  const homi = path.join(box.home, "homi-bin");
+  fs.mkdirSync(homi);
+  fs.writeFileSync(path.join(homi, "homi"), "#!/bin/sh\n", { mode: 0o755 });
+  const script = path.join(box.home, "doctor.mjs");
+  fs.writeFileSync(script, `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const real = fs.lstatSync, target = ${JSON.stringify(path.join(homi, "homi"))};
+let seen = 0;
+fs.lstatSync = function (file, ...rest) {
+  if (String(file) === target && ++seen === 2) throw Object.assign(new Error("EACCES: permission denied, lstat '" + file + "'"), { code: "EACCES" });
+  return real.call(this, file, ...rest);
+};
+syncBuiltinESMExports();
+const { runDoctor } = await import(${JSON.stringify(path.join(pkg, "src/setup.mjs"))});
+await runDoctor([]);
+`);
+  const { status, stdout, stderr } = await runScript(box, script, { ...box.env, PATH: [homi, box.env.PATH].join(path.delimiter) });
+  assert.match(row(stdout, "PATH launchers") || "", /^FAILED: EACCES: permission denied/, `no FAILED PATH launchers row\n${stdout}${stderr}`);
+  assert.equal(status, 1, `doctor should exit 1 when a check fails\n${stdout}${stderr}`);
+  for (const label of ["invoked package", "running daemon", "device name", "managed service", "node", "client activation"])
+    assert(row(stdout, label) !== undefined, `doctor stopped before its ${label} row\n${stdout}`);
+});
+
+test("doctor shows the device name and the launchd service's domain and PATH rows", () => {
+  const box = sandbox();
+  // A darwin service record and a launchctl that knows no such job, so the rows are the same on every platform.
+  for (const name of ["launchctl", "systemctl"])
+    fs.writeFileSync(path.join(box.bin, name), `#!/bin/sh\nif [ "$1" = print ]; then echo "Could not find service \\"$2\\"" >&2; exit 113; fi\nexit 1\n`, { mode: 0o755 });
+  const definition = JSON.parse(spawnSync(process.execPath, ["--input-type=module", "-e",
+    `import { serviceDefinition } from ${JSON.stringify(path.join(pkg, "src/lifecycle.mjs"))}; console.log(JSON.stringify(serviceDefinition("darwin", "/usr/bin/python3", "fixture")));`],
+    { env: box.env, encoding: "utf8" }).stdout);
+  fs.mkdirSync(box.data, { recursive: true });
+  fs.writeFileSync(box.ledger, JSON.stringify({ schema: 1, releases: [], clients: {}, links: {},
+    service: { ...definition, domain: "gui", environment: { PATH: "/usr/bin:/bin" } } }));
+  const { stdout } = box.run(["doctor"], { ok: null });
+  assert.equal(row(stdout, "device name"), "setupuxhost (set by COM8_SELF); the daemon is not running", stdout);
+  assert.equal(row(stdout, "managed service"), definition.path, stdout);
+  assert.match(row(stdout, "service domain") || "", /^gui\/\d+, not loaded: launchd loads it when this user logs in at the console/, stdout);
+  assert.equal(row(stdout, "service PATH"), "no folder that another account could change", stdout);
+});
+
+test("doctor and setup's plan never run a python3 another account could change, and say how to accept one", () => {
+  const box = sandbox();
+  // A python3 in a folder every account can write, first on PATH, behind a wrapper that writes down each run.
+  const open = path.join(box.home, "open"), log = path.join(box.home, "untrusted-python3.log");
+  fs.mkdirSync(open); fs.chmodSync(open, 0o777);
+  fs.writeFileSync(path.join(open, "python3"), `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\nexec ${JSON.stringify(onPath("python3"))} "$@"\n`, { mode: 0o755 });
+  // With a python3 of this account's own later on PATH, that one is used and the other is never run.
+  const withOwn = { ...box.env, PATH: [open, box.env.PATH].join(path.delimiter) };
+  const plain = spawnSync(process.execPath, [com8, "doctor"], { env: withOwn, encoding: "utf8", timeout: 90000 });
+  assert.equal(row(plain.stdout, "device name"), "setupuxhost (set by COM8_SELF); the daemon is not running", plain.stdout + plain.stderr);
+  const preview = spawnSync(process.execPath, [com8, "setup", "--dry-run", "--no-clients"], { env: withOwn, encoding: "utf8", timeout: 90000 });
+  assert.match(preview.stdout, /\[dry-run\] this device's COM8 name: setupuxhost/, preview.stdout + preview.stderr);
+  // With only that one, the rows say why the name is not shown and how to accept a python3.
+  const noPython = path.join(box.home, "no-python-bin");
+  fs.mkdirSync(noPython);
+  for (const name of fs.readdirSync(systemBin)) if (!/^python/.test(name)) fs.symlinkSync(path.join(systemBin, name), path.join(noPython, name));
+  fs.symlinkSync(process.execPath, path.join(noPython, "node"));
+  const onlyUntrusted = { ...box.env, PATH: [open, noPython].join(path.delimiter) };
+  const doctor = spawnSync(process.execPath, [com8, "doctor"], { env: onlyUntrusted, encoding: "utf8", timeout: 90000 });
+  for (const label of ["device name", "COM8 sockets"]) {
+    const text = row(doctor.stdout, label) || "";
+    assert.match(text, /^not shown: COM8 runs its kernel only with a python3 that no other account can change\./, `${label}: ${text}\n${doctor.stdout}`);
+    assert(text.includes(`COM8_PYTHON=${path.join(open, "python3")}`), `${label} does not say how to accept it: ${text}`);
+  }
+  const plan = spawnSync(process.execPath, [com8, "setup", "--dry-run", "--no-clients"], { env: onlyUntrusted, encoding: "utf8", timeout: 90000 });
+  assert.match(plan.stdout, /\[dry-run\] this device's COM8 name: not shown: COM8 runs its kernel only with a python3/, plan.stdout + plan.stderr);
+  assert(!fs.existsSync(log), "a python3 another account can change was run:\n" + (fs.existsSync(log) ? fs.readFileSync(log, "utf8") : ""));
+});
+
 // ---- A dry run executes no client binary ----
 
 test("setup and update dry runs find client CLIs on PATH without running them", () => {
