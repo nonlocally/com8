@@ -575,6 +575,24 @@ test("a service Python that cannot answer the kernel's selfname stops setup befo
   });
 });
 
+test("a device name with an invisible character stops setup before the service is written", async () => {
+  await withFixture({ gui: true, user: true }, async (f) => {
+    const prior = process.env.COM8_SELF;
+    try {
+      const installed = await f.quiet(() => installService());
+      const unit = fs.readFileSync(installed.path), before = f.mutations().length;
+      process.env.COM8_SELF = "studio\u200b";
+      f.point(f.two);
+      await assert.rejects(f.quiet(() => installService(false, () => f.point(f.one), installed)),
+        /The device name in COM8_SELF has U\+200B at character 7, an invisible or control character/);
+      assert.deepEqual(fs.readFileSync(installed.path), unit, "the previous unit was changed");
+      assert.equal(f.mutations().length, before, "launchctl was asked to change something");
+    } finally {
+      process.env.COM8_SELF = prior;
+    }
+  });
+});
+
 test("an explicit --service-domain choice is kept by plain setups while that domain exists, and --service-domain=auto clears it", async () => {
   await withFixture({ gui: true, user: true }, async (f) => {
     const gui = await f.quiet(() => installService());

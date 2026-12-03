@@ -1414,8 +1414,23 @@ def run(args):
     return result
 
 
+def checked_device_name(name, flag):
+    """A device name given on the command line, checked by the rule resolve_device applies to this device's own name
+    (com8.py), with the same message: the hub never receives a label COM8 would refuse for itself."""
+    import com8
+    try:
+        return com8.check_device_name(name, flag)
+    except com8.DeviceNameError as exc:
+        raise BusError(str(exc)) from None
+
+
 def run_command(args):
     cmd = args.command
+    # Before anything else runs, so a refused name starts no broker and sends nothing.
+    if cmd == "connect" and args.device is not None:
+        checked_device_name(args.device, "--device")
+    if cmd == "device" and args.name is not None:
+        checked_device_name(args.name, "--name")
     if cmd in ("serve", "__serve"):
         return serve_local(args.port)
     if cmd == "__worker":
@@ -1518,8 +1533,15 @@ def run_command(args):
         # hostname or Tailscale name; those stay in the metadata above. The hub keeps an existing device's label.
         try:
             import com8
-            inferred_name = com8.resolve_device()[0]
         except Exception:
+            com8 = None
+        try:
+            inferred_name = com8.resolve_device()[0] if com8 and args.device is None else None
+        except Exception as exc:
+            # A name resolve_device refuses stops the enrollment, as it stops a start; any other failure keeps the
+            # neutral label below.
+            if com8 and isinstance(exc, com8.DeviceNameError):
+                raise BusError(str(exc)) from None
             inferred_name = None
         device_name = args.device if args.device is not None else device_text(inferred_name, 128) or "device"
         try:

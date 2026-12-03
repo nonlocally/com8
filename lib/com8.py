@@ -235,8 +235,9 @@ def default_device_name(identifier=None, uid=None, platform=None, hostname=None)
         import platform as platform_module
         identifier = "host-" + (hostname or platform_module.node() or "localhost")
     uid = os.getuid() if uid is None else uid
+    # surrogateescape: a hostname that is not UTF-8 is hashed as its own bytes.
     digest = hashlib.sha256(("com8-device-name-v1\0%s\0%d" % (identifier, uid))
-                            .encode("utf-8")).hexdigest()[:10]
+                            .encode("utf-8", "surrogateescape")).hexdigest()[:10]
     platform = platform or sys.platform
     return "%s-%s" % ({"darwin": "mac", "linux": "linux"}.get(platform, "device"), digest)
 
@@ -265,27 +266,78 @@ def _service_device(root):
             or os.path.realpath(os.path.join(state, "com8")) != os.path.realpath(root)):
         return None
     name = env.get("COM8_SELF")
-    return name.strip() if isinstance(name, str) and name.strip() else None
+    # As recorded: resolve_device checks it before trimming spaces, so a control
+    # character at either end is refused, not trimmed away.
+    return name if isinstance(name, str) and name.strip() else None
+
+
+class DeviceNameError(ValueError):
+    """A device name COM8 will not use. The message says where it came from, the
+    character and how to fix it."""
+
+
+DEVICE_NAME_LIMIT = 128  # UTF-8 bytes: the bus hub's limit for the same name
+
+
+def device_name_problem(name, source, root=None):
+    """Why `name` cannot be this device's name, or None. A device name is part
+    of every name@device address and the label other devices show, so it
+    follows the bus hub's display rule for names: no Unicode control (Cc),
+    format (Cf: zero-width and bidi marks) or surrogate (Cs) character, not
+    empty, at most 128 UTF-8 bytes. `source` is a resolve_device source, or the
+    command-line flag that gave the name."""
+    import unicodedata
+    root = root or state_root()
+    where, fix = {
+        "explicit": ("The device name in COM8_SELF", "Set COM8_SELF to a name without it, or unset it."),
+        "service": ("The device name the installed service records (COM8_SELF in %s)" % os.path.join(
+            os.environ.get("COMMUNICATE_DATA") or os.path.join(os.path.expanduser("~"), ".local", "share", "communicate"),
+            "install.json"), "Run com8 setup --service with COM8_SELF set to another name."),
+        "saved": ("The device name saved in %s" % os.path.join(root, DEVICE_FILE),
+                  "Set COM8_SELF to choose another name."),
+        "recorded": ("The device name an earlier daemon recorded in %s" % os.path.join(root, "routes.json"),
+                     "Set COM8_SELF to choose another name."),
+    }.get(source, ("The name given with %s" % source, "Choose a name without it."))
+    for position, character in enumerate(name, 1):
+        if unicodedata.category(character) in ("Cc", "Cf", "Cs"):
+            return ("%s has U+%04X at character %d, an invisible or control character. A device name is part of "
+                    "every name@device address, so COM8 does not use it. %s" % (where, ord(character), position, fix))
+    if not name.strip():
+        return "%s is empty. %s" % (where, fix)
+    size = len(name.encode("utf-8"))
+    if size > DEVICE_NAME_LIMIT:
+        return "%s is %d bytes long; a device name is at most %d bytes (UTF-8). %s" % (where, size, DEVICE_NAME_LIMIT, fix)
+    return None
+
+
+def check_device_name(name, source, root=None):
+    """`name`, or DeviceNameError with device_name_problem's message."""
+    problem = device_name_problem(name, source, root)
+    if problem:
+        raise DeviceNameError(problem)
+    return name
 
 
 def resolve_device(root=None):
     """The device name and where it came from: (name, source), source one of
-    "explicit", "service", "saved", "recorded", "default". Reads only."""
+    "explicit", "service", "saved", "recorded", "default". Reads only. A name
+    with an invisible or control character, an empty or an over-long one is
+    refused (DeviceNameError), whatever its source, never replaced."""
+    root = root or state_root()
     explicit = os.environ.get("COM8_SELF")
     if explicit:
-        return explicit, "explicit"
-    root = root or state_root()
+        return check_device_name(explicit, "explicit", root), "explicit"
     service = _service_device(root)
     if service:
-        return service, "service"
+        return check_device_name(service, "service", root).strip(), "service"
     saved = _read_json(os.path.join(root, DEVICE_FILE), None)
     name = saved.get("device") if isinstance(saved, dict) else None
     if isinstance(name, str) and _DEVICE_RE.match(name):
-        return name, "saved"
+        return check_device_name(name, "saved", root), "saved"
     recorded = _recorded_device(root)
     if recorded:
-        return recorded, "recorded"
-    return default_device_name(), "default"
+        return check_device_name(recorded, "recorded", root), "recorded"
+    return check_device_name(default_device_name(), "default", root), "default"
 
 
 def save_device(root, name, source):
@@ -7864,7 +7916,16 @@ def main():
     if len(sys.argv) < 2:
         sys.stderr.write("usage: com8.py {daemon|call|retitle|selfname [--json]|sockdir [--json]} ...\n")
         sys.exit(1)
-    mode = sys.argv[1]
+    # A device name COM8 will not use stops whatever needed it, with one line that says why (a daemon start writes it
+    # to daemon.log), never a traceback.
+    try:
+        _main(sys.argv[1])
+    except DeviceNameError as error:
+        sys.stderr.write("com8: %s\n" % error)
+        sys.exit(1)
+
+
+def _main(mode):
     if mode == "daemon":
         Com8().run()
     elif mode == "selfname":
