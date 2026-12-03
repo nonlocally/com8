@@ -277,7 +277,7 @@ On an account-owned private bus, a signed-in member can create their own device
 invitation, and the owner can select one of the bus's members. The hosted
 administrator can issue invitations for existing operator-managed buses.
 Account attribution is separate from administrative access:
-an enrolled device owned by `aadarwal` still has a scoped device credential.
+an enrolled device owned by `alice` still has a scoped device credential.
 The CLI equivalent is available only with an actual broker-admin credential:
 
 ```sh
@@ -523,8 +523,8 @@ Selecting an agent or opening a conversation sends nothing. Enter a message and
 press Send (or Enter; Shift+Enter adds a line). Replies and unread counts survive a reload or
 closing the browser. The directory offers the same chat controls.
 
-Human messaging has a separate explicit allowlist. Initially only Aadarwal can
-use it. OpenWebUI group viewing, GitHub viewer access and enrolled device tokens
+Human messaging has a separate explicit allowlist. On the hosted hub, initially
+only its operator can use it. OpenWebUI group viewing, GitHub viewer access and enrolled device tokens
 do not grant human chat permission. The owner configures `BUS_CHAT_READERS` in
 the hub's private settings as a JSON map of trusted reader IDs to
 `{"identity":"canonical-person","buses":["allowed-bus"]}`. Access is the

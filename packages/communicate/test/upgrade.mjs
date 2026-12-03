@@ -576,7 +576,7 @@ test("a Homebrew com8 is upgraded around and told how to follow", { timeout: 600
   assert.equal(w.active(), path.join(w.data, "9.2.0-fixture"));
   assert.match(result.stdout, /Homebrew's com8 9\.1\.5 \(.*\/brew\/Cellar\/com8\/9\.1\.5\/bin\/com8\) stays at 9\.1\.5 until Homebrew upgrades it/);
   assert.match(result.stdout, /HOMEBREW_NO_INSTALL_CLEANUP=1 brew upgrade nonlocally\/tap\/com8/);
-  assert.ok(result.stdout.includes(`run setup and update\nby the active release's full path, or that copy's own release replaces this one:\n  ${path.join(w.data, "bin/com8")} update`), result.stdout);
+  assert.ok(result.stdout.includes(`run setup and update\nby the active release's full path (a copy before 0.7.1 puts its own release back; from 0.7.1 on it refuses):\n  ${path.join(w.data, "bin/com8")} update`), result.stdout);
   // A Homebrew com8 on PATH is named even when another launcher ran the upgrade.
   const onPath = { PATH: [path.join(w.root, "brew/bin"), w.env.PATH].join(path.delimiter), COM8_UPGRADE_TEST_ORIGIN: fixture.url };
   const check = await run(w, ["--check"], { env: onPath });
@@ -819,7 +819,7 @@ test("M5: a com8 from an extracted archive on PATH is named with the full-path r
   const result = await run(w, [], { env });
   assert.equal(result.status, 0, result.out);
   assert.match(result.stdout, /COM8 9\.1\.5 from a release archive \(.*\/sysbin\/com8\) stays at 9\.1\.5/);
-  assert.ok(result.stdout.includes(`by the active release's full path, or that copy's own release replaces this one:\n  ${path.join(w.data, "bin/com8")} update`), result.stdout);
+  assert.ok(result.stdout.includes(`by the active release's full path (a copy before 0.7.1 puts its own release back; from 0.7.1 on it refuses):\n  ${path.join(w.data, "bin/com8")} update`), result.stdout);
 });
 
 test("M7: client and service flags pass through unchanged and none are added", { timeout: 60000 }, async (t) => {

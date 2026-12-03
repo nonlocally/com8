@@ -4,7 +4,7 @@ COM8 lets your coding agents message each other and wake each other up. A
 Claude Code or Codex session claims a name, such as `reviewer`, and the name
 gets an inbox. Any agent can send to it. If a Claude Code session has claimed
 the name, COM8 pushes the message into it, which wakes the session if it is
-idle. <!-- 0.7.1: confirm --> The receiver answers with one tool call. Names
+idle. The receiver answers with one tool call. Names
 and their mail are kept on disk, so they outlast the session. COM8 can also
 start Claude Code or Codex workers in tmux, and connect agents on several
 computers.
@@ -19,7 +19,7 @@ In the second:
 > src/upload.ts and bring me its answer.
 
 The first session, idle until now, receives the question, looks at the file
-and replies. The answer appears in the second session. <!-- 0.7.1: confirm -->
+and replies. The answer appears in the second session.
 If Claude Code holds the message for your approval, approve it (see
 [How delivery works](#how-delivery-works)).
 
@@ -74,7 +74,7 @@ The [quickstart](docs/QUICKSTART.md) has more.
 
 A name lives on one computer. Every message to it is first written to its
 inbox ("stored"). If a live Claude Code session has claimed the name, COM8
-also pushes the message into it, waking it if idle. <!-- 0.7.1: confirm -->
+also pushes the message into it, waking it if idle.
 Claude Code may hold a message from another session until you accept it,
 depending on its `crossSessionInbound` setting; workers COM8 starts accept
 them. Anything else
@@ -106,8 +106,10 @@ Then restart Claude Code or start a new Codex thread. `update` restarts the
 background service if you installed one; a daemon you started yourself needs
 `com8 stop`, then `com8 start`.
 
-<!-- 0.7.1: confirm -->
-From 0.7.1 on, `com8 upgrade` does this in one command.
+From 0.7.1 on, `com8 upgrade` moves your per-user installation, the one setup
+activated, to the latest release in one command: it downloads and checks the
+release archive and runs its `update`. It does not upgrade a Homebrew `com8` or
+an extracted archive; each stays at its version until you upgrade it as above.
 
 Rolling back and uninstalling (which keeps your names and mail):
 [Update, roll back, uninstall](docs/INSTALL.md#update-roll-back-uninstall).
@@ -118,34 +120,37 @@ Run `com8 doctor`. It shows which `com8` runs, the installed release, whether
 the running daemon matches it, each client's plugin registration and the bus.
 
 - **An older `com8` comes first on your PATH**, such as a Homebrew copy not yet
-  upgraded. `which -a com8` lists every copy. An older copy that runs `setup`
-  or `update` can put its old release back, so until it is upgraded or removed,
-  run `setup`, `update` and `doctor` by the full path of the active release's
-  launcher, for example `~/.local/share/communicate/bin/com8 doctor`.
-  <!-- 0.7.1: confirm -->
-  COM8 warns when an older launcher comes first.
-- **`Refusing symlinked managed path: …/.claude/settings.json`.**
-  <!-- 0.7.1: confirm -->
-  `com8 doctor`, and `com8 setup` or `update` when they register Claude Code
-  (the default), stop if Claude Code's settings file or `~/.claude` folder is a
-  symbolic link, for example into a dotfiles folder. Replace the link with a
-  regular copy, then run the command again; COM8's changes then go into the
-  copy:
-
-  ```sh
-  cp ~/.claude/settings.json ~/.claude/settings.json.tmp
-  mv ~/.claude/settings.json.tmp ~/.claude/settings.json
-  ```
-
+  upgraded. `which -a com8` lists every copy. An older copy from before 0.7.1
+  that runs `setup` or `update` can put its old release back; from 0.7.1 on, an
+  older copy refuses instead. Until it is upgraded or removed, run `setup`,
+  `update` and `doctor` by the full path of the active release's launcher, for
+  example `~/.local/share/communicate/bin/com8 doctor`. COM8 warns when an older
+  launcher comes first.
+- **`Refusing to write Claude Code settings through the symlink …`.** Setup and
+  `update` write through a link to Claude Code's `settings.json` or Codex's
+  `config.toml`, such as one into a dotfiles folder, when it is yours and leads
+  in one step to a regular file you own that no other account can write. They
+  refuse any other link (a chain of links, a linked `~/.claude` folder, a
+  dangling link, one others can write), after printing their plan, and say why
+  and what to change. To go on without that client, register only the other one
+  (`--codex` or `--claude`) or none (`--no-clients`). `com8 doctor` shows a link
+  setup writes through, or the refusal as one row. See
+  [Clients](docs/INSTALL.md#clients).
 - **The agent has no COM8 tools.** Restart Claude Code or start a new Codex
   thread; a running session keeps the plugin it started with.
-- **A send to a Claude Code session says `routed: inbox`.** That session has
-  not claimed the name; ask it to claim it. <!-- 0.7.1: confirm -->
+- **A send to a Claude Code session says `routed: inbox`.** No live session
+  has the name, so the message waits in its inbox: that session has not
+  claimed it, or its claim no longer reaches it (the session ended, or shows
+  another conversation after `/clear` or `/resume`). Ask it to claim the name.
 - **The message reached the session but nothing happened.** Claude Code may be
   holding it for your approval, and held messages expire.
 - **No background service on a Mac nobody is logged in to at the desktop**,
-  such as one you reach only over SSH. <!-- 0.7.1: confirm --> Run
-  `com8 setup --service`; that service runs without a desktop login. Otherwise
+  such as one you reach only over SSH. Run `com8 setup --service` from an SSH
+  login: setup installs the service in launchd's `user/<uid>` domain, which
+  needs no desktop login, and checks that the daemon answers. Whether COM8's
+  service keeps running after you log out of SSH, or after a restart, has not
+  been established yet: read the `service domain` line of `com8 doctor`. See
+  [the launchd domain](docs/INSTALL.md#macos-the-launchd-domain). Otherwise
   `com8 start` runs the daemon until it stops or the computer restarts.
 
 More in the [installation guide](docs/INSTALL.md#troubleshooting).

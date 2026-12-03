@@ -550,7 +550,7 @@ function packageManagerNotes(copies, target, activeDir) {
   }
   if (lines.length)
     lines.push(`Runtime commands through an older copy use the active release. While it is older, run setup and update\n` +
-      `by the active release's full path, or that copy's own release replaces this one:\n  ${runner} update`);
+      `by the active release's full path (a copy before ${GUARD_SINCE} puts its own release back; from ${GUARD_SINCE} on it refuses):\n  ${runner} update`);
   return lines;
 }
 

@@ -104,7 +104,11 @@ Make the retained previous release current again, with its client registrations 
   doctor: `Usage: com8 doctor [--clients] [--online]
 Report the installed release, client registrations, the daemon, the service, the bus and the tools COM8 uses.
 It changes nothing and never starts a daemon or a bus worker. It makes no network request and runs no client
-binary unless asked: by default it reads files, asks the local daemon over its socket, and runs ps and id.
+binary unless asked. By default it reads files, asks the local daemon over its socket and runs ps and id. On
+macOS, with a managed service, it also runs launchctl print to see where the service is. When the daemon is not
+running, it runs COM8's kernel with a python3 that no other account can change, to show the device name and the
+socket folder; on a Mac that reads the hardware identifier with ioreg. By default it never runs a python3 another
+account could change.
   --clients   also ask the client CLIs this installation registered (claude plugin list; codex --version,
               plugin list and marketplace list; agy plugin list)
   --online    also ask the saved bus hub whether this device's enrollment works (an authenticated request)

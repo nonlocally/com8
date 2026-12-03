@@ -211,8 +211,13 @@ commit, the running daemon and whether it runs the installed release, client
 registration, the managed service, and optional dependencies. It also reports
 the selected bus and enrollment. It never starts a daemon or a bus worker and
 never prints credentials. It makes no network request and runs no client binary
-unless asked: by default it reads files, asks the local daemon over its socket,
-and runs `ps` and `id`. `com8 doctor --clients` also asks the client CLIs
+unless asked. By default it reads files, asks the local daemon over its socket
+and runs `ps` and `id`. On macOS, with a managed service, it also runs
+`launchctl print` to see where the service is. When the daemon is not running,
+it runs COM8's kernel with a `python3` that no other account can change, to show
+the device name and the socket folder; on a Mac that reads the hardware
+identifier with `ioreg`. By default it never runs a `python3` another account
+could change. `com8 doctor --clients` also asks the client CLIs
 this installation registered (`claude plugin list`; `codex --version`,
 `codex plugin list` and `codex plugin marketplace list`; `agy plugin list`) for
 their plugin state and cached version. `com8 doctor --online` also asks the saved
@@ -746,8 +751,9 @@ per-user installation. A Homebrew `com8` stays at its version until Homebrew
 upgrades it, and an extracted release archive's `bin/com8` stays at the version
 it was. Runtime commands through either already use the active release. While
 such a copy is older, run `setup` and `update` by the active release's full path,
-`~/.local/share/communicate/bin/com8`, because an older copy's `update`
-re-activates that copy's own, older release. `com8 upgrade` names each such copy
+`~/.local/share/communicate/bin/com8`: an older copy from before 0.7.1
+re-activates its own, older release with `update`, and one from 0.7.1 on refuses
+and prints the active release's command. `com8 upgrade` names each such copy
 it finds on PATH, and prints the Homebrew command for Homebrew's. On a shared Mac where Homebrew
 belongs to another account, `com8 upgrade` upgrades your installation without it.
 
