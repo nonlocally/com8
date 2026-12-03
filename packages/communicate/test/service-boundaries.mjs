@@ -51,11 +51,18 @@ try {
   fs.mkdirSync(path.dirname(definition.path), { recursive: true });
   fs.writeFileSync(definition.path, original, { mode: 0o640 });
   const readRegistry = () => JSON.parse(fs.readFileSync(registry));
-  const writeRegistry = (value) => fs.writeFileSync(registry, JSON.stringify(value));
+  // The registry is written through a temporary file and a rename, here and in the fake manager, so the fixture daemon
+  // that polls it never reads half a file.
+  const writeRegistry = (value) => {
+    const next = `${registry}.${process.pid}.tmp`;
+    fs.writeFileSync(next, JSON.stringify(value));
+    fs.renameSync(next, registry);
+  };
   writeRegistry({ [standard.label]: production, [definition.label]: { active: true, enabled: false, path: definition.path, source: "/legacy/daemon.py" } });
   const manager = `#!/usr/bin/env node
 const fs=require('node:fs'),path=require('node:path'),a=process.argv.slice(2),file=process.env.SERVICE_REGISTRY;
 const jobs=JSON.parse(fs.readFileSync(file));
+const save=()=>{const next=file+'.'+process.pid+'.tmp';fs.writeFileSync(next,JSON.stringify(jobs));fs.renameSync(next,file);};
 fs.appendFileSync(process.env.SERVICE_CALLS,JSON.stringify(a)+'\\n');
 let label, op, domain;
 if(a[0]==='print'||a[0]==='bootout'){op=a[0];label=a[1].split('/').at(-1);domain=a[1].split('/')[0];}
@@ -74,7 +81,7 @@ if(op==='print'){
   if(process.env.FOREIGN_PENDING_UNIT==='1')job.path+='.foreign';
   job.unloadPolls--;
   if(!job.unloadPolls){job.active=false;job.enabled=false;}
-  fs.writeFileSync(file,JSON.stringify(jobs));
+  save();
  }
  if(!job||(a[0]==='print'&&!job.active)){console.error('Could not find service');process.exit(113);}
  console.log(a[0]==='print'?'path = '+job.path:'FragmentPath='+(process.env.EMPTY_FRAGMENT==='1'?'':job.path)+'\\nActiveState='+(job.active?'active':'inactive')+'\\nUnitFileState='+(job.enabled?(job.runtime?'enabled-runtime':'enabled'):'disabled'));process.exit(0);
@@ -98,7 +105,7 @@ if(op==='load'){
  if(process.env.FAIL_CURRENT==='1'&&!text.startsWith('# original'))process.exit(9);
  jobs[label]={...jobs[label],...(domain?{domain}:{}),active:true,path:unit,pid:process.env.NEW_DAEMON_PID?Number(process.env.NEW_DAEMON_PID):undefined,source:process.env.WRONG_SOURCE==='1'?'/fixture/another-release/com8.py':text.startsWith('# original')?'/legacy/daemon.py':fs.realpathSync(path.join(process.env.COMMUNICATE_DATA,'current/vendor/lib/com8.py'))};
 }
-fs.writeFileSync(file,JSON.stringify(jobs));
+save();
 `;
   for (const name of ["launchctl", "systemctl"]) fs.writeFileSync(path.join(bin, name), manager, { mode: 0o755 });
   const release = (name) => {
@@ -265,7 +272,10 @@ fs.writeFileSync(file,JSON.stringify(jobs));
   // to exit, as a daemon that finishes its shutdown would.
   const newDaemon = (ms) => spawn(process.execPath, ["-e", `const fs = require("node:fs"); let ran = false;
 const poll = setInterval(() => {
-  const job = JSON.parse(fs.readFileSync(process.env.SERVICE_REGISTRY, "utf8"))[${JSON.stringify(definition.label)}];
+  let job;
+  // A registry that cannot be read or parsed (a write in progress) is read again at the next poll.
+  try { job = JSON.parse(fs.readFileSync(process.env.SERVICE_REGISTRY, "utf8"))[${JSON.stringify(definition.label)}]; }
+  catch { return; }
   if (job?.active && job.source === "/fixture/another-release/com8.py") ran = true;
   else if (ran && !job?.active) { clearInterval(poll); setTimeout(() => fs.appendFileSync(process.env.SERVICE_CALLS, '["new daemon exited"]\\n'), ${ms}); }
 }, 20);`, "com8-fixture-daemon"], { stdio: "ignore" });
