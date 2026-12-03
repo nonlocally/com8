@@ -2797,10 +2797,13 @@ class Com8:
             # follow-up will refuse names that a running HOMI holds, before any
             # move between computers; that supersedes this.
             r = self._do_claim(name, cwd=cwd, worktree=worktree, short_ok=False)
+            # A bridge's plant is the far session's own sidecar, so its version is another
+            # machine's text: shown escaped, on this one line. The pid is digits (the bridge
+            # checks it before it plants).
             return dict(r, bound=None, arrives=self._arrival(name), unbound=(
                 "%s is held by a sidecar that another program planted (%s, pid %s), not by a Claude "
                 "Code session, so this claim binds no session" % (
-                    name, plant.get("version") or "no version", plant.get("pid")))) if r.get("ok") else r
+                    name, _shown(plant.get("version") or "no version"), plant.get("pid")))) if r.get("ok") else r
         r = self._do_claim(name, cwd=cwd, worktree=worktree, short_ok=False)
         if not r.get("ok"):
             return r
