@@ -137,6 +137,10 @@ async function withFixture(domains, body) {
   }
 }
 
+// A stand-in service Python: it passes the version check, and answers the kernel's `selfname --json`, which
+// installService asks for the device name (shared's resolveDevice) before it writes anything.
+const FAKE_PYTHON = "#!/bin/sh\ncase \"$*\" in *selfname*) echo '{\"device\": \"fixture\", \"source\": \"explicit\"}';; esac\nexit 0\n";
+
 test("gui available: installs into gui/<uid> as 0.7.0 did and records that domain", async () => {
   await withFixture({ gui: true, user: true }, async (f) => {
     const record = await f.quiet(() => installService());
@@ -389,7 +393,7 @@ test("another account's Python accepted once through COM8_PYTHON is remembered, 
     try {
       // The only python3 is in a folder other accounts can write (the console owner's Homebrew, say).
       const open = path.join(f.temp, "open"); fs.mkdirSync(open); fs.chmodSync(open, 0o777);
-      const theirs = path.join(open, "python3"); fs.writeFileSync(theirs, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const theirs = path.join(open, "python3"); fs.writeFileSync(theirs, FAKE_PYTHON, { mode: 0o755 });
       process.env.PATH = [f.bin, open].join(path.delimiter);
       delete process.env.COM8_PYTHON;
       await assert.rejects(f.quiet(() => installService()), new RegExp(`COM8_PYTHON=${theirs}`));
@@ -406,7 +410,7 @@ test("another account's Python accepted once through COM8_PYTHON is remembered, 
       fs.writeFileSync(theirs, "#!/bin/sh\n# replaced\nexit 0\n", { mode: 0o755 });
       await assert.rejects(f.quiet(() => installService(false, () => {}, kept.value)), /no longer the same file.*COM8_PYTHON/);
       // A Python of this account's own is preferred, and the acceptance lapses.
-      const own = path.join(f.temp, "own"); fs.mkdirSync(own); fs.writeFileSync(path.join(own, "python3"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const own = path.join(f.temp, "own"); fs.mkdirSync(own); fs.writeFileSync(path.join(own, "python3"), FAKE_PYTHON, { mode: 0o755 });
       process.env.PATH = [f.bin, own, open].join(path.delimiter);
       const mine = await f.said(() => installService(false, () => {}, kept.value));
       assert.equal(mine.value.python, path.join(own, "python3"));
@@ -531,7 +535,7 @@ test("accepting a Python on an unchanged service still saves the acceptance (a 0
     const prior = { PATH: process.env.PATH, COM8_PYTHON: process.env.COM8_PYTHON };
     try {
       const open = path.join(f.temp, "open"); fs.mkdirSync(open); fs.chmodSync(open, 0o777);
-      const theirs = path.join(open, "python3"); fs.writeFileSync(theirs, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const theirs = path.join(open, "python3"); fs.writeFileSync(theirs, FAKE_PYTHON, { mode: 0o755 });
       process.env.PATH = [f.bin, open].join(path.delimiter);
       process.env.COM8_PYTHON = theirs;
       const installed = await f.quiet(() => installService());
@@ -546,6 +550,26 @@ test("accepting a Python on an unchanged service still saves the acceptance (a 0
       assert.equal((await f.quiet(() => installService(false, () => {}, unchanged))).python, theirs, "the next run without COM8_PYTHON refused again");
     } finally {
       process.env.PATH = prior.PATH;
+      if (prior.COM8_PYTHON === undefined) delete process.env.COM8_PYTHON; else process.env.COM8_PYTHON = prior.COM8_PYTHON;
+    }
+  });
+});
+
+test("a service Python that cannot answer the kernel's selfname stops setup before the service is written", async () => {
+  await withFixture({ gui: true, user: true }, async (f) => {
+    const prior = { COM8_PYTHON: process.env.COM8_PYTHON };
+    try {
+      const installed = await f.quiet(() => installService());
+      const unit = fs.readFileSync(installed.path), before = f.mutations().length;
+      // It passes the version check but answers nothing else, as a broken interpreter would.
+      const silent = path.join(f.temp, "silent"); fs.mkdirSync(silent, { mode: 0o700 });
+      fs.writeFileSync(path.join(silent, "python3"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      process.env.COM8_PYTHON = path.join(silent, "python3");
+      f.point(f.two);
+      await assert.rejects(f.quiet(() => installService(false, () => f.point(f.one), installed)), /Could not resolve this device's name/);
+      assert.deepEqual(fs.readFileSync(installed.path), unit, "the previous unit was changed");
+      assert.equal(f.mutations().length, before, "launchctl was asked to change something");
+    } finally {
       if (prior.COM8_PYTHON === undefined) delete process.env.COM8_PYTHON; else process.env.COM8_PYTHON = prior.COM8_PYTHON;
     }
   });

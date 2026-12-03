@@ -62,7 +62,7 @@ stage, epoch = Path(spec["stage"]), 1700000000
 (stage / "bin").mkdir()
 for name, entry in (("com8", "com8.mjs"), ("communicate", "cli.mjs")):
     path = stage / "bin" / name
-    path.write_text(builder.launcher(entry))
+    path.write_text(builder.launcher(entry, name))
     path.chmod(spec.get("launcher_mode", 0o755) if name == "com8" else 0o755)
 with open(spec["output"], "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=epoch) as zipped:
     with tarfile.open(fileobj=zipped, mode="w", format=tarfile.PAX_FORMAT) as archive:

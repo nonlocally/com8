@@ -22,6 +22,15 @@ try {
   Object.assign(process.env, { HOME: path.join(temp, "home"), COMMUNICATE_DATA: path.join(temp, "data"),
     COMM_STATE: path.join(temp, "state"), CLAUDE_CONFIG_DIR: path.join(temp, "claude"), PYTHONDONTWRITEBYTECODE: "1" });
   fs.mkdirSync(process.env.HOME, { recursive: true });
+  // Its own launchctl and systemctl first on PATH: the service preview asks launchd which domains exist, and the
+  // machine's service manager must never be reached (each call is written down; only reads are answered).
+  const fakeBin = path.join(temp, "bin"), managerCalls = path.join(temp, "manager-calls");
+  fs.mkdirSync(fakeBin);
+  for (const name of ["launchctl", "systemctl"]) fs.writeFileSync(path.join(fakeBin, name),
+    `#!/bin/sh\nprintf '%s\\n' "${name} $*" >> ${JSON.stringify(managerCalls)}\n` +
+    `if [ "$1" = print ]; then echo "Could not find service \\"$2\\"" >&2; exit 113; fi\necho "${name}: not in this test" >&2\nexit 1\n`,
+    { mode: 0o755 });
+  process.env.PATH = fakeBin + path.delimiter + process.env.PATH;
 
   // The service preview prints its receipt; read the COM8_SELF it would install.
   const preview = async (prior) => {
@@ -70,6 +79,9 @@ try {
   assert.equal(serviceDefinition(process.platform, "/usr/bin/python3", "fixture", { inherit: ["COM8_DIAL_HOST"] })
     .environment.COM8_DIAL_HOST, "studio.example");
   delete process.env.COM8_DIAL_HOST;
+  // Only reads reached the service manager stand-ins.
+  const asked = fs.existsSync(managerCalls) ? fs.readFileSync(managerCalls, "utf8").trim().split("\n") : [];
+  assert(asked.every((line) => /^launchctl print /.test(line)), "the service manager was asked to change something: " + asked.join("; "));
   console.log("device name: ok");
 } finally {
   for (const key of Object.keys(process.env)) if (!(key in priorEnv)) delete process.env[key];
