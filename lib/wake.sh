@@ -24,7 +24,7 @@ _nap() {
 
 # --- pull-request poller (uses gh; still pure local/ssh, no extra transport) ---
 _gh_prs() {  # -> "number\ttitle\tauthor\turl" per open PR
-  gh pr list --repo "$1" --state open --json number,title,author,url --limit 50 2>/dev/null | python3 -c '
+  gh pr list --repo "$1" --state open --json number,title,author,url --limit 50 2>/dev/null | python3 -I -B -c '
 import sys, json
 try: data = json.load(sys.stdin)
 except Exception: sys.exit(1)

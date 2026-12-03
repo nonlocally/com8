@@ -236,7 +236,7 @@ comm_need_python() { command -v python3 >/dev/null 2>&1 || die "python3 is requi
 # Extract a top-level string field from a JSON blob on stdin.
 json_get() {
   local key="$1"
-  python3 -c 'import sys,json;
+  python3 -I -B -c 'import sys,json;
 d=json.load(sys.stdin); v=d.get(sys.argv[1],"")
 sys.stdout.write(v if isinstance(v,str) else (str(v) if v is not None else ""))' "$key"
 }

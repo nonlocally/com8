@@ -10,7 +10,7 @@
 # answer (com8's natural-reply forgiveness, without tokens).
 
 _ask_codex_thread() { # <name> -> thread id of newest local codex session with that name
-  python3 - "$1" "${COMM_CODEX_INDEX:-$HOME/.codex/session_index.jsonl}" <<'PY'
+  python3 -I -B - "$1" "${COMM_CODEX_INDEX:-$HOME/.codex/session_index.jsonl}" <<'PY'
 import json, sys
 name, idx = sys.argv[1], sys.argv[2]
 best = None

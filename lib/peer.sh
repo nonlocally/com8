@@ -11,7 +11,7 @@ _peer_resolve() {
   local target="$1"
   if [ -S "$target" ]; then printf '%s\n' "$target"; return 0; fi
   local dir; dir="$(comm_sessions_dir)"
-  python3 -c '
+  python3 -I -B -c '
 import sys, json, glob, os
 name = sys.argv[1]; d = sys.argv[2]
 best = None

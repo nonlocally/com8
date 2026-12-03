@@ -148,7 +148,7 @@ router_agents() {
 router_whereis() {
   comm_need_python
   local name="$1"; [ -n "$name" ] || die "usage: communicate whereis <name>"
-  python3 -c '
+  python3 -I -B -c '
 import sys, json, glob, os
 sessions_dir, state_dir, name = sys.argv[1:4]
 peers = {}; bridged = {}

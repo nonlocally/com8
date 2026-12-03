@@ -38,7 +38,7 @@ _codex_thread_file() {
 
 # Parse codex --json JSONL on stdin -> "<thread_id>\t<final agent text>".
 _codex_parse() {
-  python3 -c '
+  python3 -I -B -c '
 import sys, json
 tid = ""; text = ""
 for line in sys.stdin:
@@ -121,7 +121,7 @@ target, message = sys.stdin.buffer.read().split(b"\0", 1)
 p = subprocess.run(["codex", "queue", "--thread=" + target.decode(),
                     "--message=" + message.decode()])
 raise SystemExit(p.returncode)'
-  local remote_cmd="${pp}python3 -c $(comm_shq "$py")"
+  local remote_cmd="${pp}python3 -I -B -c $(comm_shq "$py")"
 
   # Whatever codex queue (and, remotely, the far device) prints is shown
   # through comm_show_far; the queue's own exit status is kept.

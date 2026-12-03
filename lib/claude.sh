@@ -32,7 +32,7 @@ _claude_sidecars_on() {
 # chosen object as compact JSON, or nothing.
 _claude_pick() {
   local dev="$1" sel="${2:-newest}"
-  _claude_sidecars_on "$dev" | python3 -c '
+  _claude_sidecars_on "$dev" | python3 -I -B -c '
 import sys, json
 sel = sys.argv[1]
 rows = []
