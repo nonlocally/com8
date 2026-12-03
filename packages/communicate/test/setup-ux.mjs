@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import net from "node:net";
+import http from "node:http";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
@@ -356,6 +357,42 @@ test("doctor contacts the saved hub only with --online and runs registered clien
   assert.deepEqual([...fresh.calls("claude"), ...fresh.calls("codex"), ...fresh.calls("agy")], [], "doctor ran a client CLI nobody registered");
   assert.match(shown, /codex plugin +not registered by this installation/, shown);
   assert.match(fresh.run(["doctor", "--bogus"], { ok: false }).stderr, /unknown doctor flag: --bogus/);
+});
+
+test("doctor --online shows the hub's account and device names escaped, each on its one row", async () => {
+  const box = sandbox();
+  // A saved local hub on loopback whose snapshot names this device's account and device as another machine chose.
+  let answer;
+  const hub = http.createServer((request, response) => {
+    request.resume();
+    request.on("end", () => {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ ok: true, server_id: "fixture-hub", buses: [], ...answer }));
+    });
+  });
+  await new Promise((resolve) => hub.listen(0, "127.0.0.1", resolve));
+  const row = (stdout, name) => stdout.split("\n").find((line) => new RegExp(`^ *${name} {2,}`).test(line))?.replace(new RegExp(`^ *${name} +`), "");
+  try {
+    const url = `http://127.0.0.1:${hub.address().port}`;
+    fs.mkdirSync(path.join(box.env.COMM_STATE, "bus"), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(box.env.COMM_STATE, "bus/client.json"), JSON.stringify({ default: url,
+      connections: { [url]: { url, local: true, principal: "p_fixture", token: "fixture-token" } } }), { mode: 0o600 });
+    const marker = " [non-printable characters shown escaped]";
+    answer = { user: "alice\u009b2J\u009b31mROOT\\x9b", device: "lap\u202epot\u0085next\u2028end",
+      device_id: "d\u009d" + "x".repeat(200) };
+    const { stdout } = await runAsync(box, ["doctor", "--online"]);
+    // No raw C1 control, bidi control or line/paragraph separator reaches the screen, so every row is one line.
+    assert.doesNotMatch(stdout, /[\u0080-\u009f\u202a-\u202e\u2066-\u2069\u2028\u2029]/u, JSON.stringify(stdout));
+    assert.equal(row(stdout, "bus account"), "alice\\x9b2J\\x9b31mROOT\\\\x9b" + marker, stdout);
+    assert.equal(row(stdout, "bus device"), "lap\\u202epot\\x85next\\u2028end" + marker, stdout);
+    assert.equal(row(stdout, "bus device ID"), "d\\x9d" + "x".repeat(158) + "...(+42 more)" + marker, stdout);
+    // Ordinary names, in any script and with an emoji, print as they are.
+    answer = { user: "José Ñúñez", device: "東京の ノート 🎉", device_id: "device-1" };
+    const plain = (await runAsync(box, ["doctor", "--online"])).stdout;
+    assert.equal(row(plain, "bus account"), "José Ñúñez", plain);
+    assert.equal(row(plain, "bus device"), "東京の ノート 🎉", plain);
+    assert.equal(row(plain, "bus device ID"), "device-1", plain);
+  } finally { hub.close(); }
 });
 
 // ---- node, python3 and tmux: where they are, who owns them, and a clear message when node is missing ----
