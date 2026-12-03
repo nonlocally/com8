@@ -490,10 +490,27 @@ class Qualification:
                 before = {path: path.read_bytes() for path in preserved}
                 identities = self.state / "com8/identities.json"
                 identities_before = json.loads(identities.read_text())
-                def preserved_state(stage):
+                # Once the candidate's daemon has run, each identity may carry one key the previous release never
+                # saved: 0.7.1's daemon saves `session` (null when unbound) for every identity; 0.7.0 ignores it,
+                # and its daemon drops it at its next save. So, from that restart on, an identity may differ only
+                # by a `session` key that was absent and is now null: the same names, every other key equal.
+                def identities_kept(after):
+                    if not isinstance(after, dict) or set(after) != set(identities_before):
+                        return False
+                    for name, saved in identities_before.items():
+                        now = after[name]
+                        if (isinstance(now, dict) and isinstance(saved, dict) and "session" in now
+                                and "session" not in saved and now["session"] is None):
+                            now = {key: value for key, value in now.items() if key != "session"}
+                        if now != saved:
+                            return False
+                    return True
+                def preserved_state(stage, strict=False):
                     for path, content in before.items():
                         require(path.read_bytes() == content, f"{stage} changed saved state: {path.relative_to(self.state)}")
-                    require(json.loads(identities.read_text()) == identities_before, f"{stage} changed saved identities")
+                    after = json.loads(identities.read_text())
+                    require(after == identities_before if strict else identities_kept(after),
+                            f"{stage} changed saved identities")
                     require(not (bus / "worker.json").exists() and not (bus / "server.json").exists(),
                             f"{stage} unexpectedly started a bus worker or broker")
                     if model_state:
@@ -501,7 +518,8 @@ class Qualification:
                 row["saved_state_sha256"] = {str(path.relative_to(self.state)): sha(path) for path in preserved}
                 self.cli(copy, "update", "--no-clients", "--no-service")
                 require(self.installed() == installed and old != installed, "upgrade did not select candidate release")
-                preserved_state("upgrade")
+                # Strict here: no candidate daemon has run yet, and `update` itself must not rewrite identities.
+                preserved_state("upgrade", strict=True)
                 row["upgraded_daemon"] = self.start(installed)
                 self.stop()
                 preserved_state("upgraded daemon restart")
