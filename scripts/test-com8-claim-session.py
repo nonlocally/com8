@@ -463,6 +463,57 @@ class ClaimSessionTest(unittest.TestCase):
         self.send("alice", "after the restart")
         self.pushed(session, "after the restart")
 
+    # -- names too long for the socket folder (shared-mac's refusal) ------------------------------------------------
+
+    def restart_with_long_socket_folder(self):
+        """Restart this fixture's daemon with a socket folder whose path leaves room for short names only; return
+        how many bytes of a name fit there."""
+        self.stop_daemon()
+        deep = self.temp / ("s" * 48)
+        deep.mkdir(mode=0o700)
+        self.env["COM8_SOCK_DIR"] = str(deep)
+        self.com8("start")
+        room = json.loads(self.com8("status", "--json"))["self"]["name_room"]
+        self.assertTrue(12 <= room < 40, room)
+        return room
+
+    def test_a_claim_through_mcp_of_a_name_too_long_for_the_socket_folder_is_refused_as_a_plain_claim_is(self):
+        room = self.restart_with_long_socket_folder()
+        session = Session(self, "a")
+        too_long = "l" * (room + 1)
+        result = session.claim_through_mcp(too_long)
+        self.assertNotEqual(result["rc"], 0, result)
+        self.assertIn("is %d bytes, too long for this socket folder: names up to %d bytes fit" % (room + 1, room),
+                      result["out"] + result.get("err", ""))
+        self.assertNotIn(too_long, json.loads(self.com8("status", "--json"))["identities"])
+        # A plain claim of it is refused with the same message, as before.
+        plain = self.run_com8("claim", too_long)
+        self.assertNotEqual(plain.returncode, 0)
+        self.assertIn("too long for this socket folder: names up to %d bytes fit" % room, plain.stderr)
+        # A name that fits is claimed and bound as always.
+        fits = "f" * room
+        self.assertEqual(session.claim_through_mcp(fits)["rc"], 0)
+        self.assertEqual(self.identity(fits)["route"]["session"]["pid"], session.pid)
+        self.send(fits, "it fits")
+        self.pushed(session, "it fits")
+
+    def test_a_name_kept_at_a_short_socket_is_claimed_and_bound_again_by_its_restarted_session(self):
+        # Claimed and bound where it fits; the daemon then restarts with a folder where it does not. The name is kept
+        # (at a short c8h- socket), and its session, restarted, claims it again through MCP and is pushed its mail.
+        first = Session(self, "a")
+        name = "kept-" + "k" * 40
+        self.assertEqual(first.claim_through_mcp(name)["rc"], 0)
+        room = self.restart_with_long_socket_folder()
+        self.assertGreater(len(name), room)
+        self.assertTrue(os.path.basename(self.identity(name)["sock"]).startswith("c8h-"), self.identity(name))
+        first.exit()
+        again = Session(self, "b")
+        result = again.claim_through_mcp(name)
+        self.assertEqual(result["rc"], 0, result)
+        self.assertEqual(self.identity(name)["route"]["session"]["pid"], again.pid)
+        self.send(name, "after the restart")
+        self.pushed(again, "after the restart")
+
     # -- what does not bind --------------------------------------------------------------------------------------
 
     def test_a_claim_typed_in_the_sessions_shell_binds_nothing(self):

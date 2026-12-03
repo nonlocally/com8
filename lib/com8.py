@@ -2757,7 +2757,9 @@ class Com8:
         Antigravity), this is a plain claim and the answer says why nothing is
         bound. Where another live session already receives the name's mail,
         nothing changes and the claim is refused: the first session keeps the
-        name until it releases it or ends."""
+        name until it releases it or ends. It is a person's own claim, like the
+        claim op: a name too long for the socket folder is refused, not given
+        a short socket (a name already on file is kept)."""
         if boxed:
             return {"ok": False, "err": "a boxed identity's mail goes to its container; "
                                         "it is not bound to a session"}
@@ -2774,13 +2776,13 @@ class Com8:
             # refused: a plain claim would open the worker's mail to its pull.
             if not self._runs_in_seat(pid, seat):
                 return self._seat_refusal(name, seat)
-            r = self._do_claim(name, cwd=cwd, worktree=worktree)
+            r = self._do_claim(name, cwd=cwd, worktree=worktree, short_ok=False)
             return dict(r, bound=None, arrives=self._arrival(name), unbound=(
                 "%s runs in its seat %s, where this agent runs, so the claim binds no session"
                 % (name, seat))) if r.get("ok") else r
         b, why = self._binding_for_pid(pid)
         if b is None:
-            r = self._do_claim(name, cwd=cwd, worktree=worktree)
+            r = self._do_claim(name, cwd=cwd, worktree=worktree, short_ok=False)
             return dict(r, bound=None, unbound=why, arrives=self._arrival(name)) if r.get("ok") else r
         refusal = self._bind_conflict(name, b)
         if refusal:
@@ -2794,12 +2796,12 @@ class Com8:
             # Claimed as 0.7.0 claimed it, plainly, and bound to no session. A
             # follow-up will refuse names that a running HOMI holds, before any
             # move between computers; that supersedes this.
-            r = self._do_claim(name, cwd=cwd, worktree=worktree)
+            r = self._do_claim(name, cwd=cwd, worktree=worktree, short_ok=False)
             return dict(r, bound=None, arrives=self._arrival(name), unbound=(
                 "%s is held by a sidecar that another program planted (%s, pid %s), not by a Claude "
                 "Code session, so this claim binds no session" % (
                     name, plant.get("version") or "no version", plant.get("pid")))) if r.get("ok") else r
-        r = self._do_claim(name, cwd=cwd, worktree=worktree)
+        r = self._do_claim(name, cwd=cwd, worktree=worktree, short_ok=False)
         if not r.get("ok"):
             return r
         with self.claim_mu:
