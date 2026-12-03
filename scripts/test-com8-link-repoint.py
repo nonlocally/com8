@@ -51,9 +51,9 @@ class LinkRepointTest(unittest.TestCase):
         self.addCleanup(self.stop)
         self.start()
 
-    def call(self, *args):
+    def call(self, *args, cwd=None):
         return subprocess.run([sys.executable, "-B", KERNEL, "call"] + list(args), env=self.env,
-                              capture_output=True, text=True, timeout=30)
+                              capture_output=True, text=True, timeout=30, cwd=cwd)
 
     def start(self):
         (self.state / "com8").mkdir(parents=True, exist_ok=True)
@@ -161,19 +161,23 @@ class LinkRepointTest(unittest.TestCase):
                    "addr": addr, "pubkey": pub, "inbound_dir": "/remote/in"}
             return base64.b64encode(json.dumps(raw).encode()).decode()
 
-        accept = ["federate", "accept", "alice", "--yes", "--no-authkey", "--card"]
+        # A v1 card is unsigned: accept takes one only with --allow-unsigned.
+        accept = ["federate", "accept", "alice", "--yes", "--no-authkey", "--allow-unsigned", "--card"]
         r = self.call(*accept, card("alice@a.invalid"))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.call("link", "alice", "--allow-seats").returncode, 0)
         genuine = self.link("alice")
         self.assertTrue(genuine["allow_seats"])
-        # A forged card: the same public key (it is public), another host.
-        r = self.call(*accept, card("mallory@evil.invalid"))
-        self.assertNotEqual(r.returncode, 0, "a forged unsigned card moved the link")
-        after = self.link("alice")
-        self.assertEqual(after["addr"], "alice@a.invalid")
-        self.assertTrue(after["allow_seats"])
-        self.assertEqual(after["key_fp"], genuine["key_fp"])
+        # A forged card: the same public key (it is public), another host. Refused without the flag (it is unsigned)
+        # and with it (a move needs --repoint), and neither changes the link.
+        without = [a for a in accept if a != "--allow-unsigned"]
+        for args in (without, accept):
+            r = self.call(*args, card("mallory@evil.invalid"))
+            self.assertNotEqual(r.returncode, 0, "a forged unsigned card moved the link: %s" % args)
+            after = self.link("alice")
+            self.assertEqual(after["addr"], "alice@a.invalid")
+            self.assertTrue(after["allow_seats"])
+            self.assertEqual(after["key_fp"], genuine["key_fp"])
 
     def pasted(self, message):
         """Paste the command a refusal prints into a shell where `com8` only records its arguments. Returns
@@ -181,7 +185,10 @@ class LinkRepointTest(unittest.TestCase):
         found = re.search(r"`(com8 link [^`]*--repoint)`", message)
         self.assertIsNotNone(found, message)
         record = self.temp / "pasted-args"
-        run = subprocess.run(["bash", "-c", 'com8() { printf "%s\\0" "$@" > "$RECORD"; }\n' + found.group(1)],
+        # failglob: an unquoted [...] that matches no file is an error, as in zsh (macOS's default shell), instead
+        # of passing through as typed.
+        run = subprocess.run(["bash", "-O", "failglob", "-c",
+                              'com8() { printf "%s\\0" "$@" > "$RECORD"; }\n' + found.group(1)],
                              env={"PATH": "/usr/bin:/bin", "RECORD": str(record)}, cwd=str(self.temp),
                              capture_output=True, text=True, timeout=30)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -195,7 +202,7 @@ class LinkRepointTest(unittest.TestCase):
         r = self.call("link", "studio", "--sock", hostile)
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(self.pasted(r.stdout + r.stderr), ["link", "studio", "--sock", hostile, "--repoint"])
-        # A card through federate accept: its address reaches the message unchecked by accept itself.
+        # Cards through federate accept.
         keys = self.temp / "keys"
         keys.mkdir()
         subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-f", str(keys / "alice"), "-C", "alice"],
@@ -207,13 +214,25 @@ class LinkRepointTest(unittest.TestCase):
                    "pubkey": pub, "inbound_dir": "/remote/in"}
             return base64.b64encode(json.dumps(raw).encode()).decode()
 
-        accept = ["federate", "accept", "alice", "--yes", "--no-authkey", "--card"]
+        accept = ["federate", "accept", "alice", "--yes", "--no-authkey", "--allow-unsigned", "--card"]
         self.assertEqual(self.call(*accept, card("alice@a.invalid")).returncode, 0)
+        genuine = self.link("alice")
+        # Shell syntax in a card's address: accept's address check refuses the card before anything is linked or
+        # printed, and nothing runs it.
         evil = "x@evil.invalid;touch pasted;$(touch pasted)"
-        r = self.call(*accept, card(evil))
+        r = self.call(*accept, card(evil), cwd=str(self.temp))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("contains whitespace", r.stdout + r.stderr)
+        self.assertFalse((self.temp / "pasted").exists(), "accepting the card ran its address")
+        self.assertEqual(self.link("alice")["addr"], genuine["addr"])
+        self.assertEqual(self.link("alice")["key_fp"], genuine["key_fp"])
+        # An address the check takes can still hold shell syntax: [ ] are glob characters. It reaches the re-point
+        # refusal, and the command printed there pastes as exactly these words.
+        glob = "ssh://alice@[2001:db8::1]"
+        r = self.call(*accept, card(glob))
         self.assertNotEqual(r.returncode, 0)
         message = r.stdout + r.stderr
-        self.assertEqual(self.pasted(message), ["link", "alice", "--addr", evil, "--repoint"])
+        self.assertEqual(self.pasted(message), ["link", "alice", "--addr", glob, "--repoint"])
         # And it says how a card's new inbound folder is taken up: accept the card again afterwards.
         self.assertIn("accept the card again", message)
 
