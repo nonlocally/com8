@@ -27,6 +27,17 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 COMM = str(ROOT / "bin/communicate")
 
+
+def shown(text, limit=400):
+    """Fixture text for a failure report, on one line: unprintable characters as visible escapes, cut at `limit`."""
+    if text is None:
+        return "(none)"
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    out = "".join(c if c.isprintable() else "\\x%02x" % ord(c) if ord(c) < 0x100 else "\\u%04x" % ord(c)
+                  for c in text[:limit])
+    return out + ("...(+%d more)" % (len(text) - limit) if len(text) > limit else "")
+
 # A stand-in Claude Code session. It writes its record, keeps every message pushed to its socket in its box file (one
 # JSON line each), and takes one JSON command per line on stdin, answering each with one JSON line on stdout.
 SESSION = r'''
@@ -245,6 +256,8 @@ class Session:
 
 class ClaimSessionTest(unittest.TestCase):
     def setUp(self):
+        self.began = time.monotonic()
+        self.failure_notes = []
         # Unix socket paths are short, so the fixture sits directly under /tmp as the other durable suites do.
         self.temp = Path(tempfile.mkdtemp(prefix="com8-bind-", dir="/tmp"))
         # Nothing here reaches the real home: its own HOME, client settings, state, sessions and sockets.
@@ -260,12 +273,104 @@ class ClaimSessionTest(unittest.TestCase):
         (home / ".claude").mkdir(parents=True)
         (self.temp / "sessions").mkdir()
         (self.temp / "session.py").write_text(SESSION)
-        # Run last to first: the daemon stops before its tmux server ends and before its folder goes.
+        # Run last to first: the daemon stops before its tmux server ends and before its folder goes, and a failure
+        # is reported in between.
         self.addCleanup(shutil.rmtree, self.temp, ignore_errors=True)
+        self.addCleanup(self.report_failure)
         self.addCleanup(self.end_tmux)
         self.addCleanup(self.stop_daemon)
         self.com8("start")
         self.com8("claim", "writer")
+
+    # -- what a failure says --------------------------------------------------------------------------------------
+    #
+    # A failing test also prints, on the test's output, the fixture's view: its wall time, the load average, any
+    # notes its steps left, and the end of each daemon.log under its folder. Only the fixture's own files and
+    # measured values are printed, never the environment. A passing test does none of this.
+
+    def failed(self):
+        """Has this test failed or errored so far? Read from unittest's record of the run, whose layout changed in
+        Python 3.11; False when neither layout is there, so a pass never reports."""
+        outcome = getattr(self, "_outcome", None)
+        errors = getattr(outcome, "errors", None)  # 3.9, 3.10: (test, exc_info), exc_info None for a pass
+        if isinstance(errors, list):
+            return any(exc is not None for _test, exc in errors)
+        result = getattr(outcome, "result", None)  # 3.11 on: reported to the result as it happens
+        return any(test is self or getattr(test, "test_case", None) is self  # a subtest names its case
+                   for test, _text in list(getattr(result, "failures", [])) + list(getattr(result, "errors", [])))
+
+    def on_failure(self, note):
+        """Have `note()` (lines of text) added to the report if this test fails. It runs as a cleanup, before those
+        registered earlier, so what it looks at is still there."""
+        def run():
+            if self.failed():
+                try:
+                    self.failure_notes.extend(note())
+                except Exception as e:  # a report must never hide the failure
+                    self.failure_notes.append("(could not say more: %s)" % shown(repr(e)))
+        self.addCleanup(run)
+
+    def report_failure(self):
+        if not self.failed():
+            return
+        lines = ["", "--- %s failed; the fixture's view ---" % self.id().rsplit(".", 1)[-1],
+                 "wall time %.1f s; load average %s" % (time.monotonic() - self.began,
+                                                       " ".join("%.2f" % x for x in os.getloadavg()))]
+        lines += self.failure_notes
+        for log in sorted(self.temp.rglob("daemon.log")):
+            tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+            lines.append("%s, last %d lines:" % (log.relative_to(self.temp), len(tail)))
+            lines += ["  " + shown(line) for line in tail]
+        sys.stderr.write("\n".join(lines) + "\n--- end of the fixture's view ---\n")
+        sys.stderr.flush()
+
+    def popen_note(self, what, proc, step, at):
+        """A note on `proc`, this test's own child: how long before `step` it started, whether it was still running
+        then, and its output once it has ended or been killed."""
+        lines = [("%s (pid %d) started %.2f s before %s and was %s then" % (
+            what, proc.pid, at["after"], step, "still running" if at["running"] else "already over"))
+            if "after" in at else "%s (pid %d): %s was not reached" % (what, proc.pid, step)]
+        if "output" in at:
+            out, err = at["output"]
+            lines.append("%s ended with status %s" % (what, proc.returncode))
+        else:
+            if proc.poll() is None:
+                proc.kill()  # this test's own child, by its handle
+                lines.append("%s was still running at the failure: killed" % what)
+            else:
+                lines.append("%s ended with status %s" % (what, proc.returncode))
+            try:
+                out, err = proc.communicate(timeout=10)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+                out, err = None, "(its output could not be read: %r)" % e
+        lines.append("%s output: %s" % (what, shown(out)))
+        lines.append("%s errors: %s" % (what, shown(err)))
+        return lines
+
+    def spawned_note(self, what, pid, out_path, step, at, began="started", subject="it"):
+        """A note on a process the session started (its pid), whose output goes to `out_path` as it ends: how long
+        before `step` it started, whether it was still running then (its output still empty), and its output."""
+        lines = [("%s (pid %d) %s %.2f s before %s; %s was %s then" % (
+            what, pid, began, at["after"], step, subject, "still running" if at["running"] else "already over"))
+            if "after" in at else "%s (pid %d): %s was not reached" % (what, pid, step)]
+        try:
+            os.kill(pid, 0)  # signal 0: is it still there (or not yet reaped)?
+            present = True
+        except OSError:
+            present = False
+        written = out_path.exists() and out_path.read_text(errors="replace").strip()
+        lines.append("%s at the failure: pid %s, output %s" % (
+            what, "present" if present else "gone", "written" if written else "still empty"))
+        lines.append("%s output: %s" % (what, shown(written or "")))
+        return lines
+
+    @staticmethod
+    def still_running(out_path):
+        """A pull the session started writes its answer as it ends: is its output still empty?"""
+        try:
+            return out_path.stat().st_size == 0
+        except OSError:
+            return True
 
     def stop_daemon(self):
         """Stop this fixture's own daemon, found by the pid it wrote, and do not return while it runs."""
@@ -760,6 +865,7 @@ class ClaimSessionTest(unittest.TestCase):
         self.assertEqual(host.claim_through_mcp("alice")["rc"], 0)
         puller = subprocess.Popen([COMM, "com8", "wait", "alice", "--unread", "--timeout", "60", "--json"],
                                   env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        pulled_at = time.monotonic()
 
         def end():
             if puller.poll() is None:
@@ -768,14 +874,17 @@ class ClaimSessionTest(unittest.TestCase):
             puller.stdout.close()
             puller.stderr.close()
         self.addCleanup(end)
+        at = {}
+        self.on_failure(lambda: self.popen_note("the pull", puller, "the claim", at))
         time.sleep(1.5)  # the pull is waiting in the daemon by now
         session = Session(self, "a")
+        at.update(after=time.monotonic() - pulled_at, running=puller.poll() is None)
         refused = session.claim_through_mcp("alice")
         self.assertEqual(refused["rc"], 4, refused)
         self.assertIn("being pulled by another agent", refused["err"])
         self.assertIsNone(self.saved("alice").get("session"))
         self.send("alice", "for the agent that pulls")
-        out, _err = puller.communicate(timeout=30)
+        at["output"] = out, _err = puller.communicate(timeout=30)
         self.assertEqual([m["text"] for m in json.loads(out)["messages"]], ["for the agent that pulls"])
         self.never_pushed(session, "for the agent that pulls", seconds=1)
 
@@ -783,9 +892,12 @@ class ClaimSessionTest(unittest.TestCase):
         session = Session(self, "a")
         self.com8("claim", "alice")
         pulled = self.temp / "own-pull.json"
-        session.ask(do="spawn", argv=[COMM, "com8", "wait", "alice", "--unread", "--timeout", "30", "--json"],
-                    out=str(pulled))
+        pull = session.ask(do="spawn", argv=[COMM, "com8", "wait", "alice", "--unread", "--timeout", "30", "--json"],
+                           out=str(pulled))["pid"]
+        pulled_at, at = time.monotonic(), {}
+        self.on_failure(lambda: self.spawned_note("the session's pull", pull, pulled, "the claim", at))
         time.sleep(1.5)  # the session's own pull is waiting in the daemon by now
+        at.update(after=time.monotonic() - pulled_at, running=self.still_running(pulled))
         result = session.claim_through_mcp("alice")
         self.assertEqual(result["rc"], 0, result)
         self.assertIn("pushed into this Claude Code session (pid %d)" % session.pid, result["out"])
@@ -799,9 +911,12 @@ class ClaimSessionTest(unittest.TestCase):
         session = Session(self, "a")
         self.com8("claim", "alice")
         pulled = self.temp / "own-mcp-pull.json"
-        session.ask(do="spawn", argv=[COMM, "com8", "wait", "alice", "--unread", "--timeout", "30", "--json",
-                                      "--mcp-session", str(session.pid)], out=str(pulled))
+        pull = session.ask(do="spawn", argv=[COMM, "com8", "wait", "alice", "--unread", "--timeout", "30", "--json",
+                                             "--mcp-session", str(session.pid)], out=str(pulled))["pid"]
+        pulled_at, at = time.monotonic(), {}
+        self.on_failure(lambda: self.spawned_note("the session's MCP pull", pull, pulled, "the claim", at))
         time.sleep(1.5)  # the pull its MCP server runs is waiting in the daemon by now
+        at.update(after=time.monotonic() - pulled_at, running=self.still_running(pulled))
         result = session.claim_through_mcp("alice")
         self.assertEqual(result["rc"], 0, result)
         self.wait_for(lambda: pulled.exists() and pulled.read_text().strip(), "the session's own pull did not end", 20)
@@ -813,10 +928,21 @@ class ClaimSessionTest(unittest.TestCase):
         session = Session(self, "a")
         (self.temp / "agent.py").write_text(AGENT)
         pulled = self.temp / ("agent-pull-%s.json" % how)
-        session.ask(do="spawn", argv=[sys.executable, str(self.temp / "agent.py"), COMM, "kid", str(pulled), how],
-                    out=str(self.temp / "agent.log"))
+        agent = session.ask(do="spawn", argv=[sys.executable, str(self.temp / "agent.py"), COMM, "kid", str(pulled),
+                                               how], out=str(self.temp / "agent.log"))["pid"]
+        at = {}
+
+        def note():
+            # The agent starts its pull as soon as its own claim returns.
+            lines = self.spawned_note("the agent", agent, pulled, "the session's claim", at,
+                                      began="was seen to have claimed kid", subject="its pull")
+            log = self.temp / "agent.log"
+            return lines + ["the agent's log: %s" % shown(log.read_text(errors="replace") if log.exists() else "")]
+        self.on_failure(note)
         self.wait_for(lambda: "kid" in json.loads(self.com8("status", "--json"))["identities"], "the agent did not claim")
+        claimed = time.monotonic()
         time.sleep(1.5)  # its pull is waiting in the daemon by now
+        at.update(after=time.monotonic() - claimed, running=self.still_running(pulled))
         refused = session.claim_through_mcp("kid")
         self.assertEqual(refused["rc"], 4, refused)
         self.assertIn("being pulled by another agent", refused["err"])
@@ -1085,9 +1211,12 @@ class ClaimSessionTest(unittest.TestCase):
         self.com8("claim", "target")
         began = time.monotonic()
         asker, token = self.start_ask("target", 2)
+        at = {}
+        self.on_failure(lambda: self.popen_note("the ask", asker, "the reply", at))
         time.sleep(max(0, 3.2 - (time.monotonic() - began)))  # the wait ended at 2 s; the slot goes at 5 s
+        at.update(after=time.monotonic() - began, running=asker.poll() is None)
         self.com8("reply", token, "--from", "target", "--", "pong as the wait ended")
-        out, _err = asker.communicate(timeout=30)
+        at["output"] = out, _err = asker.communicate(timeout=30)
         self.assertEqual(json.loads(out)["err"], "timeout", out)
         self.pushed(asking, "pong as the wait ended")
 
