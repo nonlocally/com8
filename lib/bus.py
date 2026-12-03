@@ -1302,10 +1302,25 @@ def rehome_connection(old, new):
             "note": "Connection, session adapters, and delivery receipts moved; existing memberships and reply windows retained."}
 
 
+class _Parser(argparse.ArgumentParser):
+    """A command with a message (send, reply) takes everything after the first "--" as the message, on every
+    Python. Python 3.9's argparse gives a '*' positional nothing once an option follows the positional before it,
+    and then refuses "-- MSG"; 3.12 and later parse it. So the message is taken off before argparse reads the rest."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        if args is not None and "--" in args and any(action.dest == "message" for action in self._actions):
+            args = list(args)
+            cut = args.index("--")
+            namespace, extras = super().parse_known_args(args[:cut], namespace)
+            namespace.message = args[cut + 1:]
+            return namespace, extras
+        return super().parse_known_args(args, namespace)
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--hub", help="use a connected HTTPS origin or local for this command only")
-    commands = p.add_subparsers(dest="command", required=True)
+    commands = p.add_subparsers(dest="command", required=True, parser_class=_Parser)
     reg = commands.add_parser("register", help="attach this session; general is the default bus")
     reg.add_argument("target", nargs="?", default="self")
     reg.add_argument("--bus", default="general")
@@ -1743,16 +1758,8 @@ def run_command(args):
 
 def main():
     try:
-        argv = sys.argv[1:]
-        # argparse subparser '*' cannot intermix trailing options reliably;
-        # separate the explicitly delimited message and preserve it verbatim.
-        message = None
-        if any(command in argv for command in ("send", "reply")) and "--" in argv:
-            split = argv.index("--")
-            message, argv = argv[split + 1:], argv[:split]
-        args = parser().parse_args(argv)
-        if message is not None:
-            args.message = message
+        # send and reply take the message after "--" verbatim (see _Parser).
+        args = parser().parse_args(sys.argv[1:])
         result = run(args)
         if result is not None:
             print(result if isinstance(result, str) else json.dumps(result, indent=2))
