@@ -764,13 +764,20 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
   const stoppedDaemons = [];
   for (const daemon of [incumbentDaemon, incumbent || stopped ? filedDaemon : null, daemonIdentity(stopped?.pid)])
     if (daemon && !stoppedDaemons.some((d) => d.pid === daemon.pid && d.start === daemon.start)) stoppedDaemons.push(daemon);
+  // The daemons that answered once the new unit was loaded: if the activation fails, the previous unit is loaded again
+  // only after they have exited (an unloaded daemon can still be shutting down), so the two never run at once.
+  const answered = [];
+  let loaded = false;
   try {
     // Inside the try: a daemon that does not exit leaves the previous unit restored.
     await waitForStoppedDaemon(stoppedDaemons, options.stopWaitMs ?? STOP_WAIT_MS);
     writeService(definition.path, definition.content);
     loadService(definition);
+    loaded = true;
     for (let i = 0; i < 50; i++) {
       const status = await daemonRequest("status", 3000, true);
+      const daemon = daemonIdentity(status?.self?.pid);
+      if (daemon && !answered.some((d) => d.pid === daemon.pid && d.start === daemon.start)) answered.push(daemon);
       if (status?.ok && status.self?.source_file === expectedSource) {
         console.log(`managed service: ${JSON.stringify(receipt)}`);
         const record = { ...definition, hash: hash(definition.content), original, backup, previousActive: active.active, previousEnabled: active.enabled, previousUnitFileState: active.unitFileState,
@@ -789,6 +796,17 @@ export async function installService(dry = false, beforeRestore = () => {}, prio
     throw new Error("Service did not answer from the selected release; inspect its preserved logs and com8 doctor");
   } catch (error) {
     unloadService(definition);
+    // Wait for the new daemon as for a stopped one: nothing is signalled. One that does not exit in time leaves the
+    // previous unit put back but not started, and the failure says so.
+    if (loaded) {
+      try { await waitForStoppedDaemon(answered, options.stopWaitMs ?? STOP_WAIT_MS); }
+      catch (waitError) {
+        beforeRestore();
+        if (before === null) fs.rmSync(definition.path, { force: true });
+        else writeService(definition.path, before, beforeMode);
+        throw new Error(`${error.message}; the previous service was put back but not started: ${waitError.message}`);
+      }
+    }
     // The previous unit may itself use /current. Restore that pointer before
     // restarting it, otherwise a failed upgrade can relaunch the new payload.
     beforeRestore();

@@ -96,7 +96,7 @@ if(op==='load'){
  const text=fs.readFileSync(unit,'utf8');
  if(process.env.FAIL_ORIGINAL==='1'&&text.startsWith('# original'))process.exit(9);
  if(process.env.FAIL_CURRENT==='1'&&!text.startsWith('# original'))process.exit(9);
- jobs[label]={...jobs[label],...(domain?{domain}:{}),active:true,path:unit,source:text.startsWith('# original')?'/legacy/daemon.py':fs.realpathSync(path.join(process.env.COMMUNICATE_DATA,'current/vendor/lib/com8.py'))};
+ jobs[label]={...jobs[label],...(domain?{domain}:{}),active:true,path:unit,pid:process.env.NEW_DAEMON_PID?Number(process.env.NEW_DAEMON_PID):undefined,source:process.env.WRONG_SOURCE==='1'?'/fixture/another-release/com8.py':text.startsWith('# original')?'/legacy/daemon.py':fs.realpathSync(path.join(process.env.COMMUNICATE_DATA,'current/vendor/lib/com8.py'))};
 }
 fs.writeFileSync(file,JSON.stringify(jobs));
 `;
@@ -121,7 +121,7 @@ fs.writeFileSync(file,JSON.stringify(jobs));
         return;
       }
       if (request.op === "stop") { job.active = false; writeRegistry(jobs); socket.end('{"ok":true}\n'); return; }
-      socket.end(JSON.stringify({ ok: true, self: { device: "fixture", source_file: job.source, pid: daemonPid } }) + "\n");
+      socket.end(JSON.stringify({ ok: true, self: { device: "fixture", source_file: job.source, pid: job.pid ?? daemonPid } }) + "\n");
     });
   });
   server.listen(path.join(state, "com8/com8.sock")); await once(server, "listening");
@@ -259,6 +259,52 @@ fs.writeFileSync(file,JSON.stringify(jobs));
     "a later process given a recorded pid was taken for the one recorded");
   helper.kill(); await once(helper, "exit");
   assert.equal(stillRunning({ pid: helper.pid, start: running.start }), false, "an exited process was taken for a running one");
+  // A failed activation: the new daemon answered, but not from the selected release. It may still run after its unit
+  // is unloaded, so the previous unit is loaded again only once it has exited; nothing signals it.
+  // The fixture's new daemon: once its unit has run (with the other release) and been unloaded again, it takes `ms` more
+  // to exit, as a daemon that finishes its shutdown would.
+  const newDaemon = (ms) => spawn(process.execPath, ["-e", `const fs = require("node:fs"); let ran = false;
+const poll = setInterval(() => {
+  const job = JSON.parse(fs.readFileSync(process.env.SERVICE_REGISTRY, "utf8"))[${JSON.stringify(definition.label)}];
+  if (job?.active && job.source === "/fixture/another-release/com8.py") ran = true;
+  else if (ran && !job?.active) { clearInterval(poll); setTimeout(() => fs.appendFileSync(process.env.SERVICE_CALLS, '["new daemon exited"]\\n'), ${ms}); }
+}, 20);`, "com8-fixture-daemon"], { stdio: "ignore" });
+  const kept = fs.readFileSync(definition.path, "utf8");
+  helper = newDaemon(1000);
+  Object.assign(process.env, { NEW_DAEMON_PID: String(helper.pid), WRONG_SOURCE: "1" });
+  switchRelease(first);
+  let failedStart = fs.readFileSync(calls, "utf8").length;
+  await assert.rejects(installService(false, () => switchRelease(second), record, { stopWaitMs: 8000 }),
+    /Service did not answer from the selected release/);
+  let failedCalls = fs.readFileSync(calls, "utf8").slice(failedStart).trim().split("\n").map(JSON.parse);
+  const isLoad = (a) => a.includes("bootstrap") || a.includes("start");
+  const newExitedAt = failedCalls.findIndex((a) => a[0] === "new daemon exited");
+  const reloadedAt = failedCalls.findLastIndex(isLoad);
+  assert.equal(failedCalls.filter(isLoad).length, 2, "the new unit and then the previous one: " + JSON.stringify(failedCalls));
+  assert(newExitedAt >= 0 && reloadedAt > newExitedAt,
+    "the previous unit was loaded again while the new daemon still ran: " + JSON.stringify(failedCalls));
+  assert.equal(fs.readlinkSync(path.join(data, "current")), second);
+  assert.equal(fs.readFileSync(definition.path, "utf8"), kept);
+  if (helper.exitCode === null) await once(helper, "exit");
+  // One that does not exit within the bound: the failure says so, the previous unit is put back but not loaded, so the
+  // two never run at once, and the lingering daemon is not signalled.
+  helper = newDaemon(60000);
+  process.env.NEW_DAEMON_PID = String(helper.pid);
+  switchRelease(first);
+  failedStart = fs.readFileSync(calls, "utf8").length;
+  await assert.rejects(installService(false, () => switchRelease(second), record, { stopWaitMs: 500 }),
+    new RegExp(`Service did not answer from the selected release.*; the previous service was put back but not started: .*\\(pid ${helper.pid}\\) was asked to stop and has not exited after 0\\.5s; nothing was signalled`));
+  failedCalls = fs.readFileSync(calls, "utf8").slice(failedStart).trim().split("\n").map(JSON.parse);
+  assert.equal(failedCalls.filter(isLoad).length, 1, "the previous unit was loaded while the new daemon still ran: " + JSON.stringify(failedCalls));
+  assert.equal(helper.exitCode, null, "the new daemon was signalled");
+  assert.equal(helper.signalCode, null, "the new daemon was signalled");
+  assert.equal(fs.readlinkSync(path.join(data, "current")), second);
+  assert.equal(fs.readFileSync(definition.path, "utf8"), kept, "the previous unit was not put back");
+  helper.kill(); await once(helper, "exit");
+  delete process.env.NEW_DAEMON_PID; delete process.env.WRONG_SOURCE;
+  jobs = readRegistry();
+  Object.assign(jobs[definition.label], { active: true, source: fs.realpathSync(path.join(second, "vendor/lib/com8.py")) });
+  delete jobs[definition.label].pid; writeRegistry(jobs);
 
   fs.appendFileSync(definition.path, "# user edit\n");
   await assert.rejects(installService(false, () => {}, record), /changed outside/);
