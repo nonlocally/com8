@@ -1299,8 +1299,15 @@ class BashFrontEnds(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.assertFalse((sd / "stop").exists())
             planted.unlink()
-            self.assertTrue(self.wait_for(planted.exists, 15), "the supervisor re-plants")
-            self.assertEqual(json.loads(planted.read_text()).get("communicateBridge"), "fardev")
+
+            def replanted():
+                # The supervisor writes the plant through a shell redirect, so the file exists before its JSON is
+                # whole: wait for the whole plant, with this bridge's marker.
+                try:
+                    return json.loads(planted.read_text()).get("communicateBridge") == "fardev"
+                except (OSError, ValueError):
+                    return False
+            self.assertTrue(self.wait_for(replanted, 15), "the supervisor re-plants, with this bridge's marker")
         finally:
             self.run_cli("claude", "unbridge", "fardev", env=env)
             self.end_live_bridge(sockdir, sd, pids, planted, mine)
