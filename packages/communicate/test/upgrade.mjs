@@ -123,8 +123,34 @@ fs.writeFileSync(path.join(data, "install.json"), JSON.stringify(ledger));
 console.log("fixture " + version + ": current -> " + dest);
 `;
 
+// setup.mjs in a release built from this tree's own launcher (release(…, { guarded: true })): com8.mjs and the
+// older-launcher guard in runtime-selection.mjs are the real ones, so the guard decides; this stand-in records the
+// call the guard let through and activates as FAKE_UPDATE does.
+const FAKE_SETUP = `import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+export async function runSetup(args, { update = false } = {}) {
+  const pkgDir = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+  const version = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8")).version;
+  fs.appendFileSync(process.env.COM8_FIXTURE_LOG, JSON.stringify({ command: update ? "update" : "setup", args, version, via: "setup.mjs" }) + "\\n");
+  if (args.includes("--dry-run")) { console.log("[dry-run] fixture " + version + " would stage and switch current"); return; }
+  const data = process.env.COMMUNICATE_DATA, dest = path.join(data, version + "-fixture");
+  fs.mkdirSync(path.join(dest, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dest, "package.json"), JSON.stringify({ version, type: "module" }));
+  fs.writeFileSync(path.join(dest, "src/com8.mjs"), "console.log('ACTIVE-RAN');\\n");
+  const ledger = JSON.parse(fs.readFileSync(path.join(data, "install.json"), "utf8"));
+  const tmp = path.join(data, "current.tmp-fixture");
+  fs.rmSync(tmp, { force: true });
+  fs.symlinkSync(dest, tmp);
+  fs.renameSync(tmp, path.join(data, "current"));
+  Object.assign(ledger, { previous: ledger.current, current: dest });
+  fs.writeFileSync(path.join(data, "install.json"), JSON.stringify(ledger));
+  console.log("fixture " + version + ": current -> " + dest);
+}
+`;
+
 const built = new Map();
-function release(version, { packageVersion = version, vendorVersion = version, extra = [], key = "", launcherMode, onlyExtra = false, bulk = 0 } = {}) {
+function release(version, { packageVersion = version, vendorVersion = version, extra = [], key = "", launcherMode, onlyExtra = false, bulk = 0, guarded = false } = {}) {
   const id = `${version}${key}`;
   if (built.has(id)) return built.get(id);
   const base = path.join(shared, "build", id);
@@ -141,6 +167,10 @@ function release(version, { packageVersion = version, vendorVersion = version, e
   write("src/cli.mjs", "console.log('fixture cli');\n", 0o755);
   write("vendor/release.json", JSON.stringify({ schema: 1, product: "COM8", version: vendorVersion }) + "\n");
   write("release.json", JSON.stringify({ product: "COM8", version: packageVersion }) + "\n");
+  if (guarded) {
+    fs.cpSync(path.join(pkg, "src"), path.join(stage, "src"), { recursive: true });
+    write("src/setup.mjs", FAKE_SETUP);
+  }
   // Longer than tar's 100-byte name field, so the archive needs PAX headers.
   const deep = "node_modules/fixture-dependency/lib/a-folder-name-long-enough/to-push-this-entry-past-the-ustar-limit/index.js";
   write(deep, "export default 1;\n");
@@ -328,7 +358,7 @@ test("already on the latest release: says so, exits 0 and changes nothing", { ti
   assertUnchanged(w, before, named);
   const reinstall = await run(w, ["--version", "9.2.0", "--reinstall"], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
   assert.equal(reinstall.status, 0, reinstall.out);
-  assert.deepEqual(w.calls().map((call) => [call.command, call.version]), [["update", "9.2.0"]]);
+  assert.deepEqual(w.calls().map((call) => [call.command, call.version, call.args]), [["update", "9.2.0", []]]);
 });
 
 test("a downgrade is refused unless --allow-downgrade asks for it", { timeout: 60000 }, async (t) => {
@@ -349,6 +379,33 @@ test("a downgrade is refused unless --allow-downgrade asks for it", { timeout: 6
   const allowed = await run(w, ["--version", "9.0.0", "--allow-downgrade"], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
   assert.equal(allowed.status, 0, allowed.out);
   assert.equal(w.active(), path.join(w.data, "9.0.0-fixture"));
+  // 9.0.0 has the older-launcher guard, so its update is told the downgrade was asked for.
+  assert.deepEqual(w.calls().at(-1).args, ["--allow-downgrade"]);
+});
+
+test("--allow-downgrade reaches the target's update only for a downgrade to a release with the guard", { timeout: 60000 }, async (t) => {
+  // The target runs this tree's own launcher at 9.1.0, older than the active 9.2.0 and after GUARD_SINCE, so its
+  // older-launcher guard refuses its own update unless the update is told the downgrade was asked for.
+  const w = world(t, { active: "9.2.0" });
+  const fixture = await origin(t, { releases: { "9.1.0": release("9.1.0", { key: "-guarded", guarded: true }) } });
+  const dry = await run(w, ["--version", "9.1.0", "--allow-downgrade", "--dry-run"], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+  assert.equal(dry.status, 0, dry.out);
+  assert.match(dry.stdout, /then run: com8 update --allow-downgrade --dry-run/);
+  assert.match(dry.stdout, /Dry run complete: nothing changed; COM8 9\.2\.0 is still active/);
+  assert.equal(w.active(), path.join(w.data, "9.2.0-fixture"));
+  const done = await run(w, ["--version", "9.1.0", "--allow-downgrade"], { env: { COM8_UPGRADE_TEST_ORIGIN: fixture.url } });
+  assert.equal(done.status, 0, done.out);
+  assert.match(done.stdout, /COM8 upgraded: 9\.2\.0 -> 9\.1\.0/);
+  assert.equal(w.active(), path.join(w.data, "9.1.0-fixture"));
+  // The real guard let both through; it hands setup the arguments without the flag it consumed.
+  assert.deepEqual(w.calls().map((call) => [call.via, call.command, call.version, call.args]),
+    [["setup.mjs", "update", "9.1.0", ["--dry-run"]], ["setup.mjs", "update", "9.1.0", []]]);
+  // A target from before GUARD_SINCE never gets the flag: its setup refuses flags it does not know.
+  const old = world(t, { active: "0.7.9" });
+  const legacy = await origin(t, { releases: { "0.7.0": release("0.7.0") } });
+  const older = await run(old, ["--version", "0.7.0", "--allow-downgrade"], { env: { COM8_UPGRADE_TEST_ORIGIN: legacy.url } });
+  assert.equal(older.status, 0, older.out);
+  assert.deepEqual(old.calls().map((call) => [call.command, call.version, call.args]), [["update", "0.7.0", []]]);
 });
 
 test("--check reports active, launcher and latest versions and changes nothing", { timeout: 60000 }, async (t) => {

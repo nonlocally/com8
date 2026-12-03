@@ -15,6 +15,7 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { pkgDir, packageVersion, isSourceCheckout } from "./paths.mjs";
 import { dataRoot, currentLink, ledgerPath, readJson, installLockStatus } from "./lifecycle.mjs";
+import { compareVersions as compareReleases, GUARD_SINCE } from "./runtime-selection.mjs";
 
 const REPO = "nonlocally/com8";
 const WEB = "https://github.com";
@@ -614,11 +615,17 @@ export async function runUpgrade(argv) {
     }
     throw new Error(`Refusing to downgrade COM8 ${active.version} to ${target}; pass --allow-downgrade to do it deliberately. Nothing was changed.`);
   }
+  // From GUARD_SINCE on, a release's own update refuses to install it over a newer active release unless it is passed
+  // --allow-downgrade; an earlier release's setup refuses that flag as unknown. So it goes only with a downgrade the
+  // user asked for, to a target that has the guard, as the guard itself compares versions.
+  const updateArgs = ["update", ...options.passthrough,
+    ...(order < 0 && [0, 1].includes(compareReleases(target, GUARD_SINCE)) ? ["--allow-downgrade"] : []),
+    ...(options.dryRun ? ["--dry-run"] : [])];
   const name = `com8-${target}.tar.gz`;
   const assetUrl = `${source.web}/${REPO}/releases/download/v${encodeURIComponent(target)}/${name}`;
   log(`${options.dryRun ? "Dry run: " : ""}COM8 ${active.version} -> ${target} (${label})`);
   log(`  download ${assetUrl} and its .sha256 into a private temporary folder`);
-  log(`  verify the SHA-256, extract, check the archive's version, then run: com8 update${[...options.passthrough, ...(options.dryRun ? ["--dry-run"] : [])].map((a) => " " + a).join("")}`);
+  log(`  verify the SHA-256, extract, check the archive's version, then run: com8 ${updateArgs.join(" ")}`);
 
   const temp = privateTemp();
   const cleanup = () => fs.rmSync(temp, { recursive: true, force: true });
@@ -657,7 +664,7 @@ export async function runUpgrade(argv) {
     const release = extractRelease(archive, unpacked, `com8-${target}`);
     fs.rmSync(archive);
     const launcherPath = verifyRelease(release, target);
-    const args = ["update", ...options.passthrough, ...(options.dryRun ? ["--dry-run"] : [])];
+    const args = updateArgs;
     // A signal that arrived during the synchronous extraction waits for the event loop. Give it its turn now, so an
     // interrupt before the update starts still changes nothing (the handler cleans up and exits).
     await signalsDelivered();
