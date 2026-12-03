@@ -119,6 +119,32 @@ test("package commands answer -h and --help with their usage and change nothing"
   assert.deepEqual([...box.calls("codex"), ...box.calls("claude"), ...box.calls("agy")], [], "a help request ran a client CLI");
 });
 
+test("setup's help names every flag setup and update accept, and the same --service-inherit names as the code", () => {
+  const source = (file) => fs.readFileSync(path.join(pkg, "src", file), "utf8");
+  const setupSource = source("setup.mjs");
+  const parseFlags = setupSource.slice(setupSource.indexOf("function parseFlags("), setupSource.indexOf("\n}\n", setupSource.indexOf("function parseFlags(")));
+  const help = spawnSync(process.execPath, [com8, "setup", "--help"], { encoding: "utf8", env: { ...process.env, COMMUNICATE_DATA: path.join(temp, "help-parity-data") } }).stdout;
+  assert.match(help, /^Usage: com8 setup/);
+  // Every flag parseFlags compares against or reads a value from. --uninstall and --purge are the uninstall
+  // command's, which runs setup with --uninstall and has its own help.
+  const accepted = new Set([...parseFlags.matchAll(/a === "(-[-a-z]+)"|a\.startsWith\("(--[a-z-]+=)"\)/g)].map((m) => m[1] || m[2]));
+  for (const internal of ["--uninstall", "--purge"]) accepted.delete(internal);
+  assert(accepted.size >= 12, "parseFlags was not read: " + [...accepted].join(" "));
+  // The guard accepts --allow-downgrade for setup and update (and tells people to add it), so help names it too.
+  for (const flag of [...accepted, "--allow-downgrade"]) assert(help.includes(flag), `setup's help does not name ${flag}`);
+  // The --service-inherit names: four copies, all equal.
+  const list = (text, start) => [...text.slice(text.indexOf(start)).match(/\[([^\]]*)\]/)[1].matchAll(/"([A-Z0-9_]+)"/g)].map((m) => m[1]);
+  const copies = {
+    "setup.mjs parseFlags": list(parseFlags, 'a.startsWith("--service-inherit=")'),
+    "onboarding.mjs SERVICE_ENV": list(source("onboarding.mjs"), "const SERVICE_ENV ="),
+    "lifecycle.mjs INHERITABLE": list(source("lifecycle.mjs"), "const INHERITABLE ="),
+    "setup help": help.slice(help.indexOf("--service-inherit=NAME")).match(/\(([^)]*)\)/)[1].split(/,\s*/).map((name) => name.trim()),
+  };
+  assert(copies["setup.mjs parseFlags"].includes("COM8_DIAL_HOST"), JSON.stringify(copies));
+  for (const [where, names] of Object.entries(copies))
+    assert.deepEqual([...names].sort(), [...copies["setup.mjs parseFlags"]].sort(), `${where} lists other --service-inherit names`);
+});
+
 test("daemon commands answer -h and --help without running", () => {
   const box = sandbox();
   const entry = path.join(repo, "bin/com8");

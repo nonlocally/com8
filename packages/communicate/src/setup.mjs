@@ -64,7 +64,13 @@ Install or refresh COM8 from this release, make it current, and register clients
   --no-clients                      install COM8 without registering a client
   --service | --no-service          install or refresh the per-user daemon service, or leave it as it is
   --service-inherit=NAME            pass NAME from this shell to the service (PATH, COM8_SOCK_DIR,
-                                    COM8_SESSIONS_DIR, CLAUDE_CONFIG_DIR, CODEX_HOME, COM8_TMUX_SOCKET)
+                                    COM8_SESSIONS_DIR, CLAUDE_CONFIG_DIR, CODEX_HOME, COM8_TMUX_SOCKET,
+                                    COM8_DIAL_HOST)
+  --service-new-path                compose the service PATH again from where setup finds the programs now,
+                                    instead of reusing the saved one; implies --service
+  --service-domain=gui|user|auto    macOS: move the service to that launchd domain and keep it there on later
+                                    setups while the domain exists; auto clears the choice; implies --service
+  --allow-downgrade                 install this package although the active release is newer
   --dry-run                         print the plan; change nothing and run no client CLI
   -y, --yes                         apply without asking
   -h, --help                        show this help
