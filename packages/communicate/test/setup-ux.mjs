@@ -425,7 +425,13 @@ function dotfiles(box, { mode = 0o644, dir = "dotfiles" } = {}) {
 const isLinkTo = (file, text) => fs.lstatSync(file).isSymbolicLink() && fs.readlinkSync(file) === text;
 const json = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 
-// The same release under another version, so that an update and a rollback change the registration.
+// The same release under another version, so that an update and a rollback change the registration. It is the next
+// patch of this package's own version, as a pre-release, so it is always newer than the release under test: an
+// older one would be refused as a downgrade.
+const NEXT_VERSION = (() => {
+  const [major, minor, patch] = json(path.join(pkg, "package.json")).version.split(/[-+]/)[0].split(".").map(Number);
+  return `${major}.${minor}.${patch + 1}-fixture`;
+})();
 let nextEntry;
 function nextArtifact() {
   if (nextEntry) return nextEntry;
@@ -434,7 +440,7 @@ function nextArtifact() {
   for (const name of ["src", "vendor", "package.json", "LICENSE"]) fs.cpSync(path.join(pkg, name), path.join(next, name), { recursive: true });
   fs.symlinkSync(path.join(pkg, "node_modules"), path.join(next, "node_modules"));
   const metadata = json(path.join(next, "package.json"));
-  metadata.version = "0.7.1-fixture";
+  metadata.version = NEXT_VERSION;
   fs.writeFileSync(path.join(next, "package.json"), JSON.stringify(metadata));
   const file = path.join(next, "vendor/release.json"), manifest = json(file);
   manifest.version = metadata.version;
@@ -470,7 +476,7 @@ test("setup, update, rollback and uninstall write through a dotfiles link to its
   box.run(["update", "--claude"], { entry: next });
   assert(isLinkTo(box.settings, text), "update replaced the link");
   assert.equal(listBackups().length, 2, "update did not write the linked file");
-  assert.equal(json(path.join(box.data, "install.json")).current.includes("0.7.1-fixture"), true, "update did not activate the other release");
+  assert.equal(json(path.join(box.data, "install.json")).current.includes(NEXT_VERSION), true, "update did not activate the other release");
   box.run(["rollback"], { entry: next });
   assert(isLinkTo(box.settings, text), "rollback replaced the link");
   assert.equal(listBackups().length, 3, "rollback did not write the linked file");
