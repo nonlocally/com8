@@ -73,7 +73,7 @@ test("a tool in a folder other accounts can write stays off the service PATH, an
   const s = scratch();
   try {
     const open = s.dir("open", 0o777); s.tool(open, "tmux");
-    const result = lifecycle.servicePathEntries("/usr/bin/python3", { platform: "linux", searchPath: [open] });
+    const result = lifecycle.servicePathEntries("/usr/bin/python3", { platform: "linux", searchPath: [open], shared: [] });
     assert(!result.entries.includes(open), "the service PATH names a folder anyone can write");
     assert.deepEqual(result.dropped.map((d) => [d.dir, d.tools]), [[open, ["tmux"]]]);
   } finally { s.done(); }
@@ -96,7 +96,7 @@ test("setup's Python: the first one no other account can change; with only such 
     // Named explicitly, it is used; its folder still stays off the service PATH, and setup says so.
     process.env.COM8_PYTHON = theirs;
     assert.equal(withPath([open], () => lifecycle.python()), theirs);
-    const composed = lifecycle.servicePathEntries(theirs, { platform: "linux", searchPath: [open] });
+    const composed = lifecycle.servicePathEntries(theirs, { platform: "linux", searchPath: [open], shared: [] });
     assert(!composed.entries.includes(open), "the explicit Python's folder put another account's programs on the service PATH");
     assert.deepEqual(composed.dropped.map((d) => [d.dir, d.tools]), [[open, ["python3"]]]);
   } finally {
@@ -122,7 +122,7 @@ test("service PATH order: folders keep their place on setup's PATH, so each prog
     // A folder holding a program another account could change is left out whole, even if it also holds a good one.
     const open = s.dir("open", 0o777); s.tool(open, "tmux");
     const mixed = s.dir("mixed"); s.tool(mixed, "node"); fs.symlinkSync(path.join(open, "tmux"), path.join(mixed, "tmux"));
-    const left = lifecycle.servicePathEntries(py, { platform: "linux", searchPath: [mixed, mise, brew, sys] });
+    const left = lifecycle.servicePathEntries(py, { platform: "linux", searchPath: [mixed, mise, brew, sys], shared: [] });
     assert(!left.entries.includes(mixed));
     assert.equal(left.entries[0], mise, "node no longer comes from the next folder that has it");
     assert.deepEqual(left.dropped.map((d) => [d.dir, d.tools]), [[mixed, ["tmux"]]]);
@@ -141,5 +141,16 @@ test("a shared package folder is added only if it exists now", () => {
     const { entries } = lifecycle.servicePathEntries("/usr/bin/python3", { platform: "darwin", searchPath: [], shared: [missing, present] });
     assert(entries.includes(present));
     assert(!entries.includes(missing), "a folder that does not exist yet went into the service PATH");
+  } finally { s.done(); }
+});
+
+test("a shared package folder other accounts can write is left out and named, with no tools", () => {
+  const s = scratch();
+  try {
+    const open = s.dir("open", 0o777);
+    const { entries, dropped } = lifecycle.servicePathEntries("/usr/bin/python3", { platform: "linux", searchPath: [], shared: [open] });
+    assert(!entries.includes(open), "a shared folder anyone can write went into the service PATH");
+    assert.deepEqual(dropped.map((d) => [d.dir, d.tools]), [[open, []]]);
+    assert.match(dropped[0].problem.why, /other accounts can change it/);
   } finally { s.done(); }
 });
