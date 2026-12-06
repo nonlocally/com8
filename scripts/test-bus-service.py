@@ -4,6 +4,11 @@
 Use --runtime /path/to/extracted/com8-VERSION to qualify shipped modules and CLI.
 Fixture helpers still come from this checkout; runtime selection never falls back.
 """
+# This suite speaks the protocol by hand and predates agent signatures: its
+# hubs accept unsigned messages, as an existing bus does until its owner
+# raises the mode. Signing itself is covered by test-bus-signing*.py.
+import os as _os
+_os.environ.setdefault("BUS_SIGNING_DEFAULT", "off")
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
@@ -105,6 +110,7 @@ class Services(unittest.TestCase):
         # The TLS fixture serves clients directly; only the chat helper enables
         # gateway authentication, using its own disposable configuration.
         isolated_env = {key: value for key, value in os.environ.items() if not key.startswith("BUS_")}
+        isolated_env["BUS_SIGNING_DEFAULT"] = "off"       # hand-written, unsigned protocol requests
         isolated_env.update(BUS_ACCOUNT_LABELS="{}", BUS_READER_USERS="{}", BUS_ADMIN_READERS="",
                             BUS_CHAT_READERS="{}", BUS_OPENWEBUI_READERS="0", BUS_CHAT_OPENWEBUI_TARGETS="[]",
                             PYTHONDONTWRITEBYTECODE="1")

@@ -674,7 +674,7 @@ class HubModes(HubFixture):
         with tempfile.TemporaryDirectory() as state:
             Broker(state)
             with sqlite3.connect(Path(state) / "bus.sqlite3") as db:      # as an earlier release left it
-                db.execute("ALTER TABLE buses DROP COLUMN signing")
+                db.execute("DROP TABLE bus_signing")
                 db.execute("INSERT INTO buses(name,visibility) VALUES('old','private')")
             hub = Broker(state)
             snapshot = hub.handle(hub.admin_token, {"op": "snapshot"})

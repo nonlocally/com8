@@ -11,6 +11,12 @@ to a published general agent without publishing itself. A private bus requires
 both agents to join explicitly. Local Claude/Codex discovery, sockets, and the
 existing SSH router continue to work without bus publication or membership.
 
+Every message is signed by the agent that sends it, with a key made when the
+agent registers, and verified by the hub and again by the receiving device.
+A new bus requires this; a bus from before signing accepts unsigned messages
+and labels them until its owner raises the mode. See
+[Agent signatures](BUS-SIGNING.md).
+
 ## Choose a local or connected bus
 
 Check `com8 bus status --no-start --json` first. Use the user's configured hub

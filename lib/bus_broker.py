@@ -25,6 +25,8 @@ import unicodedata
 from urllib.parse import urlsplit
 import uuid
 
+import bus_signing
+
 
 MAX_BODY = 131072
 MAX_MESSAGE = 32768
@@ -61,6 +63,8 @@ MAX_CHAT_MESSAGES_PER_CHAT = 2000
 MAX_CHAT_SEEN = 80000
 MAX_CHAT_PAGE_BYTES = 512 * 1024
 MAX_CHAT_OPENWEBUI_TARGETS = 256
+# Keys one agent may ever have enrolled, the active one and those it replaced.
+MAX_AGENT_KEYS = 64
 MESSAGE_TTL = 86400
 CHAT_RETENTION = 30 * MESSAGE_TTL
 RECEIPT_RETENTION = 7 * MESSAGE_TTL
@@ -160,6 +164,11 @@ class Broker:
 
     def __init__(self, state_dir, clock=None):
         self.registration_limits = _registration_policy(os.environ.get("BUS_REGISTRATION_LIMITS"))
+        # Hub-owner policy for buses made from now on; request bodies cannot set it.
+        try:
+            self.signing_default = bus_signing.mode(os.environ.get("BUS_SIGNING_DEFAULT"), bus_signing.DEFAULT_MODE)
+        except ValueError:
+            raise ValueError("BUS_SIGNING_DEFAULT must be off, warn or require") from None
         self.gateway_shared_secret = os.environ.get("BUS_GATEWAY_SHARED_SECRET")
         if self.gateway_shared_secret is not None and len(self.gateway_shared_secret) < 32:
             raise ValueError("BUS_GATEWAY_SHARED_SECRET must contain at least 32 characters")
@@ -330,6 +339,14 @@ class Broker:
                   principal TEXT NOT NULL, session_key TEXT NOT NULL, agent TEXT UNIQUE NOT NULL,
                   service_id TEXT NOT NULL, epoch INTEGER NOT NULL, state TEXT NOT NULL, config_hash TEXT,
                   PRIMARY KEY(principal,session_key));
+                CREATE TABLE IF NOT EXISTS bus_signing(
+                  bus TEXT PRIMARY KEY REFERENCES buses(name), mode TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS agent_keys(
+                  agent TEXT NOT NULL REFERENCES agents(id), key_id TEXT NOT NULL, public_key TEXT NOT NULL UNIQUE,
+                  created_at REAL NOT NULL, revoked_at REAL, reason TEXT, prev_key_id TEXT, rotation TEXT,
+                  PRIMARY KEY(agent,key_id));
+                CREATE TABLE IF NOT EXISTS signed_nonces(
+                  agent TEXT NOT NULL, nonce TEXT NOT NULL, expires_at REAL NOT NULL, PRIMARY KEY(agent,nonce));
                 CREATE TABLE IF NOT EXISTS service_requests(
                   principal TEXT NOT NULL, actor TEXT NOT NULL, operation TEXT NOT NULL,
                   request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, result TEXT NOT NULL,
@@ -348,6 +365,7 @@ class Broker:
                                               ("messages", "correlation_version", "INTEGER NOT NULL DEFAULT 0"),
                                               ("agents", "retired_at", "REAL"),
                                               ("agents", "epoch", "INTEGER NOT NULL DEFAULT 0"),
+                                              ("messages", "signed", "TEXT"),
                                               ("messages", "sender_epoch", "INTEGER"),
                                               ("messages", "target_epoch", "INTEGER"),
                                               ("conversations", "initiator_epoch", "INTEGER"),
@@ -371,7 +389,11 @@ class Broker:
                        (local_user if USER_RE.fullmatch(local_user) else "local",))
             # Existing private buses stay operator-owned (NULL). Never infer
             # account ownership from names, past invitations or device labels.
-            db.execute("INSERT OR IGNORE INTO buses(name,visibility) VALUES('general','open')")
+            # A hub that is new requires signatures on `general`. One that already
+            # had the bus keeps accepting unsigned messages, labelled, until its
+            # owner raises the mode: no row here means the bus predates signing.
+            if db.execute("INSERT OR IGNORE INTO buses(name,visibility) VALUES('general','open')").rowcount:
+                db.execute("INSERT INTO bus_signing(bus,mode) VALUES('general',?)", (self.signing_default,))
             db.execute("INSERT OR IGNORE INTO tokens VALUES(?,'admin')", (_digest(self.admin_token),))
             self.server_id = db.execute("SELECT value FROM meta WHERE key='server_id'").fetchone()[0]
         db.close()
@@ -633,6 +655,7 @@ class Broker:
         db.execute("DELETE FROM messages WHERE updated_at<? AND status NOT IN ('accepted','leased')",
                    (now - RECEIPT_RETENTION,))
         db.execute("DELETE FROM invites WHERE expires_at<?", (now - MESSAGE_TTL,))
+        db.execute("DELETE FROM signed_nonces WHERE expires_at<?", (now,))
         db.execute("DELETE FROM conversations WHERE expires_at<? AND NOT EXISTS (SELECT 1 FROM messages WHERE conversation=conversations.id)",
                    (now - RECEIPT_RETENTION,))
         db.execute("""DELETE FROM outbound_queue WHERE NOT EXISTS (SELECT 1 FROM messages WHERE id=outbound_queue.message)
@@ -767,6 +790,7 @@ class Broker:
         if owner and db.execute("SELECT COUNT(*) FROM bus_ownership WHERE user=?", (owner,)).fetchone()[0] >= MAX_ACCOUNT_BUSES:
             raise BusError("account bus limit reached", "limit")
         db.execute("INSERT INTO buses(name,visibility) VALUES(?,'private')", (bus,))
+        db.execute("INSERT INTO bus_signing(bus,mode) VALUES(?,?)", (bus, self.signing_default))
         if owner:
             db.execute("INSERT INTO bus_ownership(bus,user) VALUES(?,?)", (bus, owner))
         return {"bus": bus, "owner_user": owner}
@@ -1061,7 +1085,9 @@ class Broker:
     def _service_request(self, db, p, request, actor, guards, now):
         """Cache effects, not guesses: active-generation entries are never evicted."""
         key = _text(request.get("request_id"), "service request id", 128)
-        digest = self._service_payload_hash(request)
+        # A retry signs again, under a new nonce: the signature is not part of
+        # what makes two requests the same request.
+        digest = self._service_payload_hash({key: value for key, value in request.items() if key != "signed"})
         old = db.execute("SELECT * FROM service_requests WHERE principal=? AND actor=? AND operation=? AND request_id=?",
                          (p["id"], actor, request["op"], key)).fetchone()
         if old is not None:
@@ -1217,8 +1243,12 @@ class Broker:
         if publish:
             db.execute("INSERT OR IGNORE INTO memberships VALUES(?,?)", (agent, publish))
         buses = [b[0] for b in db.execute("SELECT bus FROM memberships WHERE agent=? ORDER BY bus", (agent,))]
+        active_key = self._active_key(db, agent)
         result = {"id": agent, "agent": agent, "name": name, "bus": publish, "buses": buses, "epoch": epoch,
                 "principal": p["id"], "status": status, "last_seen": now, "server_id": self.server_id,
+                "signing": {"protocol": bus_signing.PROTOCOL, "mode": self._signing_mode(db, publish or "general"),
+                            "key_id": active_key["key_id"] if active_key else None,
+                            "agent_uuid": bus_signing.agent_uuid(agent)},
                 **self._device_info(db.execute("SELECT * FROM principals WHERE id=?", (p["id"],)).fetchone())}
         if fence is not None:
             db.execute("UPDATE service_fences SET epoch=?,state='active',config_hash=? WHERE agent=?", (epoch, config_hash, agent))
@@ -1289,7 +1319,7 @@ class Broker:
             manage_members = account_owned and role in ("admin", "owner")
             event_join = bus != "general" and definition["visibility"] == "private" and role in ("admin", "owner")
             row = {"name": bus, "visibility": definition["visibility"], "agents": agents,
-                   "owner_user": definition["owner_user"], "role": role,
+                   "owner_user": definition["owner_user"], "role": role, "signing": self._signing_mode(db, bus),
                    "capabilities": {"invite": role == "admin" or (account_owned and role in ("owner", "member")),
                                     "manage_members": manage_members, "leave": account_owned and role == "member",
                                     "event_join": event_join}}
@@ -1584,6 +1614,8 @@ class Broker:
         content = self._message_content(r.get("message"))
         chat = db.execute("SELECT * FROM human_chats WHERE id=?", (previous["chat"],)).fetchone()
         self._chat_capacity(db, chat["id"])
+        # The agent's half of a human chat is an agent's message like any other.
+        self._verify_signed(db, sender, chat["bus"], "human." + chat["identity"], chat["id"], mid, r, now)
         reply = "hr_" + uuid.uuid4().hex
         db.execute("""INSERT INTO human_chat_messages(id,chat,identity,seq,role,content,created_at,updated_at,status,in_reply_to)
                       VALUES(?,?,?,?,'assistant',?,?,?,'replied',?)""",
@@ -1654,7 +1686,8 @@ class Broker:
                    (conversation, sender["id"], target, bus, expires_at,
                     sender_fence["epoch"] if sender_fence is not None else None,
                     target_fence["epoch"] if target_fence is not None else None))
-        result = self._enqueue(db, sender["id"], target, bus, r.get("message"), conversation, expires_at, now)
+        signed = self._verify_signed(db, sender, bus, target, None, None, r, now)
+        result = self._enqueue(db, sender["id"], target, bus, r.get("message"), conversation, expires_at, now, signed=signed)
         return self._service_finish(db, p, r, context, result, now) if context is not None else result
 
     def _op_reply(self, db, p, r, now):
@@ -1714,10 +1747,11 @@ class Broker:
         conversation = db.execute("SELECT * FROM conversations WHERE id=?", (previous["conversation"],)).fetchone()
         if not self._conversation_valid(db, conversation, now):
             raise BusError("conversation has ended or access changed", "not_found")
+        signed = self._verify_signed(db, sender, previous["bus"], previous["sender"], conversation["id"], mid, r, now)
         return self._enqueue(db, sender["id"], previous["sender"], previous["bus"], r.get("message"),
-                             conversation["id"], conversation["expires_at"], now, in_reply_to=mid)
+                             conversation["id"], conversation["expires_at"], now, in_reply_to=mid, signed=signed)
 
-    def _enqueue(self, db, sender, target, bus, message, conversation, expires_at, now, *, in_reply_to=None):
+    def _enqueue(self, db, sender, target, bus, message, conversation, expires_at, now, *, in_reply_to=None, signed=None):
         self._message_content(message)
         pending = self._pending_count(db, target)
         if pending >= MAX_PENDING or db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] >= MAX_RECORDS:
@@ -1725,14 +1759,132 @@ class Broker:
         mid = "m_" + uuid.uuid4().hex
         source_fence, target_fence = self._service_fence(db, sender), self._service_fence(db, target)
         db.execute("""INSERT INTO messages(id,sender,target,bus,message,status,created_at,expires_at,updated_at,conversation,
-                      in_reply_to,correlation_version,sender_epoch,target_epoch) VALUES(?,?,?,?,?,'accepted',?,?,?,?,?,1,?,?)""",
+                      in_reply_to,correlation_version,sender_epoch,target_epoch,signed) VALUES(?,?,?,?,?,'accepted',?,?,?,?,?,1,?,?,?)""",
                    (mid, sender, target, bus, message, now, expires_at, now, conversation, in_reply_to,
                     source_fence["epoch"] if source_fence is not None else None,
-                    target_fence["epoch"] if target_fence is not None else None))
+                    target_fence["epoch"] if target_fence is not None else None,
+                    json.dumps(signed) if signed is not None else None))
         db.execute("INSERT INTO outbound_queue(message,target) VALUES(?,?)", (mid, target))
         return {"id": mid, "status": "accepted", "target": target, "expires_at": expires_at,
                 "conversation_expires_at": expires_at, "correlation_version": 1,
                 "conversation_id": conversation, "in_reply_to": in_reply_to}
+
+    def _signing_mode(self, db, bus):
+        row = db.execute("SELECT mode FROM bus_signing WHERE bus=?", (bus,)).fetchone()
+        return bus_signing.mode(row[0] if row else None, bus_signing.LEGACY_MODE)
+
+    @staticmethod
+    def _active_key(db, agent):
+        return db.execute("SELECT * FROM agent_keys WHERE agent=? AND revoked_at IS NULL", (agent,)).fetchone()
+
+    @staticmethod
+    def _key_record(row):
+        return {name: row[name] for name in ("key_id", "public_key", "created_at", "revoked_at", "reason", "prev_key_id")}
+
+    @staticmethod
+    def _key_rotations(db, agent):
+        return [json.loads(row[0]) for row in db.execute(
+            "SELECT rotation FROM agent_keys WHERE agent=? AND rotation IS NOT NULL ORDER BY created_at,rowid", (agent,))]
+
+    def _verify_signed(self, db, sender, bus, recipient, conversation, in_reply_to, r, now):
+        """The ingest check. Returns the envelope to store, or None for a
+        message this bus accepts without one. The decision is bus_signing's;
+        the registry and the nonce ledger are this hub's tables."""
+        signing_mode = self._signing_mode(db, bus)
+        signed = r.get("signed")
+
+        def lookup(key):
+            row = db.execute("SELECT * FROM agent_keys WHERE agent=? AND key_id=?", (sender["id"], key)).fetchone()
+            return self._key_record(row) if row is not None else None
+
+        decision, detail = bus_signing.decide(
+            signing_mode, signed, r.get("message"), lookup=lookup,
+            seen=lambda nonce: db.execute("SELECT 1 FROM signed_nonces WHERE agent=? AND nonce=?",
+                                          (sender["id"], nonce)).fetchone() is not None,
+            now=int(now), agent=sender["id"], name=sender["name"], bus=bus, recipient=recipient,
+            conversation=conversation, in_reply_to=in_reply_to)
+        if decision == "reject":
+            if detail == "unsigned":
+                raise BusError("this bus requires every message to be signed by its agent; "
+                               "update the client and register the agent again", "signature_required")
+            raise BusError("signature refused: " + detail, "bad_signature")
+        if detail != "verified":
+            return None
+        # Kept exactly as long as the same envelope could still pass the window.
+        db.execute("INSERT INTO signed_nonces(agent,nonce,expires_at) VALUES(?,?,?)",
+                   (sender["id"], signed["nonce"], signed["sent_at"] + bus_signing.INGEST_PAST))
+        return signed
+
+    def _op_key_enroll(self, db, p, r, now):
+        """Enrol an agent's public key under its device's authenticated session.
+
+        The first key needs nothing more. A further key needs a rotation
+        statement signed by the key it replaces, unless that key was revoked.
+        """
+        if p["browser_reader"] is not None:
+            raise BusError("agents connect through an enrolled device", "forbidden")
+        agent = self._unretired(self._owned(db, p, r.get("agent")))
+        try:
+            public = r.get("public_key")
+            key_id = bus_signing.key_id(bus_signing.ed25519_verify.load_public_key(public))
+        except (ValueError, bus_signing.Refused):
+            raise BusError("public_key must be a canonical Ed25519 public key in unpadded base64url") from None
+        holder = db.execute("SELECT * FROM agent_keys WHERE public_key=?", (public,)).fetchone()
+        if holder is not None:
+            # One key, one agent: otherwise one agent's signature would verify as another's.
+            if holder["agent"] != agent["id"] or holder["revoked_at"] is not None:
+                raise BusError("this key is already enrolled, or was revoked or replaced", "conflict")
+            return {"agent": agent["id"], "agent_uuid": bus_signing.agent_uuid(agent["id"]),
+                    "protocol": bus_signing.PROTOCOL, "key": self._key_record(holder)}
+        if db.execute("SELECT COUNT(*) FROM agent_keys WHERE agent=?", (agent["id"],)).fetchone()[0] >= MAX_AGENT_KEYS:
+            raise BusError("agent key limit reached", "limit")
+        active = self._active_key(db, agent["id"])
+        rotation = r.get("rotation")
+        if active is None:
+            if rotation is not None:
+                raise BusError("there is no active key to rotate from", "conflict")
+        else:
+            if rotation is None:
+                raise BusError("this agent has a key; replace it with a rotation it signed, or revoke it first", "conflict")
+            try:
+                fields = bus_signing.verify_rotation(rotation, active["public_key"], agent=agent["id"])
+            except bus_signing.Refused as refusal:
+                raise BusError("rotation refused: " + refusal.reason, "bad_signature") from None
+            if fields["new_public_key"] != public:
+                raise BusError("the rotation names another key")
+            db.execute("UPDATE agent_keys SET revoked_at=?,reason='rotated' WHERE agent=? AND key_id=?",
+                       (now, agent["id"], active["key_id"]))
+        db.execute("INSERT INTO agent_keys(agent,key_id,public_key,created_at,prev_key_id,rotation) VALUES(?,?,?,?,?,?)",
+                   (agent["id"], key_id, public, now, active["key_id"] if active else None,
+                    json.dumps(rotation) if active else None))
+        return {"agent": agent["id"], "agent_uuid": bus_signing.agent_uuid(agent["id"]), "protocol": bus_signing.PROTOCOL,
+                "key": self._key_record(self._active_key(db, agent["id"]))}
+
+    def _op_key_revoke(self, db, p, r, now):
+        """Withdraw a key: by the agent's device, or by the hub's owner."""
+        agent = self._owned(db, p, r.get("agent"), admin=True)
+        key = db.execute("SELECT * FROM agent_keys WHERE agent=? AND key_id=?", (agent["id"], r.get("key_id"))).fetchone()
+        if key is None:
+            raise BusError("unknown key", "not_found")
+        db.execute("UPDATE agent_keys SET revoked_at=COALESCE(revoked_at,?),reason='revoked' WHERE agent=? AND key_id=?",
+                   (now, agent["id"], key["key_id"]))
+        return {"agent": agent["id"], "key_id": key["key_id"], "revoked": True}
+
+    def _op_key_list(self, db, p, r, now):
+        agent = self._owned(db, p, r.get("agent"), admin=True)
+        return {"agent": agent["id"], "agent_uuid": bus_signing.agent_uuid(agent["id"]),
+                "keys": [self._key_record(row) for row in db.execute(
+                    "SELECT * FROM agent_keys WHERE agent=? ORDER BY created_at,rowid", (agent["id"],))],
+                "rotations": self._key_rotations(db, agent["id"])}
+
+    def _op_signing_set(self, db, p, r, now):
+        """Set one bus's mode: off, warn or require. Its owner's decision."""
+        bus = self._managed_bus(db, p, r.get("bus") if isinstance(r.get("bus"), str) else "")
+        if r.get("mode") not in bus_signing.MODES:
+            raise BusError("mode must be off, warn or require")
+        db.execute("INSERT INTO bus_signing(bus,mode) VALUES(?,?) ON CONFLICT(bus) DO UPDATE SET mode=excluded.mode",
+                   (bus["name"], r["mode"]))
+        return {"bus": bus["name"], "signing": r["mode"]}
 
     def _op_poll(self, db, p, r, now):
         # Leases permit crash recovery, not payload retraction: once fetched,
@@ -1819,6 +1971,14 @@ class Broker:
                              "reply_to": m["id"], "conversation_expires_at": m["expires_at"],
                              "correlation_version": m["correlation_version"],
                              "conversation_id": m["conversation"], "in_reply_to": m["in_reply_to"]}
+            item["signing"] = self._signing_mode(db, m["bus"])
+            if m["signed"] is not None and item["signing"] != "off":
+                item["signed"] = json.loads(m["signed"])
+                key = db.execute("SELECT * FROM agent_keys WHERE agent=? AND key_id=?",
+                                 (m["sender"], item["signed"]["key_id"])).fetchone()
+                if key is not None:
+                    item["sender_key"] = self._key_record(key)
+                    item["key_rotations"] = self._key_rotations(db, m["sender"])
             if m["sender_epoch"] is not None or m["target_epoch"] is not None:
                 item.update(protocol=SERVICE_FENCE_PROTOCOL, recipient_epoch=m["target_epoch"])
                 item["sender"]["epoch"] = m["sender_epoch"]

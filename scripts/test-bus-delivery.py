@@ -7,6 +7,11 @@ exactly once, every bridge call and hub operation is accounted for, and the
 cadence it reports is the loop's (one device poll per iteration, at most one
 lease per service target). Isolated temporary state only; no network.
 """
+# This suite speaks the protocol by hand and predates agent signatures: its
+# hubs accept unsigned messages, as an existing bus does until its owner
+# raises the mode. Signing itself is covered by test-bus-signing*.py.
+import os as _os
+_os.environ.setdefault("BUS_SIGNING_DEFAULT", "off")
 import importlib.util
 import json
 from pathlib import Path
