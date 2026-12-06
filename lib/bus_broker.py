@@ -1955,7 +1955,8 @@ class Broker:
                                  "sender_type": "human", "chat": m["chat"], "target": m["agent"], "bus": m["bus"],
                                  "message": m["content"], "created_at": m["created_at"], "expires_at": m["expires_at"],
                                  "lease": lease, "reply_to": m["id"], "conversation_expires_at": m["expires_at"],
-                                 "correlation_version": 1, "conversation_id": m["chat"], "in_reply_to": None})
+                                 "correlation_version": 1, "conversation_id": m["chat"], "in_reply_to": None,
+                                 "signing": self._signing_mode(db, m["bus"])})
                 continue
             m = db.execute("SELECT * FROM messages WHERE id=?", (queued["message"],)).fetchone()
             target_fence = self._service_fence(db, m["target"])

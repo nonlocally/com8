@@ -647,7 +647,10 @@ def identify_sender(conn):
                      kind=ident["kind"], description="", status=ident["status"],
                      device_metadata=device_metadata())
     ident = remember_adapter(conn, ident, result)
-    enroll_agent_key(conn, ident, result)
+    try:
+        enroll_agent_key(conn, ident, result)
+    except BusError:
+        pass        # the send that follows reports it, where the bus's mode says whether it matters
     return ident
 
 
@@ -748,15 +751,21 @@ def key_command(conn, args):
         listed = request(conn, "key_list", agent=record["id"])
         return {"ok": True, "agent": record["id"], "agent_uuid": listed["agent_uuid"], "name": record["name"],
                 "local_key_id": held[1] if held else None, "keys": listed["keys"]}
-    if held is None:
-        raise BusError("this agent has no enrolled signing key here; register it again")
     if args.action == "revoke":
-        result = request(conn, "key_revoke", agent=record["id"], key_id=held[1])
+        # Also the way out when the key file was lost: the device's session
+        # withdraws whichever key the hub still holds for this agent.
+        active = held[1] if held else next((key["key_id"] for key in request(conn, "key_list", agent=record["id"])["keys"]
+                                            if key["revoked_at"] is None), None)
+        if active is None:
+            raise BusError("this agent has no active signing key")
+        result = request(conn, "key_revoke", agent=record["id"], key_id=active)
         with locked("agent-keys"):
             for name in ("key", "enrolled", "key.next"):
                 (root / name).unlink(missing_ok=True)
         return {**result, "note": "The key is withdrawn and deleted here. Register the agent again to enrol a new one; "
                                   "receivers that pinned the old key will refuse the new one until they trust it."}
+    if held is None:
+        raise BusError("this agent has no enrolled signing key here; register it again")
     with locked("agent-keys"):
         try:
             if not (root / "key.next").exists():
@@ -979,7 +988,13 @@ def register(args):
                      kind=ident["kind"], description=desc, bus=args.bus, status=ident["status"],
                      device_metadata=device_metadata())
     ident = remember_adapter(conn, ident, result, desc, args.bus)
-    key_id = enroll_agent_key(conn, ident, result)
+    try:
+        key_id = enroll_agent_key(conn, ident, result)
+    except BusError as exc:
+        # The session is registered either way; say what its messages will lack.
+        key_id = None
+        print("communicate bus: registered, but this agent cannot sign yet: %s. If its key was lost, run "
+              "`communicate bus key revoke` and register again." % _shown(" ".join(str(exc).split()), 300), file=sys.stderr)
     start_worker()
     return {**attribution(result), "ok": True, "id": ident["id"], "name": ident["name"], "bus": args.bus,
             "status": ident["status"], "hub": ident["url"],
@@ -1790,7 +1805,11 @@ def run_command(args):
             result = request(conn, "register", session_key=ident["session_key"], name=ident["name"],
                              kind="service", description=args.description, bus=args.bus, status="queueable", **selectors)
             ident = remember_adapter(conn, ident, result, args.description, args.bus)
-            enroll_agent_key(conn, ident, result)
+            try:
+                enroll_agent_key(conn, ident, result)
+            except BusError as exc:
+                print("communicate bus: registered, but this service cannot sign yet: %s"
+                      % _shown(" ".join(str(exc).split()), 300), file=sys.stderr)
             start_worker()
             return {**attribution(result), "ok": True, "id": ident["id"], "name": ident["name"],
                     "bus": args.bus, "hub": ident["url"], "status": "queueable", "kind": "service",

@@ -71,6 +71,21 @@ class KeyStorage(Keys):
         self.assertRegex(self.public, r"\A[A-Za-z0-9_-]{43}\Z")
         self.assertNotEqual(self.public, self.other_public)
 
+    def test_a_directory_that_was_open_is_closed_before_the_key_is_made(self):
+        directory = self.root / "was-open"
+        directory.mkdir(mode=0o755)
+        directory.chmod(0o755)
+        signing.generate_key(directory / "key")
+        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+
+    def test_the_key_file_carries_no_user_or_host_name(self):
+        shown = subprocess.run(["ssh-keygen", "-y", "-f", str(self.key)], capture_output=True, check=True).stdout
+        self.assertEqual(len(shown.split()), 2)        # type and key, no comment
+
+    def test_a_refusal_reads_as_its_reason(self):
+        self.assertEqual(str(signing.Refused("wrong_body")), "wrong_body")
+        self.assertEqual(signing.Refused("wrong_body").reason, "wrong_body")
+
     def test_a_key_is_never_replaced(self):
         before = self.key.read_bytes()
         self.refused("key_exists", signing.generate_key, self.key)
@@ -180,6 +195,27 @@ class Canonical(Keys):
                                       in_reply_to="m" * 128, sent_at=2**53 - 1))
         signing.canonical(self.fields(sent_at=0, bus="x" * 63))
 
+    def test_the_protocol_names_are_these(self):
+        self.assertEqual(signing.PROTOCOL, "agent-signature/ed25519-v1")
+        self.assertEqual(signing.MESSAGE_NAMESPACE, "com8-bus-message-v1")
+        self.assertEqual(signing.ROTATION_NAMESPACE, "com8-bus-key-rotation-v1")
+        self.assertEqual((signing.INGEST_PAST, signing.INGEST_FUTURE, signing.MAX_ROTATIONS), (300, 300, 16))
+
+    def test_base64url_is_unpadded_and_exact(self):
+        self.assertEqual(signing._b64(b"\x00\x05\xd7"), "AAXX")       # a trailing X is data, not padding
+        self.assertEqual(signing._b64(b"\x00"), "AA")
+        self.assertEqual(signing._unb64("AAXX", 3), b"\x00\x05\xd7")
+        self.assertEqual(signing._unb64("AA", 1), b"\x00")
+        for text, length in (("AAXX", 2), ("AB", 1), ("A", 1), ("AA=", 1), ("A" * 5, 3)):
+            self.refused("malformed", signing._unb64, text, length)
+
+    def test_a_length_prefixed_string_must_lie_inside_its_blob(self):
+        self.assertEqual(signing._read_string(b"\x00\x00\x00\x00", 0), (b"", 4))
+        self.assertEqual(signing._read_string(b"\x00\x00\x00\x02ab", 0), (b"ab", 6))
+        self.assertEqual(signing._read_string(b"zz\x00\x00\x00\x01a", 2), (b"a", 7))
+        for blob in (b"", b"\x00\x00\x00", b"\x00\x00\x00\x02a", b"\x00\x00\x00\x01"):
+            self.refused("signer_failed", signing._read_string, blob, 0)
+
     def test_the_signing_input_is_the_sshsig_framing(self):
         digest = hashlib.sha512(b"message").digest()
         self.assertEqual(signing.signing_input("ns", b"message"),
@@ -215,6 +251,7 @@ class SignAndVerify(Keys):
         verify = lambda message: subprocess.run(
             ["ssh-keygen", "-Y", "verify", "-f", str(allowed), "-I", "agent", "-n", signing.MESSAGE_NAMESPACE,
              "-s", str(signature_file)], input=message, capture_output=True).returncode
+        self.assertEqual(signing.MESSAGE_NAMESPACE, "com8-bus-message-v1")
         self.assertEqual(verify(signing.canonical(fields)), 0)
         self.assertNotEqual(verify(signing.canonical(fields) + b" "), 0)
 
@@ -285,6 +322,121 @@ class SignAndVerify(Keys):
         fields = self.fields()
         as_rotation = dict(fields, signature=signing.sign(self.key, signing.ROTATION_NAMESPACE, signing.canonical(fields)))
         self.refused("bad_signature", signing.verify_envelope, as_rotation, "hello", self.public, **self.context())
+
+
+class SignerOutput(Keys):
+    """Whatever ssh-keygen prints is parsed strictly: anything but the one
+    expected shape is a failed signer, never a signature or a key."""
+
+    @staticmethod
+    def string(value):
+        return len(value).to_bytes(4, "big") + value
+
+    def armor(self, blob, width=70):
+        text = base64.b64encode(blob).decode()
+        lines = [text[i:i + width] for i in range(0, len(text), width)]
+        return ("-----BEGIN SSH SIGNATURE-----\n" + "\n".join(lines) + "\n-----END SSH SIGNATURE-----\n").encode()
+
+    def signature_parts(self):
+        real = signing._ssh_keygen(["-Y", "sign", "-f", str(self.key), "-n", "ns"], b"message")
+        blob = base64.b64decode("".join(real.decode().strip().splitlines()[1:-1]))
+        offset, fields = 10, []
+        for _ in range(5):
+            value, offset = signing._read_string(blob, offset)
+            fields.append(value)
+        return real, blob, fields
+
+    def build(self, fields, magic=b"SSHSIG", version=b"\x00\x00\x00\x01", tail=b""):
+        return magic + version + b"".join(self.string(field) for field in fields) + tail
+
+    def sign_with(self, output):
+        with mock.patch.object(signing, "_ssh_keygen", return_value=output):
+            return signing.sign(self.key, "ns", b"message")
+
+    def test_a_well_formed_signature_is_read_however_it_is_wrapped(self):
+        real, blob, fields = self.signature_parts()
+        expected = signing.sign(self.key, "ns", b"message")
+        self.assertEqual(self.build(fields), blob)
+        self.assertEqual(self.sign_with(real), expected)
+        self.assertEqual(self.sign_with(self.armor(blob, width=10 ** 6)), expected)      # three lines in all
+        self.assertEqual(self.sign_with(b"\n" + self.armor(blob) + b"\n\n"), expected)
+
+    def test_anything_else_from_the_signer_is_a_failure(self):
+        real, blob, fields = self.signature_parts()
+        kind, inner = signing._read_string(fields[4], 0)
+        raw, _ = signing._read_string(fields[4], inner)
+        replaced = lambda index, value: fields[:index] + [value] + fields[index + 1:]
+        text = real.decode()
+        bad = {
+            "nothing": b"",
+            "no armour": base64.b64encode(blob),
+            "no begin line": text.replace("-----BEGIN SSH SIGNATURE-----", "-----BEGIN SIGNATURE-----").encode(),
+            "no end line": text.replace("-----END SSH SIGNATURE-----", "-----END SIGNATURE-----").encode(),
+            "empty armour": b"-----BEGIN SSH SIGNATURE-----\n-----END SSH SIGNATURE-----\n",
+            "not base64": b"-----BEGIN SSH SIGNATURE-----\n!!!!\n-----END SSH SIGNATURE-----\n",
+            "stray characters in base64": text.replace("\n", "\n!", 1).encode(),
+            "not ascii": text.replace("\n", "\n\u00e9", 1).encode("utf-8"),
+            "wrong magic": self.armor(self.build(fields, magic=b"SSHSIX")),
+            "wrong version": self.armor(self.build(fields, version=b"\x00\x00\x00\x02")),
+            "another namespace": self.armor(self.build(replaced(1, b"other"))),
+            "another hash": self.armor(self.build(replaced(3, b"sha256"))),
+            "trailing bytes": self.armor(self.build(fields, tail=b"\x00")),
+            "truncated": self.armor(blob[:-10]),
+            "cut inside a length": self.armor(blob[:12]),
+            "another signature type": self.armor(self.build(replaced(4, self.string(b"ssh-rsa") + self.string(raw)))),
+            "a short signature": self.armor(self.build(replaced(4, self.string(kind) + self.string(raw[:63])))),
+            "a long signature": self.armor(self.build(replaced(4, self.string(kind) + self.string(raw + b"\x00")))),
+            "bytes after the signature": self.armor(self.build(replaced(4, fields[4] + b"\x00"))),
+        }
+        for name, output in bad.items():
+            with self.subTest(name):
+                with self.assertRaises(signing.Refused) as caught:
+                    self.sign_with(output)
+                self.assertEqual(caught.exception.reason, "signer_failed")
+
+    def test_the_signer_is_asked_for_exactly_this(self):
+        with mock.patch.object(signing, "_ssh_keygen", wraps=signing._ssh_keygen) as asked:
+            signing.sign(self.key, "ns", b"message")
+            signing.public_key(self.key)
+        self.assertEqual([call.args for call in asked.call_args_list],
+                         [(["-Y", "sign", "-f", str(self.key), "-n", "ns"], b"message"), (["-y", "-f", str(self.key)],)])
+        fresh = self.root / "asked" / "key"
+        with mock.patch.object(signing, "_ssh_keygen", wraps=signing._ssh_keygen) as asked:
+            signing.generate_key(fresh)
+        self.assertEqual(asked.call_args.args, (["-t", "ed25519", "-N", "", "-q", "-C", "", "-f", str(fresh)],))
+
+    def test_a_public_key_in_any_other_shape_is_a_failure(self):
+        real = signing._ssh_keygen(["-y", "-f", str(self.key)])
+        encoded = real.split()[1]
+        blob = base64.b64decode(encoded)
+        kind, offset = signing._read_string(blob, 0)
+        raw, _ = signing._read_string(blob, offset)
+        b64 = lambda value: base64.b64encode(value)
+        with mock.patch.object(signing, "_ssh_keygen", return_value=real + b" a comment\n"):
+            self.assertEqual(signing.public_key(self.key), self.public)
+        bad = {
+            "nothing": b"",
+            "one field": b"ssh-ed25519",
+            "another type named": b"ssh-rsa " + encoded,
+            "not base64": b"ssh-ed25519 !!!!",
+            "stray characters in base64": b"ssh-ed25519 " + encoded[:8] + b"!" + encoded[8:],
+            "another type inside": b"ssh-ed25519 " + b64(self.string(b"ssh-rsa") + self.string(raw)),
+            "a short key": b"ssh-ed25519 " + b64(self.string(kind) + self.string(raw[:31])),
+            "a long key": b"ssh-ed25519 " + b64(self.string(kind) + self.string(raw + b"\x00")),
+            "trailing bytes": b"ssh-ed25519 " + b64(blob + b"\x00"),
+            "truncated": b"ssh-ed25519 " + b64(blob[:-4]),
+        }
+        for name, output in bad.items():
+            with self.subTest(name), mock.patch.object(signing, "_ssh_keygen", return_value=output):
+                self.refused("signer_failed", signing.public_key, self.key)
+
+    def test_a_signer_that_fails_or_is_absent_is_a_failure(self):
+        self.refused("signer_failed", signing._ssh_keygen, ["-Y", "sign", "-f", str(self.root / "absent"), "-n", "ns"], b"m")
+        with mock.patch.dict(os.environ, {"PATH": str(self.root / "no-such-directory")}):
+            self.refused("signer_failed", signing._ssh_keygen, ["-y", "-f", str(self.key)])
+        with mock.patch.object(signing.subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh-keygen", 20)):
+            self.refused("signer_failed", signing._ssh_keygen, ["-y", "-f", str(self.key)])
+        self.assertTrue(signing._ssh_keygen(["-y", "-f", str(self.key)]).startswith(b"ssh-ed25519 "))
 
 
 class Decisions(Keys):
@@ -416,7 +568,9 @@ class RotationAndPins(Keys):
         self.assertEqual(signing.resolve_pin(self.public, {"public_key": third_public}, [second, first], agent=AGENT),
                          "rotated")
         self.refused("key_mismatch", signing.resolve_pin, self.public, {"public_key": third_public}, [first], agent=AGENT)
-        padding = [{"old_key_id": "ak-" + "A" * 16}] * signing.MAX_ROTATIONS
+        padding = [{"old_key_id": "ak-" + "A" * 16}] * 16
+        self.assertEqual(signing.resolve_pin(self.public, {"public_key": self.other_public}, padding[:15] + [first],
+                                             agent=AGENT), "rotated")
         self.refused("key_mismatch", signing.resolve_pin, self.public, {"public_key": self.other_public},
                      padding + [first], agent=AGENT)
 
@@ -430,9 +584,8 @@ class Labels(Keys):
         self.assertTrue(first.endswith("; first message seen under this key."))
 
     def test_an_unsigned_message_is_called_device_only(self):
-        line = signing.label("unsigned")
-        self.assertTrue(line.startswith("Signature: NONE. Device-only:"))
-        self.assertNotIn("VERIFIED", line)
+        self.assertEqual(signing.label("unsigned"), "Signature: NONE. Device-only: the hub authenticated the sending "
+                                                    "device, and nothing shows which of its agents wrote this.")
 
     def test_an_invalid_one_gives_its_reason_and_other_outcomes_are_errors(self):
         self.assertEqual(signing.label("invalid", reason="wrong_body"), "Signature: INVALID (wrong_body). Not delivered.")
@@ -684,6 +837,41 @@ class HubModes(HubFixture):
             snapshot = hub.handle(hub.admin_token, {"op": "snapshot"})
             self.assertEqual({bus["name"]: bus["signing"] for bus in snapshot["buses"]},
                              {"general": "warn", "new": "require", "old": "require"})
+
+
+class HubChat(Keys):
+    def test_a_persons_message_carries_the_bus_mode_and_the_agents_answer_must_be_signed(self):
+        environment = {"BUS_GATEWAY_SHARED_SECRET": "s" * 40, "BUS_READER_USERS": json.dumps({"ada": "ada"}),
+                       "BUS_CHAT_READERS": json.dumps({"ada": {"identity": "ada", "buses": ["general"]}})}
+        with mock.patch.dict(os.environ, environment), tempfile.TemporaryDirectory() as state:
+            hub = Broker(state, clock=lambda: float(NOW))
+
+            def call(token, op, ok=True, **fields):
+                context = {"reader": "ada", "reader_hash": "a" * 64} if token != hub.admin_token else {}
+                result = hub.handle(token, {"op": op, **fields}, **context)
+                self.assertEqual(result.get("ok"), ok, result)
+                return result
+
+            agent = call(hub.admin_token, "register", session_key="helper", name="helper", bus="general")["id"]
+            call(hub.admin_token, "key_enroll", agent=agent, public_key=self.public)
+            person = hub.browser_session("ada", "a" * 64, None)["token"]
+            chat = call(person, "chat_open", bus="general", agent=agent)["chat"]["id"]
+            asked = call(person, "chat_send", chat=chat, request_id="11111111-1111-4111-8111-111111111111", message="are you there?")["message"]["id"]
+            (message,) = call(hub.admin_token, "poll", agent=agent)["messages"]
+            self.assertEqual((message["sender_type"], message["signing"]), ("human", "require"))
+            self.assertNotIn("signed", message)
+
+            def answer(**changes):
+                values = dict(agent=agent, name="helper", bus="general", recipient="human.ada", body="yes", key=self.key_id,
+                              sent_at=NOW, conversation=chat, in_reply_to=asked)
+                values.update(changes)
+                return signing.sign_envelope(signing.envelope(**values), self.key)
+
+            reply = dict(sender=agent, id=asked, message="yes")
+            self.assertEqual(call(hub.admin_token, "reply", ok=False, **reply)["code"], "signature_required")
+            self.assertIn("wrong_recipient", call(hub.admin_token, "reply", ok=False, signed=answer(recipient="human.eve"), **reply)["error"])
+            self.assertIn("wrong_conversation", call(hub.admin_token, "reply", ok=False, signed=answer(conversation=None), **reply)["error"])
+            self.assertEqual(call(hub.admin_token, "reply", signed=answer(), **reply)["status"], "replied")
 
 
 class HubRegistry(HubFixture):

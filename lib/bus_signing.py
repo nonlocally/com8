@@ -74,8 +74,7 @@ class Refused(Exception):
     """
 
     def __init__(self, reason):
-        super().__init__(reason)
-        self.reason = reason
+        self.reason = reason            # also str(self): BaseException keeps the argument
 
 
 def _b64(raw):
@@ -83,7 +82,10 @@ def _b64(raw):
 
 
 def _unb64(text, length):
-    raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    try:
+        raw = base64.urlsafe_b64decode(text + "==")       # padding beyond what is needed is ignored
+    except ValueError:
+        raise Refused("malformed") from None
     if len(raw) != length or _b64(raw) != text:
         raise Refused("malformed")
     return raw
@@ -186,10 +188,8 @@ def signing_input(namespace, message):
 
 def _read_string(blob, offset):
     end = offset + 4
-    if end > len(blob):
-        raise Refused("signer_failed")
     length = int.from_bytes(blob[offset:end], "big")
-    if end + length > len(blob):
+    if end + length > len(blob):        # also a prefix cut short: then end alone is past the blob
         raise Refused("signer_failed")
     return blob[end:end + length], end + length
 
@@ -222,12 +222,12 @@ def generate_key(key_file):
     earlier one of this agent's, and is kept.
     """
     directory = os.path.dirname(str(key_file))
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    os.chmod(directory, 0o700)
+    os.makedirs(directory, exist_ok=True)
+    os.chmod(directory, 0o700)          # before the key exists, whatever the directory was
     if os.path.lexists(key_file):
         raise Refused("key_exists")
+    # ssh-keygen writes the private key 0600; every later use checks that it still is.
     _ssh_keygen(["-t", "ed25519", "-N", "", "-q", "-C", "", "-f", str(key_file)])
-    os.chmod(key_file, 0o600)
 
 
 def public_key(key_file):
@@ -252,7 +252,7 @@ def public_key(key_file):
 
 def sign(key_file, namespace, message):
     """Ed25519 over signing_input(namespace, message): 86 characters of base64url."""
-    armored = _ssh_keygen(["-Y", "sign", "-q", "-f", _private_key(key_file), "-n", namespace], message)
+    armored = _ssh_keygen(["-Y", "sign", "-f", _private_key(key_file), "-n", namespace], message)
     lines = armored.decode("ascii", "replace").strip().splitlines()
     if len(lines) < 3 or lines[0] != "-----BEGIN SSH SIGNATURE-----" or lines[-1] != "-----END SSH SIGNATURE-----":
         raise Refused("signer_failed")
@@ -472,10 +472,8 @@ def resolve_pin(pinned, record, rotations, *, agent):
     for _ in range(len(links)):
         step = next((link for link in links if type(link) is dict
                      and link.get("old_key_id") == key_id(_load(current))), None)
-        if step is None:
-            break
         try:
-            current = verify_rotation(step, current, agent=agent)["new_public_key"]
+            current = verify_rotation(step, current, agent=agent)["new_public_key"]     # refuses a missing step too
         except Refused:
             break
         if current == presented:

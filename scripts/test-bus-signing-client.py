@@ -145,6 +145,29 @@ class Registration(ClientFixture):
             self.assertNotEqual(bus.agent_key_dir(URL, self.record("alice")["id"]),
                                 bus.agent_key_dir(URL, self.record("alice", "worker")["id"]))
 
+    def test_a_lost_key_does_not_block_registration_and_is_cleared_by_revoking(self):
+        first = self.register("alice")["signing"]["key_id"]
+        alice = self.record("alice")
+        with self.on("alice"):
+            for name in ("key", "enrolled"):
+                (bus.agent_key_dir(URL, alice["id"]) / name).unlink()
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            again = self.register("alice")
+        self.assertNotIn("signing", again)
+        self.assertEqual(again["id"], alice["id"])
+        self.assertIn("cannot sign yet", errors.getvalue())
+        self.assertIn("key revoke", errors.getvalue())
+        with self.on("alice"):
+            self.assertIsNone(self.run_bus("key", "show")["local_key_id"])
+            with self.assertRaises(bus.BusError):
+                self.run_bus("key", "rotate")
+            self.assertEqual(self.run_bus("key", "revoke")["key_id"], first)
+            with self.assertRaises(bus.BusError):
+                self.run_bus("key", "revoke")           # nothing active is left to withdraw
+        fresh = self.register("alice")["signing"]["key_id"]
+        self.assertNotEqual(fresh, first)
+
     def test_the_registration_record_holds_no_key_material(self):
         self.register("alice")
         with self.on("alice"):
@@ -276,6 +299,37 @@ class SendAndReceive(ClientFixture):
         _, (envelope,) = self.fetch("bob")
         self.assertEqual(self.receive("bob", envelope, now=time.time() + 86400 + 400), (None, "stale"))
         self.assertIsNone(self.receive("bob", envelope, now=time.time() + 86000)[1])
+
+    def test_a_retry_of_one_request_id_sends_the_same_signed_bytes(self):
+        bob = self.record("bob")
+        alice = self.record("alice")
+        with self.on("alice"):
+            conn = bus.connection()
+            request = dict(sender=alice["id"], target=bob["id"], bus="general", message="once", request_id="r-1")
+            first = bus.sign_outbound(conn, "send", dict(request))
+            self.assertEqual(bus.sign_outbound(conn, "send", dict(request)), first)
+            # Another request id, or other content under the same id, is signed afresh.
+            self.assertNotEqual(bus.sign_outbound(conn, "send", dict(request, request_id="r-2"))["signed"]["nonce"],
+                                first["signed"]["nonce"])
+            changed = bus.sign_outbound(conn, "send", dict(request, message="twice"))
+            self.assertNotEqual(changed["signed"]["body_sha256"], first["signed"]["body_sha256"])
+            # Without a request id every send has a nonce of its own.
+            plain = dict(request)
+            del plain["request_id"]
+            self.assertNotEqual(bus.sign_outbound(conn, "send", dict(plain))["signed"]["nonce"],
+                                bus.sign_outbound(conn, "send", dict(plain))["signed"]["nonce"])
+            # Past half the hub's window the stored signature is not reused.
+            with mock.patch("bus.time.time", return_value=time.time() + 200):
+                later = bus.sign_outbound(conn, "send", dict(request, message="once"))
+            self.assertNotEqual(later["signed"]["nonce"], changed["signed"]["nonce"])
+
+    def test_a_reply_to_a_message_this_device_never_received_is_left_unsigned(self):
+        with self.on("bob"):
+            payload = {"sender": self.record("bob")["id"], "id": "m_" + "9" * 32, "message": "answer"}
+            self.assertEqual(bus.sign_outbound(bus.connection(), "reply", dict(payload)), payload)
+            # And a sender this device did not register is not signed for.
+            other = {"sender": "a_" + "9" * 32, "target": "a_" + "8" * 32, "message": "x"}
+            self.assertEqual(bus.sign_outbound(bus.connection(), "send", dict(other)), other)
 
     def test_an_ambiguous_or_unknown_name_is_refused_before_anything_is_signed(self):
         self.register("alice", "bob")       # a second agent called bob
