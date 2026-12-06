@@ -59,6 +59,8 @@ GROUPS = {"T": "transport", "E": "enrolment", "R": "registration", "M": "messagi
           "S": "service fences", "B": "browser and chat bridge", "X": "persistence and migration",
           "C": "client compatibility"}
 AGENT_ID = re.compile(r"a_[0-9a-f]{32}\Z")
+MESSAGE_ID = re.compile(r"m_[0-9a-f]{32}\Z")
+PRINCIPAL_ID = re.compile(r"p_[0-9a-f]{32}\Z")
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}\Z")
 
 
@@ -158,6 +160,14 @@ class Resp:
     def code(self):
         return self.json.get("code") if isinstance(self.json, dict) else None
 
+    def header(self, name):
+        """A response header by case-insensitive name, or None."""
+        wanted = name.lower()
+        for key, value in self.headers.items():
+            if key.lower() == wanted:
+                return value
+        return None
+
     def describe(self):
         return "HTTP %s %s" % (self.status, _short(self.json if self.json is not None else self.body))
 
@@ -244,6 +254,9 @@ class Ctx:
         self.options = options
         self.run_id = secrets.token_hex(3)
         self._counter = 0
+        roster = options.users or os.environ.get("BUS_CONFORMANCE_USERS", "")
+        self.users = [u.strip() for u in roster.split(",") if u.strip()]
+        self._next_user = 0
         self.violations = []
         self.notes = []
         self.seed = {}       # written by --seed-out checks
@@ -262,6 +275,31 @@ class Ctx:
         value = re.sub(r"[^a-z0-9._-]", "-", ("%s-%s-%d" % (prefix, self.run_id, self._counter)).lower())
         value = value.lstrip("._-") or "x"
         return value[:63]
+
+    def configured_users(self):
+        """Account handles the server accepts for invitations (--users), or [] when any valid handle works."""
+        return list(self.users)
+
+    def pick_user(self, index):
+        """The index-th configured account, or a handle unique to this run and index when none are configured."""
+        if self.users:
+            return self.users[index % len(self.users)]
+        return "user%d-%s" % (index, self.run_id)
+
+    def _fixture_user(self):
+        if self.users:
+            user = self.users[self._next_user % len(self.users)]
+            self._next_user += 1
+            return user
+        return self.unique("u")
+
+    def now(self):
+        """The server's notion of now when a clock hook is present, else local time."""
+        return self.clock.now() if self.clock is not None else time.time()
+
+    def gateway_headers(self, reader):
+        """Browser-reader headers for the gateway routes; replaced by the gateway configuration when present."""
+        raise Skip("no browser-reader configuration for gateway checks")
 
     # ---- transport
     def _headers(self, token=None, headers=None, content_type="application/json"):
@@ -386,10 +424,10 @@ class Ctx:
         return name
 
     def invite(self, bus="general", user=None, ttl=3600):
-        return self.admin("invite", bus=bus, user=user or self.unique("u"), ttl=ttl)
+        return self.admin("invite", bus=bus, user=user or self._fixture_user(), ttl=ttl)
 
     def device(self, bus="general", user=None, device=None, metadata=None):
-        user = user or self.unique("u")
+        user = user or self._fixture_user()
         invitation = self.invite(bus, user)
         fields = {"invite": invitation["invite"], "device": device or self.unique("dev")}
         if metadata is not None:
@@ -556,6 +594,8 @@ def main(argv=None):
     parser.add_argument("--clock-url", help="test clock hook: GET /now, POST /advance, POST /restart")
     parser.add_argument("--gateway-secret", help="gateway credential for browser and chat-bridge checks")
     parser.add_argument("--client-lib", help="a com8 lib/ directory whose client the C checks drive")
+    parser.add_argument("--users", default="", help="comma-separated account handles the server accepts for "
+                        "invitations, when it has a configured roster (or set BUS_CONFORMANCE_USERS)")
     parser.add_argument("--seed-out", help="X group: write a migration seed manifest to this path")
     parser.add_argument("--seed-in", help="X group: verify the server still honours this seed manifest")
     parser.add_argument("--strict", action="store_true", help="known defects count as ordinary checks")
