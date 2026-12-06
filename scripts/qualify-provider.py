@@ -471,6 +471,9 @@ def main():
         control = {"url": owner["url"], "token": device["token"]}
         sender = bus.request(control, "identify", session_key="fixture:" + uuid.uuid4().hex,
                              name="controller-fixture-not-a-model", kind="claude", status="offline")
+        # The controller is a hand-built sender with no agent key. `warn` admits
+        # its challenge unsigned and still verifies what the provider's client signs.
+        bus.request(owner, "signing_set", bus="general", mode="warn")
         nonce = uuid.uuid4().hex
         payload = "nonce=" + nonce + "\n" + "\n".join(f"{i:03d}|{uuid.uuid4().hex}|literal $HOME `id` --from \\\" '" for i in range(112))
         challenge = "Reply with the complete enclosed payload, preserving every byte.\nCOM8_PAYLOAD_BEGIN\n" + payload + "\nCOM8_PAYLOAD_END"

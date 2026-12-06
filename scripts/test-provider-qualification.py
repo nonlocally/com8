@@ -82,7 +82,13 @@ class ProofTests(unittest.TestCase):
                 return {"token": "fixture"}
             if operation == "identify":
                 return {"id": "sender"}
+            if operation == "signing_set":
+                # The controller has no agent key: its challenge needs a bus that admits one unsigned.
+                self_test.assertEqual((fields, connection.get("local")), ({"bus": "general", "mode": "warn"}, True))
+                state["mode"] = "warn"
+                return {"bus": "general", "signing": "warn"}
             if operation == "send":
+                self_test.assertEqual(state.get("mode"), "warn")
                 recipient = clients["initial"]
                 if not recipient.closed or not recipient.completed:
                     raise RuntimeError("live recipient would auto-dequeue before harness shutdown")
