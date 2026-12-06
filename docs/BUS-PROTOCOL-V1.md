@@ -58,7 +58,7 @@ in §12.
 | `heartbeat`, `retire` | owner of the agents | 9.3, 9.5 |
 | `send`, `reply` | owner of the sending agent | 10.3, 10.4 |
 | `poll_device`, `poll`, `ack` | owner of the receiving agents | 10.5, 10.6, 10.8 |
-| `receipt` | device that owns either end | 11.2 |
+| `receipt` | owner of either end | 11.2 |
 | `service_fence_status`, `service_fence_retire` | owner of the service agent | 12.5, 12.6 |
 | `snapshot` | any authenticated caller | 13.1 |
 | `members` | operator | 13.1 |
@@ -151,6 +151,9 @@ operation.
   (§3.3), exceeds 131072 bytes. **Reference:** it does.
 - **Reference:** on `/v1`, a member name that appears twice takes its last value. Clients never repeat a member, so a
   server MAY refuse such a body with 400. The gateway routes MUST refuse it (§14).
+- Clients never send the non-standard tokens `NaN`, `Infinity` and `-Infinity`, so a server MAY accept them, and
+  numbers beyond the range of a double, in a body. **Reference:** it does; a member that it reads as a number treats
+  them as any other invalid value, and `payload_hash` refuses them (§12.4).
 
 ### 3.3 What released clients send
 
@@ -194,7 +197,8 @@ front of it.
 | Sends `Accept-Encoding: identity` and `Connection: close`, and does not decompress. | MUST NOT compress a response unless the request offered that encoding, and MUST NOT require keep-alive. **Reference:** answers in HTTP/1.0 and closes the connection. |
 | Uses one unversioned endpoint. | MUST serve the union contract of every released client (§19). |
 
-**Reference deviation:** the reference broker does not yet hold every `poll_device` and `snapshot` response to this cap.
+**Reference deviation:** the reference broker does not yet hold every `poll_device`, `snapshot` and `members`
+response to this cap.
 
 A server MUST NOT send CORS headers that admit other origins. A response with a JSON body MUST have the media type
 `application/json` (**Reference:** `application/json; charset=utf-8`), and SHOULD carry `Cache-Control: no-store`.
@@ -267,6 +271,8 @@ Every error response to `POST /v1` and to the gateway routes MUST have a non-2xx
 - `error` is for people. A server SHOULD keep exactly the texts of §5.6, because deployed service clients recognise
   those refusals by their text; other wording MAY change. Apart from those texts, `code` and the status are the
   contract.
+- A request that the server cannot parse as HTTP/1.x is outside these rules. **Reference:** it gets the HTML error
+  page of Python's HTTP server.
 
 ### 5.2 Codes and statuses
 
@@ -286,7 +292,8 @@ Every error response to `POST /v1` and to the gateway routes MUST have a non-2xx
   the server itself failed.
 - A failure to prove ownership of an agent, a message, a receipt or a chat MUST be `not_found`, never `forbidden`, so
   that a caller cannot learn whether another principal's agent, message or chat exists. Event and invitation
-  operations are not covered: they answer 403 for a bus the caller does not manage (§7).
+  operations are not covered: they answer 403 for a bus the caller does not manage (§7). Nor is an operation that
+  a browser reader may not call at all, which is 403 whatever it names (§14.4).
 - A server MAY shed load by answering a connection with 503 and an empty body; clients treat it as transient. It is
   the only error on these routes without an error object, and no `code` has the status 503.
 - When a request has several faults, which one is reported is not part of the contract, apart from the precedence of
@@ -296,7 +303,8 @@ Every error response to `POST /v1` and to the gateway routes MUST have a non-2xx
 
 - Each request MUST be atomic: either every effect of the operation is applied and the server answers 200, or none is
   and it answers with an error. Integrations treat a 4xx error object as "nothing was done", and a timeout or a 5xx as
-  "it may have been done". Housekeeping that does not depend on the request MAY still take effect.
+  "it may have been done". Housekeeping that does not depend on the request MAY still take effect, and so MAY the
+  browser principal that `POST /_bus/chat` creates or refreshes for its reader (§14.6).
 - Requests MUST behave as if executed one at a time in some order. Where requests compete, exactly one wins: one
   redemption of a personal invitation, no more event admissions than `max_uses`, one lease per message, one record per
   idempotency key, one registration per quota slot. **Reference:** every request runs in one SQLite transaction under
@@ -580,7 +588,7 @@ limits](BROKER-REGISTRATION-LIMITS.md)).
 
 ## 9. Registration and liveness
 
-Checks: R01, R02, R03, R04, R05, R07, R08, R09, R10, R11, R12, R15, R16, R17, R19, R21, C27.
+Checks: R01, R02, R03, R04, R05, R07, R08, R09, R10, R11, R12, R15, R16, R17, R19, R21, R22, C27.
 
 ### 9.1 Registrations
 
@@ -596,7 +604,8 @@ Checks: R01, R02, R03, R04, R05, R07, R08, R09, R10, R11, R12, R15, R16, R17, R1
   reactivating a registration beyond a quota is 429 ("agent registration limit reached"). **Reference:** 128 active
   registrations per principal and 4096 in all, and 1024 retained registrations per principal and 32768 in all; an
   operator may raise these limits ([registration limits](BROKER-REGISTRATION-LIMITS.md)). `leave` frees no quota;
-  `retire` frees active quota.
+  `retire` frees active quota. **Reference deviation:** the reference broker does not yet refuse a configuration
+  that sets the per-principal active quota below 128.
 
 ### 9.2 `identify` and `register`
 
@@ -879,12 +888,13 @@ None of these proves that an agent read or answered a message ([Buses](BUSES.md#
 
 ### 11.2 `receipt`
 
-Reads a message's status. Callers: a device whose principal owns the sending or the receiving agent; for `hm_…` and
-`hr_…`, the owner of the chat's agent. Everyone else, the operator included, gets 404. Request: `id` (required,
-text(128)). Response: `id`, `status`, `detail`, `created_at`, `updated_at`, `expires_at` (null for `hr_…`),
-`correlation_version`, `conversation_id`, `in_reply_to`. Errors: TEXT; 404 ("unknown or unavailable message") when the
-message is unknown, past retention or not visible. It changes nothing but housekeeping; **Reference:** it first
-cancels deliveries no longer valid, so the status is current.
+Reads a message's status. Callers: the principal that owns the sending or the receiving agent, a device or the
+operator for the agents it registered itself (§1.2); for `hm_…` and `hr_…`, the owner of the chat's agent. Everyone
+else gets 404: the operator has no override. Request: `id` (required, text(128)). Response: `id`, `status`, `detail`,
+`created_at`, `updated_at`, `expires_at` (null for `hr_…`), `correlation_version`, `conversation_id`, `in_reply_to`.
+Errors: TEXT; 404 ("unknown or unavailable message") when the message is unknown, past retention or not visible. It
+changes nothing but housekeeping; **Reference:** it first cancels deliveries no longer valid, so the status is
+current.
 
 Retention: a message in a terminal state MUST remain readable for 7 days after its last update (`updated_at`); it MAY
 be deleted after that, and is then 404. A message still `accepted` or `leased` remains readable until it reaches a
@@ -905,8 +915,9 @@ adapters](SERVICE-ADAPTERS.md), [Buses](BUSES.md#explicit-service-generation-fen
   registration's generation: an epoch, a state (`active` or `retired`) and a configuration hash.
 - A registration that has a fence MUST be retained as long as its fence. **Reference deviation:** the reference
   broker does not yet retain every fenced registration as long as its fence.
-- Every effect on a fenced registration MUST name its current epoch. Requests with a stale epoch are refused or
-  skipped, never applied.
+- Every request that acts on a fenced registration through an operation of §12.2 MUST name its current epoch.
+  Requests with a stale epoch are refused or skipped, never applied. `revoke`, `member_remove` and `event_remove`,
+  which withdraw access, name no epoch.
 
 ### 12.2 Epoch selectors
 
@@ -926,8 +937,8 @@ adapters](SERVICE-ADAPTERS.md), [Buses](BUSES.md#explicit-service-generation-fen
 - For agents without a fence, `poll`, `ack`, `leave`, `send` and `reply` ignore their selectors; the selectors of
   `heartbeat` and `poll_device` are still type-checked.
 - Messages record the generation of each fenced participant. A queued message whose fenced recipient has since changed
-  generation is cancelled ("service epoch changed") instead of offered, and a conversation ends when a fenced
-  participant's generation changes.
+  generation is cancelled instead of offered (§10.2), and a conversation ends when a fenced participant's generation
+  changes.
 
 ### 12.3 Idempotent service requests
 
@@ -1052,7 +1063,7 @@ so clients do not send `device_metadata` with it.
 
 ## 13. Snapshot
 
-Checks: C01, C02, C03, C04, C05.
+Checks: C01, C02, C03, C04, C05, C08.
 
 ### 13.1 `snapshot`
 
@@ -1109,7 +1120,7 @@ of that account's devices, and for the operator and administrator readers; a ser
 
 ## 14. Browser and chat bridge
 
-Checks: B01, B02, B03, B04, B05, B06, B07, B08, B09, B10, B11, B12, B13, B14, B15, B16, B17, B18, B19, B20, B21, B22, B23, B24, B25, B26, B27, B28, B29, B30, B31, B32, B33, B34, B35, B36, B37, B38, B39.
+Checks: B01, B02, B03, B04, B05, B06, B07, B08, B09, B10, B11, B12, B13, B14, B15, B16, B17, B18, B19, B20, B21, B22, B23, B24, B25, B26, B27, B28, B29, B30, B31, B32, B33, B34, B35, B36, B37, B38, B39, B40, B41, B42.
 
 ### 14.1 Gateway mode
 
@@ -1186,7 +1197,11 @@ The gateway's route for the chat bridge, through which a chat front end that the
 chat operations. It MUST refuse a request with an `Authorization` or `Cookie` header (403 "chat bridge requires
 gateway-only credentials"), requires reader context (401 without it), and refuses a body that is not an object, or
 whose `op` is not a chat operation, with 403 ("chat bridge accepts only chat operations"). The server runs the
-operation as the reader's browser principal, creating or refreshing that principal as `GET /_bus/session` would.
+operation as the reader's browser principal, creating or refreshing that principal as `GET /_bus/session` would; it
+does so before the operation runs, so a refused operation leaves that principal in place (§5.3).
+
+**Reference deviation:** the reference broker does not yet refuse every malformed chat-bridge request as this section
+requires.
 
 ### 14.7 Chat operations
 
@@ -1222,6 +1237,8 @@ with liveness applied), `created_at`, `updated_at`, `unread` (assistant messages
   replays work as in §10.4.
 - A change of chat access closes the affected human messages ("chat access changed") for good. Human messages create
   no graph edges.
+- Once a human message has closed, a repeated `ack` of it MAY be refused with 409 instead of the 200 of §10.8.
+  **Reference:** it is.
 
 ### 14.9 Dashboard link
 
@@ -1241,7 +1258,7 @@ refuses as shown when it does not. A limit on what a response carries is a bound
 
 | Limit | Value | Kind | Beyond it |
 |---|---|---|---|
-| request body | 131072 bytes | contract | 413 `too_large` or 400 when refused (§3.2) |
+| request body | 131072 bytes, both as sent and re-encoded as released clients encode the request (§3.2) | contract | 413 `too_large` or 400 when refused (§3.2) |
 | response body | 2 MiB (2,097,152 bytes) | contract | MUST NOT be exceeded |
 | error body | 64 KiB (65,536 bytes) | contract | MUST NOT be exceeded |
 | message | 32768 UTF-8 bytes, in a request that also fits §3.2 | contract | MUST be refused: 400 `invalid_request` (MSG) |
@@ -1492,8 +1509,9 @@ kill "$WRAPPER"
 
 `scripts/test-bus-conformance.py` runs the suite in these ways: twice against one broker and once more without the
 clock hook; once in gateway mode, with `--gateway-required-everywhere`; through a migration cycle of one seeding run
-and two verification runs (§20.6); and once against a server that answers 200 `{"ok": true}` to everything, which
-must be RED without any ERROR.
+and two verification runs (§20.6); once against a server that answers 200 `{"ok": true}` to everything, which must be
+RED without any ERROR; and against small fake servers and clock hooks that each pin one of the suite's own rules: the
+response invariants of §20.4, `--strict`, and the not-applicable checks of §20.5.
 
 ### 20.2 Against any server
 
@@ -1506,7 +1524,9 @@ Without `--clock-url`, the checks that need the clock or a restart are skipped. 
 last, after every check that does not. Passing the suite is necessary for conformance, not sufficient: a conforming
 server reports GREEN with `--strict` and `--clock-url`, with `--client-lib` for each released client (0.6.0, 0.6.1,
 0.7.0 and 0.7.1), and, if it offers gateway mode, with `--gateway-secret` and its reader configuration (§20.6), adding
-`--gateway-required-everywhere` when it requires the credential on every route (§14.1).
+`--gateway-required-everywhere` when it requires the credential on every route (§14.1). Its clock hook supports
+`/restart`, or a migration to it is verified with `--seed-in`, so that the JSON report shows `claim_complete` true
+(§20.5).
 
 ### 20.3 Options
 
@@ -1538,7 +1558,7 @@ server reports GREEN with `--strict` and `--clock-url`, with `--client-lib` for 
 | PASS | the server met the requirement |
 | FAIL | the server violated it |
 | ERROR | the check itself broke, or the server stopped answering or sent something the check could not read |
-| SKIP | a hook or configuration the check needs is absent; the detail names the option that provides it |
+| SKIP | a hook or configuration the check needs is absent, and the detail names the option that provides it; or a capability the run configured turned out to be absent, which makes the check not applicable (§20.5) |
 | XFAIL, XPASS | a check marked as a known defect failed, or passed, without `--strict`; an error stays ERROR |
 
 A refusal whose text differs from §5.6 is reported as a NOTE: printed, and listed under `notes` in the JSON report.
@@ -1560,8 +1580,12 @@ a fresh server").
 A check can be registered with `known_defect=` naming an implementation known to fail it. Without `--strict` it
 reports XFAIL or XPASS and cannot make the run RED; with `--strict` it is an ordinary check, and a claim of
 conformance uses `--strict`. With `--strict`, a check that SKIPs at run time although every need it declares is met
-also FAILs. `--extra FILE` loads a Python module and calls its `register(conformance)` with the suite module, so that
-it can add checks with the built-in API: the `check(id, title, needs=…, known_defect=…, spec=…)` decorator; the `Ctx`
+also FAILs, unless a capability the run configured turned out to be absent: a clock hook that answers `/restart` with
+404 (§18.1), or a client release without the feature. Such a check is *not applicable*: it SKIPs even with
+`--strict`, and so do the later checks that need the same capability.
+
+`--extra FILE` loads a Python module and calls its `register(conformance)` with the suite module, so that it can add
+checks with the built-in API: the `check(id, title, needs=…, known_defect=…, spec=…)` decorator; the `Ctx`
 fixtures (`ctx.device()`, `ctx.agent()`, `ctx.identify()`, `ctx.send()`, `ctx.poll()`, `ctx.ack()`, `ctx.receipt()`,
 `ctx.clock`, `ctx.now()`, `ctx.restart()`, `ctx.configured_users()`, `ctx.pick_user()`, `ctx.gateway_headers()`); the
 request helpers (`ctx.call()`, `ctx.ok()`, `ctx.err(token, op, code, http_status=…, phrase=…)`, `ctx.raw()`,
@@ -1569,9 +1593,16 @@ request helpers (`ctx.call()`, `ctx.ok()`, `ctx.err(token, op, code, http_status
 and `Skip`. A check's `spec=` names the section of this document that it pins, and each section's "Checks:" line lists
 the checks that name it.
 
-`--json PATH` writes an object with `suite_version`, `url`, `started`, `finished`, `strict`, `clock`, `gateway`,
-`chat`, `counts` (status to number), `green`, `notes` (§20.4) and `results`. Each result has `id`, `group`, `title`,
-`status`, `detail`, `ms`, `known_defect`, `spec` and `requirement`, the check's one-sentence requirement.
+`--json PATH` writes an object with `suite_version`, `url`, `started`, `finished`, `strict`, `strict_wording`,
+`clock`, `gateway`, `gateway_everywhere`, `chat`, `seed_in` (true for a `--seed-in` run), `counts` (status to number),
+`green`, `not_applicable`, `claim_complete`, `notes` (§20.4) and `results`.
+
+- `not_applicable` lists the ids of the checks that were not applicable, in the order they ran.
+- `claim_complete` is false when a persistence check (S28, X01 to X17) was not applicable and the run was not a
+  `--seed-in` run: such a run has shown nothing about persistence and cannot support a claim of conformance. It
+  covers only that; `strict`, `clock` and `gateway` show the other conditions of §20.2.
+- Each result has `id`, `group`, `title`, `status`, `detail`, `ms`, `known_defect`, `spec`, `requirement` (the
+  check's one-sentence requirement) and `notes` (its NOTEs).
 
 ### 20.6 Readers, accounts and migration
 
@@ -1604,20 +1635,22 @@ a restart declare `needs=("clock",)` or `needs=("restart",)` and use §18.
 |---|---|---|---|
 | T | 21: T01 to T21 | transport: framing, authentication, errors | §3, §4, §5, §15 |
 | E | 28: E01 to E28 | enrolment and invitations | §4, §7, §8, §15, §16 |
-| R | 21: R01 to R21 | registration and liveness | §8, §9, §10, §15 |
+| R | 22: R01 to R22 | registration, ownership and liveness | §8, §9, §10, §15 |
 | M | 29: M01 to M29 | messaging and receipts | §8, §10, §11, §15, §16 |
 | S | 31: S01 to S31 | service fences | §12 |
-| B | 39: B01 to B39 | browser and chat bridge | §14 |
+| B | 42: B01 to B42 | browser and chat bridge | §14 |
 | X | 27: X01 to X17, X20 to X29 | persistence and migration | §17 |
-| C | 25: C01 to C07, C10 to C13, C20 to C27, C30 to C35 | client compatibility: snapshot shape, released clients, deployed service clients, request members that newer clients add | §2, §3, §5, §8, §9, §10, §13, §16, §19 |
+| C | 26: C01 to C08, C10 to C13, C20 to C27, C30 to C35 | client compatibility: snapshot shape and privacy, released clients, deployed service clients, request members that newer clients add | §2, §3, §5, §8, §9, §10, §13, §16, §19 |
 
 ### 20.8 Known reference deviations
 
 The reference broker 0.7.1 does not yet meet these requirements, and where it differs this document governs:
 
-- the response cap of §3.4, for `poll_device` and `snapshot`;
+- the response cap of §3.4, for `poll_device`, `snapshot` and `members`;
+- refusing a configuration that sets the per-principal active quota below 128 (§9.1);
 - retaining a fenced registration as long as its fence (§12.1);
-- the §5.2 statuses of the refusals of `GET /_bus/session` (§14.3).
+- the §5.2 statuses of the refusals of `GET /_bus/session` (§14.3);
+- refusing every malformed chat-bridge request as §14.6 requires.
 
-The suite marks its check of the fenced registration as a known defect of the reference broker, so a claim of
-conformance, which uses `--strict` (§20.5), requires passing it.
+The suite marks its checks of the fenced registration (S29) and of the `GET /_bus/session` statuses (B42) as known
+defects of the reference broker, so a claim of conformance, which uses `--strict` (§20.5), requires passing them.
