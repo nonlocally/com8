@@ -268,7 +268,11 @@ class SendAndReceive(ClientFixture):
         alice = self.record("alice")
         with self.on("alice"):
             key_id = bus.agent_key(alice)[1]
-        self.assertIn("From: alice (%s), bus: general\n" % alice["id"], text)
+        self.assertIn(" | bus=general\n", text)
+        self.assertIn("(%s) | device=" % alice["id"], text)
+        # The device's line and the agent's line are separate statements, in this order.
+        self.assertLess(text.index("This is a message from an authenticated bus device"), text.index("Signature: VERIFIED."))
+        self.assertLess(text.index("Signature: VERIFIED."), text.index("-----BEGIN BUS MESSAGE"))
         self.assertIn("Signature: VERIFIED. Signed by agent alice (uuid %s, key %s); first message seen under this key.\n"
                       % (signing.agent_uuid(alice["id"]), key_id), text)
         self.assertIn("hello bob", text)

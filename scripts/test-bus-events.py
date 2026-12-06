@@ -209,10 +209,14 @@ class EventTests(unittest.TestCase):
         detail = self.call('event_get', event=history[0]['id'])['event']
         self.assertEqual(len(detail['participants']), 100)
         self.assertLess(len(json.dumps(detail).encode()), 2 * 1024 * 1024)
-        # Exercise the unchanged v0.4 client decoder and its byte cap without
+        # Exercise the client decoder and its 2 MiB byte cap without
         # opening a socket or widening that cap.
-        with mock.patch('bus.urllib.request.build_opener') as opener:
-            opener.return_value.open.return_value = io.BytesIO(raw)
+        fake_response = mock.Mock(status=200, will_close=True)
+        fake_response.getheader.return_value = None
+        fake_response.read.side_effect = lambda n=None: io.BytesIO(raw).read(n)
+        fake_conn = mock.Mock(sock=None)
+        fake_conn.getresponse.return_value = fake_response
+        with mock.patch('bus.http.client.HTTPSConnection', return_value=fake_conn):
             decoded = bus.request({'url': 'https://broker.example', 'token': self.b.admin_token}, 'snapshot')
         self.assertEqual(decoded, snapshot)
 
