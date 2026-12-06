@@ -15,7 +15,8 @@ docs/BUS-PROTOCOL-V1.md defines for conformance runs:
 
     GET  /now                      -> {"now": <epoch seconds>}
     POST /advance {"seconds": N}   -> {"now": <epoch seconds>}   (N >= 0; time never moves backwards)
-    POST /restart                  -> {"restarted": true}         (rebuild the broker from its state dir)
+    POST /restart                  -> {"restarted": true}         (rebuild the broker from its state dir; a restart
+                                                                  that fails answers 500 {"restarted": false})
 
 By default the clock runs in real time plus an offset that /advance increases; --frozen holds it still
 except for /advance. Everything binds to 127.0.0.1. This is a test fixture: never expose it.
@@ -146,7 +147,10 @@ def control_handler(harness, clock):
                     return self._send(400, {"error": "seconds must be a number from 0 to %d" % MAX_ADVANCE})
                 return self._send(200, {"now": clock.advance(float(seconds))})
             if self.path == "/restart":
-                harness.restart()
+                try:
+                    harness.restart()
+                except Exception as exc:  # noqa: BLE001 - reported to the caller, which must not see a restart
+                    return self._send(500, {"restarted": False, "error": "%s: %s" % (type(exc).__name__, exc)})
                 return self._send(200, {"restarted": True})
             return self._send(404, {"error": "not found"})
 
@@ -190,7 +194,11 @@ def main(argv=None):
              "state_dir": str(state_dir), "pid": os.getpid()}
     line = json.dumps(ready)
     if args.ready_file:
-        Path(args.ready_file).write_text(line + "\n")
+        # The line holds the operator token: write it for this user only, and in one piece.
+        partial = Path(args.ready_file + ".partial")
+        with os.fdopen(os.open(str(partial), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as handle:
+            handle.write(line + "\n")
+        os.replace(str(partial), args.ready_file)
     print(line, flush=True)
 
     stop = threading.Event()
