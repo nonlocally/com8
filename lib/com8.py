@@ -33,6 +33,9 @@ State layout ($COM8_STATE = ${COMM_STATE:-~/.local/state/communicate}/com8):
   seen/<device>                        dedup ring of received msg_ids
   routes.json                          materialized routes + measured liveness
 
+Identity sockets live in a per-user directory (see resolve_sock_dir), never a
+newly created shared /tmp/cc-socks; the device name is resolve_device's.
+
 Env: COMM_STATE, COM8_SOCK_DIR, COM8_SESSIONS_DIR, COM8_SELF, COM8_TICK, COM8_PROBE.
 """
 from concurrent.futures import ThreadPoolExecutor
@@ -56,6 +59,7 @@ import zlib
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cc_peer  # deliver, _sidecar_obj, _read_line, _extract_text, _addr_from
+import com8_text  # how text from another machine is shown (one module, shared)
 import com8_seat  # the seat plane (tmux driver); imported lazily-usable, no tmux at import
 import com8_workspace  # the workspace axis (git interrogation, worktrees)
 from com8_payload import KERNEL_FILES
@@ -70,14 +74,72 @@ def state_root():
     return os.path.join(base, "com8")
 
 
+# ---- where COM8 binds its own sockets --------------------------------------------
+#
+# COM8's own sockets are identity plants (<dir>/com8-<name>.sock), proxies and
+# the sockets boxed identities publish. Claude Code's sessions keep their
+# sockets wherever Claude Code puts them (${XDG_RUNTIME_DIR:-/tmp}/cc-socks by
+# default) and are found through their sidecars' messagingSocketPath, so the
+# two need not share a directory: a plant elsewhere is still listed, messaged
+# and answered by its sidecar's path (only Claude Code's delivery receipts,
+# which COM8 does not read, need one directory).
+#
+# The shared /tmp/cc-socks belongs to whichever account creates it first, and
+# a 0700 directory of one account blocks every other account on the machine.
+# So COM8 never creates it, and keeps sockets there only when it is where an
+# earlier daemon's identities already live (so their addresses keep working)
+# and it is this account's own, not group- or world-writable. Otherwise:
+#
+#   1. COM8_SOCK_DIR, when set;
+#   2. the directory an earlier daemon of this state root kept its identities
+#      in (routes.json), if it still exists and is this account's own;
+#   3. $XDG_RUNTIME_DIR/cc-socks, if XDG_RUNTIME_DIR is this account's own;
+#   4. ~/.local/run/cc-socks.
+
+_CLAUDE_ADDRESS_RE = re.compile(r"[A-Za-z0-9%:_/.\-]+\Z")  # what Claude Code accepts after "uds:"
+
+
+def private_dir_ok(d, uid=None):
+    """An existing directory COM8 may keep sockets in without taking it from
+    anyone: a real directory (not a link), owned by this account and writable
+    by nobody else."""
+    try:
+        st = os.lstat(d)
+    except OSError:
+        return False
+    uid = os.getuid() if uid is None else uid
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == uid and not st.st_mode & 0o022
+
+
+def _recorded_sock_dir(root):
+    """The socket directory an earlier daemon of this state root reported in
+    routes.json, when it left identities whose addresses point there."""
+    routes = _read_json(os.path.join(root, "routes.json"), None)
+    me = routes.get("self") if isinstance(routes, dict) else None
+    d = me.get("sock_dir") if isinstance(me, dict) else None
+    if not isinstance(d, str) or not os.path.isabs(d):
+        return None
+    identities = _read_json(os.path.join(root, "identities.json"), None)
+    return d if isinstance(identities, dict) and identities else None
+
+
+def resolve_sock_dir(root=None, uid=None):
+    """Where COM8 binds its own sockets, and why: (dir, source), source one of
+    "explicit", "recorded", "runtime", "per-user". Reads only."""
+    explicit = os.environ.get("COM8_SOCK_DIR")
+    if explicit:
+        return explicit, "explicit"
+    recorded = _recorded_sock_dir(root or state_root())
+    if recorded and private_dir_ok(recorded, uid):
+        return recorded, "recorded"
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isabs(runtime) and private_dir_ok(runtime, uid):
+        return os.path.join(runtime, "cc-socks"), "runtime"
+    return os.path.join(os.path.expanduser("~"), ".local", "run", "cc-socks"), "per-user"
+
+
 def sock_dir():
-    d = os.environ.get("COM8_SOCK_DIR")
-    if d:
-        return d
-    m = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
-    if m:
-        return os.path.dirname(m)
-    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "cc-socks")
+    return resolve_sock_dir()[0]
 
 
 def sessions_dir():
@@ -103,20 +165,225 @@ def ensure_dir_0700(d):
         raise RuntimeError("refusing dir %s: mode %o is not 700" % (d, stat.S_IMODE(st.st_mode)))
 
 
+# ---- the device name -----------------------------------------------------------
+#
+# A device name travels: it is the `device` in name@device addresses and reply
+# tokens, the key every peer files its link to this device under, and the
+# `device` of a card. It must not change underneath them, and by default it
+# must not carry a person's name. So it is chosen once and saved:
+#
+#   1. COM8_SELF, when set (an explicit name always wins);
+#   2. the name the installed managed service pins for this state root (its
+#      COM8_SELF in the installer's ledger, install.json);
+#   3. the name saved in <state>/device.json at an earlier start;
+#   4. the name an earlier daemon of this state root ran under, from its
+#      routes.json (an upgrade from a release that did not save the name keeps
+#      it, even a DHCP-looking hostname; a running daemon writes it every tick);
+#   5. otherwise the neutral default, default_device_name().
+#
+# This is the one order: `com8 start`, the installer (which asks
+# `com8.py selfname --json`), the setup plan and doctor all use it. The daemon
+# saves the name it runs under at start; selfname only reads, so a preview
+# saves nothing.
+
+DEVICE_FILE = "device.json"
+_DEVICE_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+
+
+def _machine_identifier():
+    """This machine's own stable identifier, never shown or sent anywhere:
+    macOS's IOPlatformUUID, else systemd/dbus's machine-id, else a hardware
+    network address. None if there is none (a container without a machine-id,
+    whose address is random)."""
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.run(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                                 capture_output=True, text=True, timeout=5,
+                                 stdin=subprocess.DEVNULL)
+            m = re.search(r'"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]{36})"', out.stdout or "")
+            if m:
+                return m.group(1).upper()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            with open(path, encoding="ascii", errors="replace") as f:
+                value = f.read().strip()
+            if value:
+                return value
+        except OSError:
+            pass
+    node = uuid.getnode()
+    if not (node >> 40) & 1:  # Python sets the multicast bit on an address it made up
+        return "node-%012x" % node
+    return None
+
+
+def default_device_name(identifier=None, uid=None, platform=None, hostname=None):
+    """The neutral default: "mac-" or "linux-" and ten hex digits (40 bits). It
+    is derived, not drawn at random: a salted hash of the machine's identifier
+    and this account's uid. So a computation gives the name a first start will
+    save (a preview, a hub enrollment), two accounts on one machine get
+    different names, and the name reveals neither the hostname, the account nor
+    the identifier. Without any stable identifier, the hostname at that moment
+    stands in for it; the first start saves the result either way. Cloned
+    machines that share an identifier share this name: a link refuses to
+    re-point to another device without confirmation (_do_link)."""
+    import hashlib
+    identifier = identifier or _machine_identifier()
+    if not identifier:
+        import platform as platform_module
+        identifier = "host-" + (hostname or platform_module.node() or "localhost")
+    uid = os.getuid() if uid is None else uid
+    # surrogateescape: a hostname that is not UTF-8 is hashed as its own bytes.
+    digest = hashlib.sha256(("com8-device-name-v1\0%s\0%d" % (identifier, uid))
+                            .encode("utf-8", "surrogateescape")).hexdigest()[:10]
+    platform = platform or sys.platform
+    return "%s-%s" % ({"darwin": "mac", "linux": "linux"}.get(platform, "device"), digest)
+
+
+def _recorded_device(root):
+    """The device name an earlier daemon of this state root reported in its
+    routes.json, or None."""
+    routes = _read_json(os.path.join(root, "routes.json"), None)
+    me = routes.get("self") if isinstance(routes, dict) else None
+    name = me.get("device") if isinstance(me, dict) else None
+    return name if isinstance(name, str) and _DEVICE_RE.match(name) else None
+
+
+def _service_device(root):
+    """The name the installed managed service pins (COM8_SELF in the
+    installer's ledger), when that service runs this same state root."""
+    data = os.environ.get("COMMUNICATE_DATA") or os.path.join(
+        os.path.expanduser("~"), ".local", "share", "communicate")
+    ledger = _read_json(os.path.join(data, "install.json"), None)
+    service = ledger.get("service") if isinstance(ledger, dict) else None
+    env = service.get("environment") if isinstance(service, dict) else None
+    if not isinstance(env, dict):
+        return None
+    state = env.get("COMM_STATE") or service.get("state")
+    if (not isinstance(state, str) or not state
+            or os.path.realpath(os.path.join(state, "com8")) != os.path.realpath(root)):
+        return None
+    name = env.get("COM8_SELF")
+    # As recorded: resolve_device checks it before trimming spaces, so a control
+    # character at either end is refused, not trimmed away.
+    return name if isinstance(name, str) and name.strip() else None
+
+
+class DeviceNameError(ValueError):
+    """A device name COM8 will not use. The message says where it came from, the
+    character and how to fix it."""
+
+
+DEVICE_NAME_LIMIT = 128  # UTF-8 bytes: the bus hub's limit for the same name
+
+
+def device_name_problem(name, source, root=None):
+    """Why `name` cannot be this device's name, or None. A device name is part
+    of every name@device address and the label other devices show, so it
+    follows the bus hub's display rule for names: no Unicode control (Cc),
+    format (Cf: zero-width and bidi marks) or surrogate (Cs) character, not
+    empty, at most 128 UTF-8 bytes. `source` is a resolve_device source, or the
+    command-line flag that gave the name."""
+    import unicodedata
+    root = root or state_root()
+    where, fix = {
+        "explicit": ("The device name in COM8_SELF", "Set COM8_SELF to a name without it, or unset it."),
+        "service": ("The device name the installed service records (COM8_SELF in %s)" % os.path.join(
+            os.environ.get("COMMUNICATE_DATA") or os.path.join(os.path.expanduser("~"), ".local", "share", "communicate"),
+            "install.json"), "Run com8 setup --service with COM8_SELF set to another name."),
+        "saved": ("The device name saved in %s" % os.path.join(root, DEVICE_FILE),
+                  "Set COM8_SELF to choose another name."),
+        "recorded": ("The device name an earlier daemon recorded in %s" % os.path.join(root, "routes.json"),
+                     "Set COM8_SELF to choose another name."),
+    }.get(source, ("The name given with %s" % source, "Choose a name without it."))
+    for position, character in enumerate(name, 1):
+        if unicodedata.category(character) in ("Cc", "Cf", "Cs"):
+            return ("%s has U+%04X at character %d, an invisible or control character. A device name is part of "
+                    "every name@device address, so COM8 does not use it. %s" % (where, ord(character), position, fix))
+    if not name.strip():
+        return "%s is empty. %s" % (where, fix)
+    size = len(name.encode("utf-8"))
+    if size > DEVICE_NAME_LIMIT:
+        return "%s is %d bytes long; a device name is at most %d bytes (UTF-8). %s" % (where, size, DEVICE_NAME_LIMIT, fix)
+    return None
+
+
+def check_device_name(name, source, root=None):
+    """`name`, or DeviceNameError with device_name_problem's message."""
+    problem = device_name_problem(name, source, root)
+    if problem:
+        raise DeviceNameError(problem)
+    return name
+
+
+def resolve_device(root=None):
+    """The device name and where it came from: (name, source), source one of
+    "explicit", "service", "saved", "recorded", "default". Reads only. A name
+    with an invisible or control character, an empty or an over-long one is
+    refused (DeviceNameError), whatever its source, never replaced."""
+    root = root or state_root()
+    explicit = os.environ.get("COM8_SELF")
+    if explicit:
+        return check_device_name(explicit, "explicit", root), "explicit"
+    service = _service_device(root)
+    if service:
+        return check_device_name(service, "service", root).strip(), "service"
+    saved = _read_json(os.path.join(root, DEVICE_FILE), None)
+    name = saved.get("device") if isinstance(saved, dict) else None
+    if isinstance(name, str) and _DEVICE_RE.match(name):
+        return check_device_name(name, "saved", root), "saved"
+    recorded = _recorded_device(root)
+    if recorded:
+        return check_device_name(recorded, "recorded", root), "recorded"
+    return check_device_name(default_device_name(), "default", root), "default"
+
+
+def save_device(root, name, source):
+    """Record the name this daemon runs under, so the next start without
+    COM8_SELF keeps it. Never records a name a peer would refuse."""
+    if not _DEVICE_RE.match(name or ""):
+        return False
+    saved = _read_json(os.path.join(root, DEVICE_FILE), None)
+    if isinstance(saved, dict) and saved.get("device") == name:
+        return True
+    _atomic_write(os.path.join(root, DEVICE_FILE),
+                  json.dumps({"device": name, "source": source,
+                              "saved_at": time.time()}, indent=1) + "\n")
+    return True
+
+
 def self_device():
-    n = os.environ.get("COM8_SELF")
-    if n:
-        return n
+    return resolve_device()[0]
+
+
+_DIAL_HOST_RE = re.compile(r"[A-Za-z0-9_.:%\-]{1,253}\Z")
+
+
+def self_dial_host(device=None):
+    """The host part a peer should ssh to when nothing better is known (a
+    card's addr, pair's and adopt's reverse leg). This is not the device name,
+    which may be the neutral default and never resolve: COM8_DIAL_HOST when
+    set, else the Tailscale MagicDNS name when Tailscale is up, else the short
+    hostname, as earlier releases used for both. pair --addr-me still overrides
+    it for one pairing."""
+    explicit = os.environ.get("COM8_DIAL_HOST")
+    if explicit:
+        if _DIAL_HOST_RE.match(explicit) and not explicit.startswith("-"):
+            return explicit
+        sys.stderr.write("com8: ignoring COM8_DIAL_HOST %r: not a host name\n" % explicit)
     try:
         out = subprocess.run(["tailscale", "status", "--json"],
-                             capture_output=True, text=True, timeout=5)
+                             capture_output=True, text=True, timeout=5,
+                             stdin=subprocess.DEVNULL)
         dns = (json.loads(out.stdout or "{}").get("Self") or {}).get("DNSName", "")
         if dns:
             return dns.split(".")[0]
     except Exception:
         pass
     import platform
-    return (platform.node().split(".")[0] or "localhost").lower()
+    return (platform.node().split(".")[0] or device or "localhost").lower()
 
 
 def getpass_user():
@@ -134,7 +401,7 @@ def getpass_user():
 # The daemon's code version, surfaced in status so a stale running daemon is
 # detectable (a git pull or npm upgrade never restarts a KeepAlive'd daemon —
 # without this field nothing can even say the code on disk moved on).
-COM8_VERSION = "0.7.0"
+COM8_VERSION = "0.7.1"
 # Resolve once at module load. A running daemon must continue to report its
 # actual code even after the installer's /current symlink changes underneath it.
 COM8_SOURCE_FILE = os.path.realpath(__file__)
@@ -304,9 +571,9 @@ _FROM_NAME_RE = re.compile(r'<cross-session-message\b[^>]*\bfrom-name="([^"]*)"'
 class Com8:
     def __init__(self):
         self.root = state_root()
-        self.sockdir = sock_dir()
+        self.sockdir, self.sockdir_source = resolve_sock_dir(self.root)
         self.sessdir = sessions_dir()
-        self.device = self_device()
+        self.device, self.device_source = resolve_device(self.root)
         self.pid = os.getpid()
         self.tick_s = float(os.environ.get("COM8_TICK") or 2)
         self.probe_s = float(os.environ.get("COM8_PROBE") or 30)
@@ -338,6 +605,8 @@ class Com8:
         # the durable record (workspace/card/mail) of an identity we merely
         # can't serve this session.
         self._parked_idents = {}
+        self._parked_why = {}    # name -> why a parked identity is not answering
+        self._bind_errs = {}     # name -> the last proxy bind error
         self._parked_links = {}
         self.seen = {}         # name -> set of received msg_ids (dedup)
         self.links = {}        # device -> {"addr", "sock", "created_at"}
@@ -369,6 +638,10 @@ class Com8:
 
     def setup_dirs(self):
         ensure_dir_0700(self.root)
+        if self.sockdir_source == "per-user":
+            # ~/.local/run is this account's runtime folder, as adopt and pair
+            # make it on a shared machine: private from its first moment.
+            os.makedirs(os.path.dirname(self.sockdir), mode=0o700, exist_ok=True)
         ensure_dir_0700(self.sockdir)
         for sub in ("mail", "in", "links", "out", "seen"):
             os.makedirs(self.path(sub), exist_ok=True)
@@ -379,7 +652,7 @@ class Com8:
         """Is this pid actually a com8 daemon of ours? Pids get reused —
         especially across reboots — so a live pid alone proves nothing."""
         try:
-            out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
+            out = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)],
                                  capture_output=True, text=True, timeout=5)
             return "com8" in (out.stdout or "")
         except Exception:
@@ -450,10 +723,10 @@ class Com8:
         if len(path.encode()) > self._SUN_PATH_MAX:
             raise OSError(
                 "socket path too long (%d bytes; this platform caps sun_path at "
-                "%d): %s — shorten the name, or move its parent (COM8_SOCK_DIR "
-                "for identity sockets, COMM_STATE for the state root; e.g. "
-                "/tmp/com8-%d)"
-                % (len(path.encode()), self._SUN_PATH_MAX, path, os.getuid()))
+                "%d): %s — shorten the name, or move its parent to a shorter "
+                "folder of your own (COM8_SOCK_DIR for identity sockets, "
+                "COMM_STATE for the state root; e.g. ~/.c8)"
+                % (len(path.encode()), self._SUN_PATH_MAX, path))
         if os.path.exists(path):
             os.unlink(path)
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -472,8 +745,24 @@ class Com8:
     _NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
     _RESERVED = {"pm", "self", "all", "com8"}
 
-    def identity_sock(self, name):
-        return os.path.join(self.sockdir, "com8-%s.sock" % name)
+    def identity_sock(self, name, short_ok=False):
+        """<sockdir>/com8-<name>.sock. A name that does not fit the platform's
+        socket-path cap there (a name restored after the folder moved, a
+        proxy, mail for a name claimed elsewhere) gets a short stable socket
+        instead when short_ok: c8h-<hash>.sock, never a name's plant. Its
+        sidecar and the reply addresses it sends carry that path, so Claude
+        Code lists, messages and answers the name as usual."""
+        self._check_mailbox_name(name)
+        path = os.path.join(self.sockdir, "com8-%s.sock" % name)
+        if short_ok and len(path.encode()) > self._SUN_PATH_MAX:
+            import hashlib
+            path = os.path.join(self.sockdir, "c8h-%s.sock"
+                                % hashlib.sha256(name.encode("utf-8")).hexdigest()[:16])
+        return path
+
+    def name_room(self):
+        """How many bytes of a name fit in <sockdir>/com8-<name>.sock here."""
+        return self._SUN_PATH_MAX - len(os.path.join(self.sockdir, "com8-").encode()) - len(".sock")
 
     def sidecar_path(self, name):
         """Discovery only LISTS sidecars whose filename is pid-shaped (verified
@@ -519,7 +808,8 @@ class Com8:
                             "device": e.get("home")},
                         "surface": e.get("surface"),
                         "card": e.get("card"),
-                        "supervision": e.get("supervision")}
+                        "supervision": e.get("supervision"),
+                        "session": e.get("session")}
                     for n, e in self.identities.items()}
         # A name that became live supersedes its parked copy; round-trip the rest.
         for n in [n for n in self._parked_idents if n in data]:
@@ -613,8 +903,35 @@ class Com8:
 
     # -- mail (the durable address) ---------------------------------------------
 
+    def _mailbox_name_error(self, name, root=None):
+        """Why `name` may not name a mailbox (or anything else kept per
+        identity under `root`, the mail folder by default), or None. The sink
+        check: every path built from an identity name passes through it, so no
+        caller, local or arriving over a link, can reach outside the folder.
+        The legitimate forms are exactly _valid_mailbox_name's: a bare
+        identity name ([a-z0-9][a-z0-9._-]{0,63}), and a fleet-qualified proxy
+        name (name@fleet). So '/', '..', an absolute path and control
+        characters are refused, and the result must sit directly in `root`."""
+        if not isinstance(name, str) or not self._valid_mailbox_name(name):
+            return "invalid mailbox name %s" % _quoted(name)
+        root = os.path.abspath(root or self.path("mail"))
+        if os.path.dirname(os.path.abspath(os.path.join(root, name))) != root:
+            return "mailbox name %s leaves %s" % (_quoted(name), root)
+        return None
+
+    def _check_mailbox_name(self, name, root=None):
+        bad = self._mailbox_name_error(name, root)
+        if bad:
+            raise ValueError(bad)
+
     def mail_dir(self, name):
+        self._check_mailbox_name(name)
         return self.path("mail", name)
+
+    def box_dir(self, name, *rest):
+        """A boxed identity's own folder (its outbox socket, dead letters)."""
+        self._check_mailbox_name(name, self.path("boxes"))
+        return self.path("boxes", name, *rest)
 
     def inbox_path(self, name):
         return os.path.join(self.mail_dir(name), "inbox.jsonl")
@@ -695,7 +1012,9 @@ class Com8:
         """Durably append one inbox line. Returns False on a duplicate msg_id.
         The append happens BEFORE any delivery attempt — durability first.
         fsync'd (an acked message must survive power loss), and a torn final
-        line from a past crash is newline-terminated so entries never merge."""
+        line from a past crash is newline-terminated so entries never merge.
+        An invalid name raises before anything is touched (the sink check)."""
+        self._check_mailbox_name(name)
         with self.mail_mu:
             ids = self.seen.setdefault(name, set())
             if entry["msg_id"] in ids:
@@ -767,6 +1086,238 @@ class Com8:
                 return live[0]
         return cands[0] if cands else None
 
+    # -- the claim binding ---------------------------------------------------------
+    #
+    # A session is pushed a name's mail when it carries the name natively (the
+    # `name` in its session record, set by /rename or `com8 adopt`), or when it
+    # claimed the name FOR ITSELF through its own COM8 MCP server (com8_claim).
+    # The second is a binding: the identity records the one Claude Code session
+    # that claimed it, as that session's record described it at the claim. Only
+    # the MCP tool asks for one (`claim --mcp-session PID`, PID being the
+    # server's parent); a claim from a shell, from spawn or from an ask never
+    # binds. Nothing is typed into a pane and no session is renamed.
+    #
+    # Native beats bound: a live session that carries the name natively is
+    # where native routing (route, SendMessage) resolves the name too, and it
+    # is how 0.7.0 delivered; the binding is used only when no such session is
+    # live. A binding lasts as long as the session's process. It is SET ASIDE,
+    # not ended, while that process shows another conversation (/clear,
+    # /resume change the record's sessionId; Claude Code sets a /rename name
+    # aside in the same way) and is live again if the conversation comes back.
+    # It ENDS when the name is released or leaves, when a seat is bound to the
+    # name (spawn binds one), and on proof that the session is gone: its pid is
+    # not running, or the record at that pid describes another process
+    # (another startedAt or procStart: the pid was reused).
+
+    def _claude_record(self, pid):
+        """The Claude Code session record `<sessions>/<pid>.json` for `pid`, or
+        None. Only a record Claude Code wrote counts: its `version` is Claude
+        Code's own (a number such as 2.1.0). A sidecar that a daemon or bridge
+        planted (`communicate-com8`, `communicate-peer`, an older daemon's
+        `communicate-homi`) is never a session to bind."""
+        d = _read_json(os.path.join(self.sessdir, "%d.json" % pid), None)
+        if (not isinstance(d, dict) or d.get("pid") != pid
+                or not re.match(r"[0-9]", str(d.get("version") or ""))
+                or not d.get("messagingSocketPath")):
+            return None
+        return d
+
+    def _binding_for_pid(self, pid):
+        """(binding, None) for the live Claude Code session whose process is
+        `pid`, or (None, why not)."""
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return None, "process %d is not running" % pid
+        rec = self._claude_record(pid)
+        if rec is None:
+            return None, "process %d is not a Claude Code session with a messaging socket" % pid
+        if not self._same_process(pid, rec):
+            return None, ("the session record at pid %d was left by an earlier process, not by "
+                          "the one running there now" % pid)
+        if not os.path.exists(rec["messagingSocketPath"]):
+            return None, "the Claude Code session in process %d has no messaging socket yet" % pid
+        b = {"pid": pid, "bound_at": time.time()}
+        for k in ("sessionId", "startedAt", "procStart"):
+            if rec.get(k) is not None:
+                b[k] = rec[k]
+        return b, None
+
+    def _binding_state(self, b):
+        """("live" | "elsewhere" | "away" | "ended", record) for a binding.
+        Only proof that the session is gone ends it; a record that cannot be
+        read at the moment (it may be part way through a write) does not."""
+        pid = b.get("pid")
+        try:
+            os.kill(int(pid), 0)
+        except (OSError, TypeError, ValueError):
+            return "ended", None
+        rec = self._claude_record(int(pid))
+        if rec is None:
+            return "away", None
+        for k in ("startedAt", "procStart"):
+            if b.get(k) is not None and rec.get(k) != b[k]:
+                return "ended", None       # another process has this pid now
+        if not self._same_process(int(pid), rec):
+            return "ended", None           # the record outlived its process; the pid is another's
+        if b.get("sessionId") and rec.get("sessionId") != b["sessionId"]:
+            return "elsewhere", rec        # the same process, another conversation
+        if not os.path.exists(rec["messagingSocketPath"]):
+            return "away", rec
+        return "live", rec
+
+    PROC_START_SLACK_S = 2.0   # how far apart two readings of one process's start may be
+    PROC_START_CACHE_S = 10.0  # how long one reading of a pid's start is used
+
+    def _same_process(self, pid, rec):
+        """False on proof that the process now at `pid` did not write `rec`: it
+        started after the record was written (startedAt), or not when the
+        record's procStart says. A crashed session's record left at a pid that
+        another process has since taken is not that process's. True when the
+        start cannot be read."""
+        cache = self.__dict__.setdefault("_proc_starts", {})
+        now = time.monotonic()
+        seen = cache.get(pid)
+        if seen and now - seen[0] < self.PROC_START_CACHE_S:
+            started = seen[1]
+        else:
+            started = _process_started(pid)
+            cache[pid] = (now, started)
+        if started is None:
+            return True
+        recorded = _lstart_epoch(rec.get("procStart"))
+        if recorded is not None and abs(recorded - started) > self.PROC_START_SLACK_S:
+            return False
+        at = rec.get("startedAt")
+        if (isinstance(at, (int, float)) and not isinstance(at, bool)
+                and started > at / 1000.0 + self.PROC_START_SLACK_S):
+            return False
+        return True
+
+    @staticmethod
+    def _same_session(a, b):
+        """Do two bindings name one session: the same process (pid and start)
+        showing the same conversation?"""
+        return all(a.get(k) == b.get(k) for k in ("pid", "startedAt", "procStart", "sessionId"))
+
+    def _end_binding(self, name, b, why):
+        """End `name`'s binding `b`, unless a later claim has replaced it."""
+        with self.mu:
+            ent = self.identities.get(name)
+            if not ent or ent.get("session") != b:
+                return
+            ent.pop("session", None)
+        self._persist_identities()
+        self.log("session binding ended:", name, "pid", b.get("pid"), "-", why)
+
+    def _bound_session(self, name):
+        """The live session `name` is bound to, as its record (with "bound":
+        True), or None. Ends the binding when the session is gone."""
+        with self.mu:
+            ent = self.identities.get(name)
+            b = ent.get("session") if ent else None
+            seat = ent.get("seat") if ent else None
+        if not b:
+            return None
+        if seat:
+            # A seat is the name's execution (seat bind ends a binding, and a
+            # claim of a seated name never makes one): never the session.
+            self._end_binding(name, b, "seat %s is bound to the name" % seat)
+            return None
+        state, rec = self._binding_state(b)
+        if state == "ended":
+            self._end_binding(name, b, "its session is gone")
+            return None
+        return dict(rec, bound=True) if state == "live" else None
+
+    @staticmethod
+    def _genuine_session(d):
+        """Did Claude Code write this record (its version is Claude Code's own,
+        a number), rather than a daemon or bridge that planted it?"""
+        return bool(re.match(r"[0-9]", str((d or {}).get("version") or "")))
+
+    def _route(self, name, smap=None, measured=None):
+        """(session, "native" | "bound") for where `name`'s mail is pushed, or
+        (None, None). A live Claude Code session that carries the name
+        natively comes first (the collision rule picks one), then the live
+        session its claim bound, then a sidecar another program planted under
+        the name (as 0.7.0 pushed there): a plant never displaces a binding."""
+        if smap is None:
+            smap = self._scan_sidecars()
+        genuine, planted = self._native_split(smap.get(name) or [])
+        native = self._choose_session(genuine, measured)
+        if native:
+            return native, "native"
+        bound = self._bound_session(name)
+        if bound:
+            return bound, "bound"
+        plant = self._choose_session(planted, measured)
+        return (plant, "native") if plant else (None, None)
+
+    def _native_split(self, cands):
+        """(sidecars Claude Code wrote, sidecars another program planted) of
+        a name's candidates. A genuine session beats any plant, whatever their
+        start times; the collision rule chooses within each kind only."""
+        genuine = [d for d in cands if self._genuine_session(d)]
+        return genuine, [d for d in cands if not self._genuine_session(d)]
+
+    @staticmethod
+    def _own_pull(callers, pid):
+        """Is the pull described by `callers` the session `pid`'s own? An MCP
+        pull (its command was given the server's parent as host) is the
+        session's when that host is the session. A pull typed in a shell is the
+        session's when only shells and command-line wrappers stand between it
+        and the session: an agent the session started from its shell (a
+        headless Codex, a script under python or node) that pulls its own name
+        is another agent. Said, not proved, as anything on the control socket."""
+        if not isinstance(callers, dict):
+            return False
+        if callers.get("host") is not None:
+            return callers["host"] == pid
+        chain = callers.get("chain") or []
+        pids = [p for p, _ in chain]
+        if pid not in pids:
+            return False
+        return all(_shell_command(comm) for _, comm in chain[:pids.index(pid)])
+
+    def _session_for(self, name, smap=None, measured=None):
+        """Where `name`'s mail is pushed (see `_route`), or None."""
+        return self._route(name, smap, measured)[0]
+
+    def _bind_conflict(self, name, b, native=True):
+        """Why `b` may not take `name`, or None: another live session already
+        receives the name's mail, natively or by its own binding. The first
+        one keeps it until it releases the name or ends. `native=False` looks
+        at the binding only (no scan of the sessions directory)."""
+        with self._pull_mu:
+            pulling = (self._pullers.get(name) is not None
+                       and not self._own_pull(self._pull_callers.get(name), b["pid"]))
+        if pulling:
+            # An agent with no socket (Codex, Antigravity) that claimed the name
+            # and is pulling its mail is its live receiver. Refused, not made a
+            # plain claim: through MCP a plain claim lets the claimant pull as
+            # well, and the two would split the name's mail. Only a running
+            # pull is seen: between two pulls the name looks free. The claiming
+            # session's own pull (see _own_pull) does not refuse it: the claim
+            # binds, and that pull ends at its next look, as the mail is pushed
+            # from then on.
+            return ("%s is being pulled by another agent (a com8 wait --unread is running for it), "
+                    "which receives its mail" % name)
+        native = native and self._choose_session(
+            self._native_split(self._scan_sidecars().get(name) or [])[0])
+        if native and native.get("pid") != b["pid"]:
+            return ("%s is carried natively by another live session (pid %s), "
+                    "which receives its mail" % (name, native.get("pid")))
+        with self.mu:
+            ent = self.identities.get(name)
+            cur = ent.get("session") if ent else None
+        if cur and not self._same_session(cur, b):
+            state, _rec = self._binding_state(cur)
+            if state == "live":
+                return ("%s is bound to another live Claude Code session (pid %s), "
+                        "which receives its mail" % (name, cur.get("pid")))
+        return None
+
     def _reply_addr(self, from_name):
         """Reply address for a delivered turn. NEVER the recipient's own
         socket: a protocol-faithful peer replying to `from` would loop the
@@ -812,7 +1363,7 @@ class Com8:
                 else:
                     return  # container down: hold mail durably
             if sess is None:
-                sess = self._choose_session(self._scan_sidecars().get(name) or [])
+                sess = self._session_for(name)
             if not sess:
                 # The seat relay: a surface that cannot be mailboxed (codex,
                 # a REPL) still has a KEYBOARD. If this identity is bound to
@@ -851,6 +1402,18 @@ class Com8:
 
     def _ask_token(self, asker, corr):
         return "%s@%s~%s" % (asker, self.device, corr)
+
+    @staticmethod
+    def _reply_hint(text, token, replier):
+        """An ask as its recipient is handed it: the question, then how to
+        answer, as a command and as the com8_reply MCP tool with that tool's
+        exact argument names (a model with only the command form guessed them).
+        The token is written once, after `com8 reply `: a fleet link rewrites
+        the token's device there (`_recv_envelope`), and a seat delivery
+        looks for `communicate com8 reply` to know that a reply path is given."""
+        return ("%s\n\n[reply with: communicate com8 reply %s \"<answer>\" --from %s"
+                " | or with the com8_reply tool: token = the token after \"com8 reply\","
+                " from = \"%s\", message = your answer]" % (text, token, replier, replier))
 
     def _register_ask(self, corr, asker, target):
         slot = {"ev": threading.Event(), "reply": None, "from": None,
@@ -908,8 +1471,7 @@ class Com8:
                         % (asker, r.get("err"))}
         corr = uuid.uuid4().hex
         token = self._ask_token(asker, corr)
-        wrapped = ("%s\n\n[reply with: communicate com8 reply %s \"<answer>\" "
-                   "--from %s]" % (text, token, to.split("@", 1)[0]))
+        wrapped = self._reply_hint(text, token, to.split("@", 1)[0])
         slot = self._register_ask(corr, asker, to.split("@", 1)[0])
         r = self._do_send(to, wrapped, asker)
         if not r.get("ok"):
@@ -927,9 +1489,22 @@ class Com8:
     def _do_reply(self, token, text, from_name):
         # token: <asker>@<device>~<corr> (full) or a bare <corr> for a local ask.
         asker = dev = corr = None
+        if not isinstance(token, str) or not token:
+            return {"ok": False, "err": "empty reply token"}
         if "~" in token:
             left, corr = token.rsplit("~", 1)
             asker, dev = left.split("@", 1) if "@" in left else (left, None)
+            # The asker names a mailbox here (or the "to" of an envelope to
+            # its device): it must be an identity name, as _do_ask made it.
+            if asker and (not self._NAME_RE.match(asker) or asker in self._RESERVED):
+                return {"ok": False, "err": "invalid reply token %s: its asker must be an "
+                        "identity name ([a-z0-9][a-z0-9._-]{0,63}, not reserved)"
+                        % _quoted(token)}
+            if dev is not None and dev != self.device and not self._DEV_RE.match(dev):
+                return {"ok": False, "err": "invalid reply token %s: bad device name"
+                        % _quoted(token)}
+            if dev is not None and not asker:
+                return {"ok": False, "err": "invalid reply token %s: no asker" % _quoted(token)}
         else:
             corr = token
         if dev and dev != self.device:
@@ -943,6 +1518,11 @@ class Com8:
             return {"ok": True, "routed": "link:%s" % dev}
         filled = self._fill_ask(corr, text, from_name or "unknown")
         if asker:
+            # Stored, and pushed to the asker's session, even when the waiting
+            # ask has the reply too: filling the ask does not prove its caller
+            # still waits (it may have been killed or cancelled, or the wait
+            # may be timing out), and a reply is never dropped. A session that
+            # asked may therefore see an answer twice.
             self._store(asker, {"ts": time.time(), "msg_id": uuid.uuid4().hex,
                                 "from": "", "from_name": from_name, "text": text,
                                 "corr": corr})
@@ -1072,7 +1652,15 @@ class Com8:
             # Opting in accepts that mail senders granted this name may drive
             # the seat, exactly like allow_seats.
             ent["seat_relay"] = bool(relay)
+            # The name's execution is this seat now (spawn binds its new seat
+            # here): a session that claimed the name, as a coordinator may
+            # before it starts a worker under that name, stops being pushed
+            # the worker's mail.
+            unbound = ent.pop("session", None)
         self._persist_identities()
+        if unbound:
+            self.log("session binding ended:", name, "pid", unbound.get("pid"),
+                     "- seat", seat, "bound to the name")
         self.log("bound seat", seat, "->", name)
         return {"ok": True, "seat": seat, "name": name}
 
@@ -1089,7 +1677,7 @@ class Com8:
             return {"ok": False, "err": "invalid name %r" % name}
         if not cmd:
             return {"ok": False, "err": "spawn needs a command (--cli or a command)"}
-        r = self._do_claim(name, cwd=cwd, worktree=worktree)
+        r = self._do_claim(name, cwd=cwd, worktree=worktree, short_ok=False)
         if not r.get("ok"):
             return {"ok": False, "err": "claim %s: %s" % (name, r.get("err"))}
         # The agent goes where its RECORDED workspace is. With --worktree the
@@ -1251,6 +1839,7 @@ class Com8:
     # a process holds one daemon.
     _pull_mu = threading.Lock()
     _pullers = {}            # name -> the caller that holds it
+    _pull_callers = {}       # name -> the pids its holder's command said it runs under
     _pull_lost = {}          # name -> when its holder was last found to be gone (monotonic)
     _pull_cursor = {}        # name -> where a pull last moved the read cursor to
     PULL_BEAT_S = 5.0        # how often a waiting pull checks that its caller is still there
@@ -1278,6 +1867,10 @@ class Com8:
             return "%s has a seat relay; its mail is typed into its seat" % name
         if self._choose_session(self._scan_sidecars().get(name) or []):
             return "%s has a live session; its mail is pushed there" % name
+        bound = self._bound_session(name)
+        if bound:
+            return ("%s has a live session that claimed it (pid %s); its mail is pushed there"
+                    % (name, bound.get("pid")))
         return None
 
     def _pull_batch(self, lines, cur):
@@ -1403,6 +1996,7 @@ class Com8:
             with self._pull_mu:
                 if self._pullers.get(name) is me:
                     del self._pullers[name]
+                    self._pull_callers.pop(name, None)
                     if gone:
                         # However its wait ended, the holder was not there to
                         # the end: a caller waiting behind it may take over.
@@ -1451,6 +2045,19 @@ class Com8:
                                 # The holder ended its wait in the ordinary way.
                                 return answer(taken)
                             self._pullers[name] = holder = me
+                            # What the pull's command says it runs under (its
+                            # parent pids): a session's claim of a name its own
+                            # pull holds is not another agent's (see
+                            # _bind_conflict). Said, not proved, as anything
+                            # on this socket.
+                            callers = req.get("callers")
+                            host = req.get("host")
+                            self._pull_callers[name] = {
+                                "chain": [(c[0], str(c[1])) for c in callers
+                                          if isinstance(c, list) and len(c) == 2
+                                          and isinstance(c[0], int) and not isinstance(c[0], bool)][:64]
+                                if isinstance(callers, list) else [],
+                                "host": host if isinstance(host, int) and not isinstance(host, bool) else None}
                             # Whoever was lost has now been replaced: a later
                             # caller must not take the name on that account.
                             self._pull_lost.pop(name, None)
@@ -1605,8 +2212,7 @@ class Com8:
             ent = self.identities.get(name)
         if not ent or ent.get("kind") != "local":
             return {"ok": False, "err": "%s is not a local identity here" % name}
-        cands = self._scan_sidecars().get(name) or []
-        sess = self._choose_session(cands)
+        sess = self._session_for(name)
         live = bool(sess and probe(sess["messagingSocketPath"]) == "live")
         with self.mail_mu:
             lines = len(self._inbox_lines(name))
@@ -1975,11 +2581,25 @@ class Com8:
         self.log("card authored for", name)
         return {"ok": True, "name": name, "card": card}
 
-    def _do_claim(self, name, boxed=False, cwd=None, worktree=False):
+    def _do_claim(self, name, boxed=False, cwd=None, worktree=False, short_ok=True):
+        """short_ok: a name that does not fit this socket folder gets a short
+        socket (identity_sock). Only a person's own claim (the claim op, spawn)
+        passes False: they can choose a shorter name, and are told so."""
         if not self._NAME_RE.match(name or ""):
             return {"ok": False, "err": "invalid name (want [a-z0-9][a-z0-9._-]{0,63})"}
         if name in self._RESERVED:
             return {"ok": False, "err": "'%s' is reserved" % name}
+        if not short_ok and len(name.encode()) > self.name_room():
+            with self.mu:
+                held = name in self.identities
+            if not held:
+                return {"ok": False, "err": (
+                    "name %r is %d bytes, too long for this socket folder: names up to %d bytes "
+                    "fit in %s (this platform caps a socket path at %d bytes). Choose a shorter "
+                    "name, or set COM8_SOCK_DIR to a shorter folder of your own (for example "
+                    "~/.c8) and restart the daemon."
+                    % (name, len(name.encode()), max(self.name_room(), 0), self.sockdir,
+                       self._SUN_PATH_MAX))}
         # Compute the workspace record BEFORE the claim lock: describe() and
         # especially make_worktree() shell out to git, and make_worktree's own
         # timeout is 60s — holding claim_mu (instance-wide) across that would
@@ -2060,7 +2680,7 @@ class Com8:
                 return {"ok": True, "already": True,
                         "workspace_recorded": recorded,
                         "workspace": self._workspace_of(name)}
-            sock = self.identity_sock(name)
+            sock = self.identity_sock(name, short_ok=short_ok)
             if boxed:
                 # A BOXED identity: the socket is published INTO the sockdir by
                 # the container (vsock forwarder, guest-listener/host-connector
@@ -2073,8 +2693,8 @@ class Com8:
                 ent.update(self._blank_axes(boxed=True))
                 with self.mu:
                     self.identities[name] = ent
-                os.makedirs(self.path("mail", name), exist_ok=True)
-                os.makedirs(self.path("boxes", name), exist_ok=True)
+                os.makedirs(self.mail_dir(name), exist_ok=True)
+                os.makedirs(self.box_dir(name), exist_ok=True)
                 self._seed_seen(name)
                 self._plant(name)
                 threading.Thread(target=self._box_drain_loop, args=(name,),
@@ -2091,12 +2711,12 @@ class Com8:
                 return {"ok": True, "boxed": True,
                         "workspace": self._workspace_of(name),
                         "publish_in": sock,
-                        "publish_out": self.path("boxes", name, "outbox.sock")}
+                        "publish_out": self.box_dir(name, "outbox.sock")}
             try:
                 srv = self.bind_unix(sock)
             except OSError as e:
                 return {"ok": False, "err": str(e)}
-            os.makedirs(self.path("mail", name), exist_ok=True)
+            os.makedirs(self.mail_dir(name), exist_ok=True)
             with self.mail_mu:
                 # A name with no mail yet has read all of it: recorded, so that
                 # its first pull hands over whatever arrives from here on. The
@@ -2129,6 +2749,137 @@ class Com8:
         # put it where the record says it lives, or the record is a lie.
         return {"ok": True, "workspace": self._workspace_of(name)}
 
+    def _do_claim_for_session(self, name, pid, boxed=False, cwd=None, worktree=False):
+        """com8_claim from a Claude Code session's own MCP server: claim `name`
+        and bind it to that session (see "the claim binding"). `pid` is the MCP
+        server's parent, which the CLI found among its own ancestors. Where it
+        is not a live Claude Code session (the server runs under Codex or
+        Antigravity), this is a plain claim and the answer says why nothing is
+        bound. Where another live session already receives the name's mail,
+        nothing changes and the claim is refused: the first session keeps the
+        name until it releases it or ends. It is a person's own claim, like the
+        claim op: a name too long for the socket folder is refused, not given
+        a short socket (a name already on file is kept)."""
+        if boxed:
+            return {"ok": False, "err": "a boxed identity's mail goes to its container; "
+                                        "it is not bound to a session"}
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+            return {"ok": False, "err": "invalid mcp_session (want the pid of the Claude Code "
+                                        "process that runs this MCP server)"}
+        with self.mu:
+            ent = self.identities.get(name)
+            seat = ent.get("seat") if ent and ent.get("kind") == "local" else None
+        if seat:
+            # The name is a worker's: spawn or `seat bind` made that seat its
+            # execution. The agent in the seat may claim its own name (a Codex
+            # worker does, to pull its mail), as a plain claim. Anybody else is
+            # refused: a plain claim would open the worker's mail to its pull.
+            if not self._runs_in_seat(pid, seat):
+                return self._seat_refusal(name, seat)
+            r = self._do_claim(name, cwd=cwd, worktree=worktree, short_ok=False)
+            return dict(r, bound=None, arrives=self._arrival(name), unbound=(
+                "%s runs in its seat %s, where this agent runs, so the claim binds no session"
+                % (name, seat))) if r.get("ok") else r
+        b, why = self._binding_for_pid(pid)
+        if b is None:
+            r = self._do_claim(name, cwd=cwd, worktree=worktree, short_ok=False)
+            return dict(r, bound=None, unbound=why, arrives=self._arrival(name)) if r.get("ok") else r
+        refusal = self._bind_conflict(name, b)
+        if refusal:
+            return {"ok": False, "err": refusal + "; it keeps the name until it releases it or ends",
+                    "bound": None, "held": True}
+        genuine, planted = self._native_split(self._scan_sidecars().get(name) or [])
+        plant = None if genuine else self._choose_session(planted)
+        if plant:
+            # Another program planted a sidecar under the name (an older daemon,
+            # HOMI, writes `communicate-homi`; a bridge `communicate-peer`).
+            # Claimed as 0.7.0 claimed it, plainly, and bound to no session. A
+            # follow-up will refuse names that a running HOMI holds, before any
+            # move between computers; that supersedes this.
+            r = self._do_claim(name, cwd=cwd, worktree=worktree, short_ok=False)
+            # A bridge's plant is the far session's own sidecar, so its version is another
+            # machine's text: shown escaped, on this one line. The pid is digits (the bridge
+            # checks it before it plants).
+            return dict(r, bound=None, arrives=self._arrival(name), unbound=(
+                "%s is held by a sidecar that another program planted (%s, pid %s), not by a Claude "
+                "Code session, so this claim binds no session" % (
+                    name, _shown(plant.get("version") or "no version"), plant.get("pid")))) if r.get("ok") else r
+        r = self._do_claim(name, cwd=cwd, worktree=worktree, short_ok=False)
+        if not r.get("ok"):
+            return r
+        with self.claim_mu:
+            # Two sessions binding one name at once: the first to get here wins.
+            refusal = self._bind_conflict(name, b, native=False)
+            if refusal:
+                return {"ok": False, "err": refusal + "; it keeps the name until it releases it or ends",
+                        "bound": None, "already": True, "held": True}
+            with self.mu:
+                ent = self.identities.get(name)
+                if not ent or ent.get("kind") != "local" or ent.get("boxed"):
+                    return {"ok": False, "err": "%s is not a local identity here" % name}
+                seat = ent.get("seat")
+                prev = ent.get("session")
+                same = bool(prev) and self._same_session(prev, b)
+                if not seat and not same:
+                    # One hold of the lock with the seat check: `seat bind`
+                    # sets a seat and ends a binding under this lock too.
+                    ent["session"] = b
+            if seat:
+                # A seat was bound to the name while this claim was made.
+                return self._seat_refusal(name, seat)
+            if not same:
+                self._persist_identities()
+        if same:
+            b = prev
+        else:
+            self.log("bound", name, "to the Claude Code session in pid", b["pid"],
+                     "(moved from pid %s)" % prev.get("pid") if prev else "")
+        # Mail that waited for the name goes to the session at once.
+        threading.Thread(target=self._safe_deliver, args=(name,), daemon=True).start()
+        return dict(r, bound={"pid": b["pid"], "sessionId": b.get("sessionId")},
+                    moved_from=(prev.get("pid") if prev and not same else None))
+
+    def _arrival(self, name):
+        """How `name`'s mail reaches its agent now, in words, for a claim that
+        binds no session; None when it waits to be pulled. In delivery's own
+        order: a session first, then the seat relay."""
+        sess, how = self._route(name)
+        if sess and how == "native" and self._genuine_session(sess):
+            return ("its mail is pushed natively to the session that carries the name (pid %s), so "
+                    "there is nothing to pull" % sess.get("pid"))
+        if sess and how == "native":
+            return ("its mail goes to that sidecar (pid %s), as in 0.7.0, and a pull of it is refused"
+                    % sess.get("pid"))
+        if sess:
+            return "its mail is pushed to the session that claimed it (pid %s)" % sess.get("pid")
+        with self.mu:
+            ent = dict(self.identities.get(name) or {})
+        if ent.get("seat") and ent.get("seat_relay"):
+            return ("its mail is typed into seat %s (its relay is on), so there is nothing to pull"
+                    % ent["seat"])
+        return None
+
+    @staticmethod
+    def _seat_refusal(name, seat):
+        return {"ok": False, "held": True, "bound": None,
+                "err": ("%s is bound to a worker's seat (%s): its mail goes to the agent there, so this "
+                        "session may not claim it, pull it or read it. Choose another name; if that worker "
+                        "is gone, release the name (com8 release %s) and claim it again"
+                        % (name, seat, name))}
+
+    def _runs_in_seat(self, pid, seat):
+        """Is process `pid` the process in `seat` (a pane of this daemon's own
+        tmux server), or one of its descendants? False whenever that cannot be
+        measured: a remote seat, no tmux, or an unreadable process table."""
+        if not re.match(r"%[0-9]+\Z", str(seat)):
+            return False
+        try:
+            pane = self._seat_drv()._field(seat, "#{pane_pid}")
+        except Exception:
+            return False
+        chain = _ancestor_pids(pid) if pane.isdigit() else None
+        return bool(chain) and int(pane) in chain
+
     def _workspace_of(self, name):
         with self.mu:
             ent = self.identities.get(name) or {}
@@ -2142,7 +2893,7 @@ class Com8:
         and the in-box shim clears its spool on ack. The from-rewrite happens
         here — a guest path means nothing on the host; attribution is the boxed
         identity itself."""
-        out_sock = self.path("boxes", name, "outbox.sock")
+        out_sock = self.box_dir(name, "outbox.sock")
         backoff = 1.0
 
         def still_boxed():
@@ -2216,7 +2967,7 @@ class Com8:
             backoff = min(backoff * 2, 15.0)
 
     def _box_deadletter(self, name, frame):
-        d = self.path("boxes", name, "dead")
+        d = self.box_dir(name, "dead")
         os.makedirs(d, exist_ok=True)
         try:
             _atomic_write(os.path.join(d, "%d-%s.json" % (
@@ -2272,27 +3023,43 @@ class Com8:
             threading.Thread(target=self._identity_server, args=(name, srv),
                              daemon=True).start()
 
+    def _note_short_sock(self, name):
+        with self.mu:
+            sock = (self.identities.get(name) or {}).get("sock") or ""
+        if os.path.basename(sock).startswith("c8h-"):
+            self.log("name", name, "does not fit", self.sockdir, "— answering at the short socket", sock)
+
     def _load_identities(self):
         data = _read_json(self.path("identities.json"), {})
         for name in sorted(data):
             e = data.get(name) or {}
             if e.get("kind") == "proxy" and e.get("home"):
                 if not self._ensure_proxy(name, e["home"]):
-                    self.log("re-proxy failed:", name)
+                    # Kept on file and reported (status, doctor), never dropped.
+                    why = self._bind_errs.pop(name, None) or "could not be restored"
+                    self.log("re-proxy failed (kept, not answering):", name, why)
+                    self._parked_idents[name] = e
+                    self._parked_why[name] = why
+                else:
+                    self._note_short_sock(name)
                 continue
             r = self._do_claim(name, boxed=bool(e.get("boxed")))
             if not r.get("ok"):
-                self.log("re-claim failed:", name, r.get("err"))
+                self.log("re-claim failed (kept, not answering):", name, r.get("err"))
                 self._parked_idents[name] = e   # keep it — never erase on persist
+                self._parked_why[name] = r.get("err") or "could not be restored"
                 continue
+            self._note_short_sock(name)
             with self.mu:
                 if name in self.identities:
                     # claimed_at first: _do_claim above stamped a fresh
                     # time.time(), so without restoring it every daemon restart
                     # reset the age of every address to zero.
+                    # A session binding comes back as it was saved; the
+                    # first look at it ends it if its session has gone.
                     for k in ("claimed_at", "seat", "seat_relay", "aliases",
                               "workspace", "place", "surface", "card",
-                              "supervision"):
+                              "supervision", "session"):
                         if e.get(k) is not None:
                             self.identities[name][k] = e[k]
         self._persist_identities()
@@ -2354,11 +3121,12 @@ class Com8:
                     self.log("proxy cap: not minting", name,
                              "(%d @%s proxies, cap %d)" % (n, qual, cap))
                     return None
-            sock = self.identity_sock(name)
+            sock = self.identity_sock(name, short_ok=True)
             try:
                 srv = self.bind_unix(sock)
             except OSError as e:
                 self.log("proxy bind failed:", name, e)
+                self._bind_errs[name] = str(e)
                 return None
             ent = {"sock": sock, "claimed_at": time.time(), "_srv": srv,
                    "kind": "proxy", "home": device}
@@ -2669,7 +3437,9 @@ class Com8:
         key (ssh-keygen -Y over the canonical sig-less bytes), so an acceptor
         can prove the handle inside belongs to the key inside — and pin a
         fingerprint recomputed from that key, never a claimed string."""
-        addr = "%s@%s" % (getpass_user(), self.device)
+        # How a peer dials us is the dial host, not the device name: the name
+        # may be the neutral default, which is no hostname.
+        addr = "%s@%s" % (getpass_user(), self_dial_host(self.device))
         try:
             priv, pub, fp = self._fleet_key()
         except Exception as e:
@@ -2760,7 +3530,9 @@ class Com8:
         idf = ent.get("identity_file")
         if idf:
             cmd += ["-i", idf, "-o", "IdentitiesOnly=yes"]
-        cmd += ["-L", "%s:%s" % (lsock, rin), addr]
+        # `--` ends ssh's options: the address is the destination, never an
+        # option, whatever it holds (_ssh_addr_error refuses one sooner).
+        cmd += ["-L", "%s:%s" % (lsock, rin), "--", addr]
         return cmd
 
     def _remote_home(self, addr, identity_file=None):
@@ -2770,7 +3542,7 @@ class Com8:
             # on an ssh agent the daemon does not have under launchd/systemd.
             cmd += ["-i", identity_file, "-o", "IdentitiesOnly=yes"]
         try:
-            out = subprocess.run(cmd + [addr, "echo $HOME"],
+            out = subprocess.run(cmd + ["--", addr, "echo $HOME"],
                                  capture_output=True, text=True, timeout=15)
             home = (out.stdout or "").strip().splitlines()
             return home[-1] if home and out.returncode == 0 else None
@@ -2786,6 +3558,9 @@ class Com8:
         addr = ent.get("addr")
         if not addr:
             return None
+        bad = _ssh_addr_error(addr)
+        if bad:
+            raise OSError("refusing to dial %s: %s" % (device, bad))
         lsock = self.path("links", device + ".sock")
         proc = self.ssh_procs.get(device)
         if proc is not None and proc.poll() is None and os.path.exists(lsock):
@@ -2824,11 +3599,21 @@ class Com8:
 
     def _do_link(self, device, addr=None, sock=None, print_cmd=False,
                  allow_seats=None, fleet=False, remote_in=None,
-                 identity_file=None, key_fp=None, handle=None, card_v=None):
+                 identity_file=None, key_fp=None, handle=None, card_v=None,
+                 repoint=False):
         if not self._DEV_RE.match(device or ""):
             return {"ok": False, "err": "invalid device name"}
         if device == self.device:
             return {"ok": False, "err": "refusing to link to self"}
+        # The address becomes ssh's destination. A link request reaches this
+        # daemon from any same-user process (and a peer's card supplies one),
+        # and a stored record is replayed through here at start, so this is
+        # where every address enters the daemon: check it before anything is
+        # bound, stored or dialed. A refused stored record stays parked.
+        if addr not in (None, ""):
+            bad = _ssh_addr_error(addr)
+            if bad:
+                return {"ok": False, "err": "refusing link %s: %s" % (device, bad)}
         # Seat-control grant: opt-in per link, upgradable in place. None = keep
         # the current grant; True/False = set it. A link carries mail by default;
         # driving this device's seats from the far side requires an explicit grant.
@@ -2847,6 +3632,58 @@ class Com8:
             return {"ok": True,
                     "cmd": self._ssh_cmd(device, addr or stored.get("addr") or "<ADDR>",
                                          stored.get("remote_home"))}
+        # A link names ONE device, by name only (a device link has no key; a
+        # fleet link pins its peer's key). Pointing an existing link at another
+        # address or socket may be ANOTHER device that calls itself by the same
+        # name (a cloned machine, two devices left with one name), and mail and
+        # any seat-control grant would follow it silently. A matching key does
+        # not prove the new address: public keys are public, and an unsigned
+        # card can pair a peer's real key with any address. So every move needs
+        # the caller's confirmation (repoint), whatever the key, and a confirmed
+        # move drops the seat grant unless this request grants it again. A link
+        # with no transport yet is filled in.
+        #
+        # A different key is refused even with repoint: the grants made to this
+        # fleet are pinned to the old key (_pin_grant_fp), so a re-keyed link
+        # would refuse all its inbound mail. The one re-key path is the
+        # documented ceremony: `com8 federate revoke NAME` (which clears the pin)
+        # and connecting again.
+        old = (prior.get("addr") or None, prior.get("sock") or None)
+        if not addr and not sock:
+            # A request without a transport changes the link in place (a seat
+            # grant, a key file): it keeps the transport it has. Erasing it
+            # would leave a link that any later address "fills in" unconfirmed.
+            addr, sock = old
+        moved = bool((addr or sock) and any(old) and (addr or None, sock or None) != old)
+        rekeyed = bool(key_fp and prior.get("key_fp") and key_fp != prior.get("key_fp"))
+        # Card and peer values (an address, a card's inbound folder, a key
+        # fingerprint) reach these messages, and the commands in them are meant
+        # to be pasted: every value is shell-quoted, so a hostile card cannot
+        # hide shell syntax in a command a person runs.
+        q = shlex.quote
+        if rekeyed:
+            return {"ok": False, "refused": "rekey",
+                    "err": ("link %s is pinned to key %s; refusing key %s, even with --repoint. "
+                            "If %s really changed its key, run `com8 federate revoke %s` (it "
+                            "removes the link and the old key's pin; grants stay) and connect "
+                            "again with its new card, confirming it out of band."
+                            % (q(device), q(prior.get("key_fp")), q(key_fp), q(device), q(device)))}
+        repointed = moved
+        if repointed and not repoint:
+            new_t = ("--addr %s" % q(addr)) if addr else ("--sock %s" % q(sock))
+            again = (" A card asked for this move: after that command, accept the card again "
+                     "(`com8 connect` or `com8 federate accept`), so the link also takes the "
+                     "card's inbound folder." if kind == "fleet" else "")
+            return {"ok": False, "refused": "repoint",
+                    "err": ("link %s already points at %s; refusing to re-point it to %s. If it "
+                            "is the same device at a new address, confirm with `com8 link %s %s "
+                            "--repoint` (its seat-control grant is reset unless you add "
+                            "--allow-seats).%s If it is another device, give one of them another "
+                            "name (COM8_SELF on that device) first."
+                            % (q(device), q(old[0] or old[1]), q(addr or sock), q(device), new_t,
+                               again))}
+        if repointed and allow_seats is None:
+            prior_grant = False
         if device not in self.link_in:
             srv = self.bind_unix(self.link_in_sock(device))
             self.link_in[device] = srv
@@ -2878,9 +3715,9 @@ class Com8:
                                   "created_at": time.time()}
         self._persist_links()
         self.out_ev.set()
-        self.log("linked %s:" % kind, device, "->", sock or addr or "?",
-                 "(seats %s)" % ("granted" if grant else "denied"))
-        return {"ok": True, "allow_seats": grant, "kind": kind}
+        self.log("%s %s:" % ("re-pointed" if repointed else "linked", kind), device, "->",
+                 sock or addr or "?", "(seats %s)" % ("granted" if grant else "denied"))
+        return {"ok": True, "allow_seats": grant, "kind": kind, "repointed": repointed}
 
     def _do_unlink(self, device):
         with self.mu:
@@ -2972,7 +3809,7 @@ class Com8:
                 try:
                     resp = self._recv_envelope(device, env)
                 except Exception as e:
-                    self.log("recv envelope failed:", device, e)
+                    self.log("recv envelope failed:", device, _shown(str(e), 500))
                     resp = {"ok": False, "err": str(e)}
         if resp is not None:
             try:
@@ -3060,11 +3897,18 @@ class Com8:
             # A reply routed home from a remote target: resolve the pending ask
             # (by corr) and store durably in the asker's inbox.
             corr = env.get("corr") or ""
-            self._fill_ask(corr, text, proxy_name)
             if not local_to:
                 if fleet:
                     return {"ok": False, "err": "unknown or ungranted"}
-                self._do_claim(to)  # device link: auto-claim as before
+                # Device link: auto-claim as before, and honour a refusal as
+                # the message path does: nothing is stored for a name that
+                # cannot be claimed (one that would leave the mail folder).
+                r = self._do_claim(to)
+                if not r.get("ok"):
+                    self.log("reply refused via", device, "for", _quoted(to), ":", r.get("err"))
+                    return {"ok": False, "err": "cannot claim %s: %s" % (_quoted(to), r.get("err"))}
+            self._fill_ask(corr, text, proxy_name)
+            # Pushed as well, as in _do_reply: a reply is never dropped.
             self._store(to, {"ts": time.time(), "msg_id": mid, "from": "",
                              "from_name": proxy_name, "via": device,
                              "text": text, "corr": corr})
@@ -3092,7 +3936,8 @@ class Com8:
                 return {"ok": False, "err": "unknown or ungranted"}
             r = self._do_claim(to)  # device link: local mail never bounces
             if not r.get("ok"):
-                return {"ok": False, "err": "cannot claim %s: %s" % (to, r.get("err"))}
+                self.log("message refused via", device, "for", _quoted(to), ":", r.get("err"))
+                return {"ok": False, "err": "cannot claim %s: %s" % (_quoted(to), r.get("err"))}
             self.log("auto-claimed", to, "for inbound mail via", device)
         entry = {"ts": time.time(), "msg_id": mid, "from": "",
                  "from_name": proxy_name, "via": device, "text": text}
@@ -3344,7 +4189,7 @@ class Com8:
                             os.replace(fp, os.path.join(dead, fn))
                         except OSError:
                             pass
-                        self.log("link", dev, "dead-lettered", fn, "—", e)
+                        self.log("link", dev, "dead-lettered", fn, "—", _shown(str(e), 500))
                         continue
                     except (OSError, ValueError) as e:
                         st["backoff_s"] = (1 if not st.get("backoff_s")
@@ -3384,6 +4229,19 @@ class Com8:
         # was measured before: this daemon's own sockets, a boxed agent's
         # published socket, the session a name resolves to, and every session
         # of a name that has more than one.
+        # A name no live session carries natively is routed to the session its
+        # claim bound, when that one is live: it is measured as well.
+        binds = {}
+        for n, sockp, claimed, kind, home, seat, boxed in items:
+            with self.mu:
+                b = (self.identities.get(n) or {}).get("session")
+            if kind == "proxy" or boxed or not b:
+                continue
+            bstate, brec = self._binding_state(b)
+            if bstate == "ended":
+                self._end_binding(n, b, "its session is gone")
+            else:
+                binds[n] = (b, bstate, brec)
         wanted = list(own.values()) if fresh_probe else []
         for n, sockp, claimed, kind, home, seat, boxed in items:
             if kind == "proxy":
@@ -3393,6 +4251,8 @@ class Com8:
                 wanted.append(sockp)
             elif len(cands) > 1 or (cands and fresh_probe):
                 wanted.extend(d.get("messagingSocketPath") or "" for d in cands)
+            if fresh_probe and n in binds and binds[n][1] == "live":
+                wanted.append(binds[n][2]["messagingSocketPath"])
         measured = probe_many(wanted)
         for label, p in own.items():
             st = measured[p] if fresh_probe else "unknown"
@@ -3421,7 +4281,14 @@ class Com8:
                 }
                 continue
             cands = smap.get(n) or []
-            sess = self._choose_session(cands, measured)
+            # As `_route`: a genuine native session, then the bound one, then a plant.
+            genuine, planted = self._native_split(cands)
+            sess = self._choose_session(genuine, measured)
+            bind = binds.get(n)
+            if not sess and bind and bind[1] == "live":
+                sess = dict(bind[2], bound=True)
+            if not sess:
+                sess = self._choose_session(planted, measured)
             if sess and fresh_probe:
                 alive = measured[sess["messagingSocketPath"]] == "live"
                 state, prov = ("live", "probed") if alive else ("stored", "probed")
@@ -3440,11 +4307,19 @@ class Com8:
                           "session": ({"pid": sess.get("pid"),
                                        "socket": sess.get("messagingSocketPath"),
                                        "kind": sess.get("kind"),
-                                       "startedAt": sess.get("startedAt")}
+                                       "startedAt": sess.get("startedAt"),
+                                       "bound": bool(sess.get("bound"))}
                                       if sess else None)},
                 "inbox": {"count": count, "undelivered": max(0, count - cur)},
                 "seat": seat,
                 "surface": self._measure_surface(seat),
+                # The session that claimed this name for itself, if any: live,
+                # elsewhere (it shows another conversation) or away (its record
+                # or socket cannot be read now). A natively named live session
+                # still comes first.
+                "bound_session": ({"pid": bind[0].get("pid"),
+                                   "sessionId": bind[0].get("sessionId"),
+                                   "state": bind[1]} if bind else None),
             }
         with self.mu:
             linkents = {d: dict(e) for d, e in self.links.items()}
@@ -3471,7 +4346,8 @@ class Com8:
         with self.mu:
             u = self.user
         return {"ok": True,
-                "self": {"device": self.device, "pid": self.pid,
+                "self": {"device": self.device, "device_source": self.device_source,
+                         "pid": self.pid,
                          "user": ({"handle": u.get("handle"),
                                    "display": u.get("display")} if u else None),
                          "version": COM8_VERSION,
@@ -3479,8 +4355,15 @@ class Com8:
                          "release": COM8_RELEASE.get("version"),
                          "source_commit": (COM8_RELEASE.get("source") or {}).get("commit"),
                          "state_root": self.root, "sock_dir": self.sockdir,
+                         "sock_dir_source": self.sockdir_source,
+                         "name_room": self.name_room(),
                          "socks": socks},
                 "identities": idents,
+                # Names kept on file that this daemon could not restore: they
+                # are not answering, and say why (release or rename them).
+                "parked": {n: {"kind": (e or {}).get("kind", "local"),
+                               "err": self._parked_why.get(n) or "could not be restored"}
+                           for n, e in dict(self._parked_idents).items()},
                 "links": links,
                 "ts": time.time()}
 
@@ -3506,11 +4389,17 @@ class Com8:
             return self._do_wait(req.get("name", ""),
                                  float(req.get("timeout") or 60),
                                  after_msg_id=req.get("after_msg_id"))
+        if op == "claim" and req.get("mcp_session") is not None:
+            return self._do_claim_for_session(req.get("name", ""), req.get("mcp_session"),
+                                              boxed=bool(req.get("boxed")),
+                                              cwd=req.get("cwd"),
+                                              worktree=bool(req.get("worktree")))
         if op == "claim":
             return self._do_claim(req.get("name", ""),
                                   boxed=bool(req.get("boxed")),
                                   cwd=req.get("cwd"),
-                                  worktree=bool(req.get("worktree")))
+                                  worktree=bool(req.get("worktree")),
+                                  short_ok=False)
         if op == "release":
             return self._do_release(req.get("name", ""))
         if op == "describe":
@@ -3562,7 +4451,8 @@ class Com8:
                                  identity_file=req.get("identity_file"),
                                  key_fp=req.get("key_fp"),
                                  handle=req.get("handle"),
-                                 card_v=req.get("card_v"))
+                                 card_v=req.get("card_v"),
+                                 repoint=bool(req.get("repoint")))
         if op == "move":
             # The MCP face can't shell out, so the daemon runs the SAME shared
             # orchestration, dispatching its own ops instead of socket calls.
@@ -3605,7 +4495,9 @@ class Com8:
             return self._do_unlink(req.get("device", ""))
         if op == "stop":
             threading.Thread(target=self._delayed_stop, daemon=True).start()
-            return {"ok": True, "stopping": True}
+            # The pid lets the caller wait for this process to exit: the reply
+            # comes before the shutdown, which still holds the lock.
+            return {"ok": True, "stopping": True, "pid": self.pid}
         return {"ok": False, "err": "unknown op: %r" % op}
 
     def _delayed_stop(self):
@@ -3735,9 +4627,21 @@ class Com8:
                 except Exception as e:
                     self.log("plant failed:", name, e)
                 continue
-            sess = self._choose_session(smap.get(name) or [])
-            if sess:
+            sess, how = self._route(name, smap)
+            if how == "native":
                 self._unplant(name)
+                try:
+                    self._deliver_pending(name, sess)
+                except Exception as e:
+                    self.log("drain failed:", name, e)
+            elif how == "bound":
+                # The session that claimed the name carries another name
+                # natively, so our sidecar stays: native discovery keeps
+                # resolving the name to our socket, which stores and pushes.
+                try:
+                    self._plant(name)
+                except Exception as e:
+                    self.log("plant failed:", name, e)
                 try:
                     self._deliver_pending(name, sess)
                 except Exception as e:
@@ -3806,8 +4710,19 @@ class Com8:
         # main thread may already hold (a handler calling it would deadlock).
         signal.signal(signal.SIGTERM, self._on_signal)
         signal.signal(signal.SIGINT, self._on_signal)
-        self.log("com8 starting: device=%s pid=%d root=%s sockdir=%s"
-                 % (self.device, self.pid, self.root, self.sockdir))
+        self.log("com8 starting: device=%s (%s) pid=%d root=%s sockdir=%s (%s)"
+                 % (self.device, self.device_source, self.pid, self.root, self.sockdir,
+                    self.sockdir_source))
+        if not _CLAUDE_ADDRESS_RE.match(self.sockdir):
+            self.log("warning: Claude Code refuses a reply address with characters other than "
+                     "letters, digits and %:_/.- — sessions may not answer names planted in",
+                     self.sockdir, "; set COM8_SOCK_DIR to a plain path")
+        # Saved once the singleton is ours: a daemon that loses the race must
+        # not write, and the next start without COM8_SELF keeps this name.
+        try:
+            save_device(self.root, self.device, self.device_source)
+        except OSError as e:
+            self.log("device name not saved:", e)
         self.user = load_user(self.root)
         if self.user:
             self.log("user: @%s" % self.user.get("handle"))
@@ -3846,20 +4761,95 @@ def _authkeys_path():
 _PUBKEY_RE = re.compile(
     r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|"
     r"ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com) "
-    r"[A-Za-z0-9+/]+={0,3}( [^\r\n]*)?$")
-_IP_RE = re.compile(r"^[0-9a-fA-F:.]{3,45}$")
+    r"[A-Za-z0-9+/]+={0,3}( [^\r\n]*)?\Z")  # \Z: `$` would pass a trailing newline
+_IP_RE = re.compile(r"^[0-9a-fA-F:.]{3,45}\Z")  # \Z: `$` would pass a trailing newline
+
+
+# Text written on another machine is shown only through com8_text: _shown for
+# a one-line value, _shown_body / _framed for a message body or a screen.
+_shown = com8_text.shown
+_escaped = com8_text.escaped
+_quoted = com8_text.quoted
+_shown_body = com8_text.shown_body
+_framed = com8_text.framed
+
+
+def _err_text(r, default="failed"):
+    """A daemon's error for the terminal, at every CLI print of one. It can
+    carry another machine's words (a send or reply relayed to a far daemon, a
+    link, a seat), so it is one line through _shown: a trailing line break is
+    dropped, and no control character and no line break of its own reach the
+    screen. A link's re-point and re-key refusals are shown whole: they hold a
+    command to paste and up to three addresses, and their last sentence is the
+    advice the refusal exists for. Their cap is only for pathological input."""
+    err = r.get("err") or default
+    if isinstance(err, str):
+        err = err.rstrip("\n")
+    return _shown(err, 1500 if r.get("refused") in ("repoint", "rekey") else 500)
+
+
+_SSH_ADDR_CHARS = re.compile(r"[A-Za-z0-9_.@:%+/\[\]-]{1,255}\Z")
+
+
+def _ssh_addr_error(addr):
+    """Why `addr` is unsafe to hand ssh, scp or rsync as a destination, or
+    None when it is safe. The one check at every point an address enters COM8:
+    a link request or a stored link record (the daemon), pair, adopt, move,
+    and a peer's card.
+
+    A link (and so a card) takes OpenSSH's own forms, since only ssh dials
+    it: [user@]host (a name, a Host alias, an IPv4 or IPv6 literal, with an
+    optional %zone) and ssh://[user@]host[:port]. ssh does not read a plain
+    `user@host:port` as a port; that form fails at ssh exactly as it always
+    did. pair, adopt and move also copy files, with scp or rsync, which read
+    `host:path`: they take only a plain user@host (_plain_addr_error), and an
+    IP literal, a port or an ssh:// address needs a Host alias there.
+
+    ssh reads an argument that begins with '-' as an OPTION: -oProxyCommand=…
+    would run a command from this unsandboxed process. Every call site also
+    puts `--` before the address, but rsync hands `user@host:path` to ssh as
+    `-l user host`, so neither the address nor its user or host part may begin
+    with '-'. Whitespace and control characters never occur in a host name;
+    in an argv, a log line or a remote shell command they only smuggle. ssh
+    percent-decodes the user of an ssh:// address, which would get past every
+    check here, so an ssh:// address may not contain '%' at all (a %zone needs
+    the plain form)."""
+    if not isinstance(addr, str):
+        return "address is not text"
+    if not addr:
+        return "address is empty"
+    if addr.startswith("-"):
+        return "address %s starts with '-'; ssh would read it as an option" % _quoted(addr)
+    if any(c.isspace() for c in addr):
+        return "address %s contains whitespace" % _quoted(addr)
+    if any(ord(c) < 32 or 127 <= ord(c) < 160 for c in addr):
+        return "address %s contains a control character" % _quoted(addr)
+    uri = addr[:6].lower() == "ssh://"
+    if uri and "%" in addr:
+        return ("address %s is an ssh:// address with '%%': ssh decodes "
+                "%%-escapes in it, so write the user and host plainly" % _quoted(addr))
+    rest = addr[6:] if uri else addr
+    user, at, host = rest.rpartition("@")
+    if at and not user:
+        return "address %s has an empty user name" % _quoted(addr)
+    if user.startswith("-"):
+        return ("address %s has a user name that starts with '-'; ssh would "
+                "read it as an option" % _quoted(addr))
+    if not host:
+        return "address %s has no host" % _quoted(addr)
+    if host.startswith("-"):
+        return ("address %s has a host that starts with '-'; ssh would read "
+                "it as an option" % _quoted(addr))
+    if not _SSH_ADDR_CHARS.match(addr):
+        return ("address %s is not [user@]host: use letters, digits and "
+                ". _ - @ : %% + / [ ] only (at most 255)" % _quoted(addr))
+    return None
 
 
 def _valid_ssh_addr(addr):
-    """An ssh login target safe to pass positionally: [user@]host, no option-
-    shaping. Rejects a leading dash (ssh would read it as -oProxyCommand=…)
-    and any whitespace/control char — the guard connect needs on a card's
-    peer-controlled `addr`, matching what pair and move already enforce."""
-    if not addr or not isinstance(addr, str):
-        return False
-    if addr[0] == "-" or any(c.isspace() for c in addr):
-        return False
-    return bool(re.match(r"^[A-Za-z0-9_.@:%+/-]{1,255}\Z", addr))
+    """True when `addr` is safe to pass to ssh as a destination (see
+    _ssh_addr_error for the rules and the reasons)."""
+    return _ssh_addr_error(addr) is None
 
 
 def _card_fp(pubkey):
@@ -3921,6 +4911,111 @@ def _verify_card_v2(card):
     return True, fp, None
 
 
+def _card_signature_fp(card, v, allow_unsigned, noun="card"):
+    """The one signature gate for a peer's card, shared by `connect` and
+    `federate accept`. Returns (fp, None) with fp RECOMPUTED from the card's
+    own key, or (None, refusal). A v2 card must verify; a v1 card is refused
+    unless the human passed --allow-unsigned, and then a warning is printed.
+
+    What it proves: a v2 card is signed by the key it carries, so a valid
+    signature shows its fields (handle, device, addr, inbound path) were not
+    changed after signing. It does NOT show who made the card: anyone can
+    mint a key and sign a card with it. Only the fingerprint, confirmed with
+    the person out of band, ties the key to them."""
+    if v >= 2:
+        okv, fp, err = _verify_card_v2(card)
+        if not okv:
+            return None, "refusing %s: %s" % (noun, err)
+        return fp, None
+    if not allow_unsigned:
+        return None, ("refusing an UNSIGNED (v1) card — nothing shows its fields "
+                      "came from the holder of its key.\nIf you trust the channel "
+                      "it came over, re-run with --allow-unsigned.")
+    fp = _card_fp(card.get("pubkey"))
+    if not fp:
+        return None, "refusing card: cannot fingerprint its key"
+    sys.stderr.write("WARNING: unsigned v1 card accepted on your explicit "
+                     "--allow-unsigned; the fingerprint below was recomputed "
+                     "from its key.\n")
+    return fp, None
+
+
+def _has_control(text):
+    return any(ord(c) < 32 or 127 <= ord(c) < 160 for c in text)
+
+
+def _card_fields_error(card, addr="required"):
+    """Every peer-written card field that a key install or a link will use,
+    checked together, so connect and federate accept refuse a bad card
+    BEFORE anything (authorized_keys included) is written, and never with a
+    traceback. `addr` is "required", "optional" (accept: a card without one
+    still links, inbound only) or "skip" (connect --direct). Returns None or
+    the refusal."""
+    if addr == "required" or (addr == "optional" and card.get("addr") not in (None, "")):
+        bad = _ssh_addr_error(card.get("addr"))
+        if bad:
+            return "refusing card: %s" % bad
+    idir = card.get("inbound_dir")
+    if not isinstance(idir, str) or not idir:
+        return "refusing card: its inbound_dir is missing or not text"
+    if _has_control(idir):
+        return "refusing card: its inbound_dir contains a control character"
+    if not idir.startswith("/"):
+        return "refusing card: its inbound_dir %s is not an absolute path" % _quoted(idir)
+    pub = card.get("pubkey")
+    if pub is not None and (not isinstance(pub, str) or not _PUBKEY_RE.match(pub)):
+        return "refusing card: its pubkey is not a single well-formed ssh key"
+    ip = card.get("tailscale_ip")
+    if ip not in (None, "") and (not isinstance(ip, str) or not _IP_RE.match(ip)):
+        return "refusing card: its tailscale_ip is not an IP"
+    for name in ("fleet", "user", "device", "fingerprint"):
+        value = card.get(name)
+        if value is not None and not isinstance(value, str):
+            return "refusing card: its %s is not text" % name
+        if value and _has_control(value):
+            return "refusing card: its %s contains a control character" % name
+    if card.get("sig") is not None and not isinstance(card.get("sig"), str):
+        return "refusing card: its sig is not text"  # armored text: lines are expected
+    return None
+
+
+def _card_version(card):
+    """A card's version as an int (absent or 0 means 1), or None when it is
+    anything but a JSON integer: `int("2\n")` would quietly read 2."""
+    v = card.get("v")
+    if v in (None, 0):
+        return 1
+    if isinstance(v, bool) or not isinstance(v, int):
+        return None
+    return v
+
+
+def _fleet_petname_error(name, fp, mine):
+    """May `name` become, or stay, a fleet link pinned to key `fp`? The one
+    guard connect and federate accept share (`mine` is this device's own
+    card). A petname is never one of this user's own names; never shadows a
+    device link, which would turn the route to your own device into a route
+    to a stranger's host; and never moves to a different key without
+    `federate revoke` first. Returns (refusal or None, already linked)."""
+    if name in [n for n in (mine.get("user"), mine.get("fleet")) if n]:
+        return "refusing: @%s is YOUR OWN handle" % name, False
+    if name == mine.get("device"):
+        return "refusing: %s is one of your device names" % name, False
+    links = _read_json(os.path.join(state_root(), "links.json"), {})
+    prior = links.get(name) if isinstance(links, dict) else None
+    if not isinstance(prior, dict) or not prior:
+        return None, False
+    if prior.get("kind") != "fleet":
+        return ("refusing: %r is already a device link here — a handle may not "
+                "shadow a device (collision)" % name), False
+    if prior.get("key_fp") and prior["key_fp"] != fp:
+        return ("refusing: @%s is already bound to a different key (%s).\n"
+                "A re-key never happens silently — if this is real, `com8 "
+                "federate revoke %s` first, and re-confirm out of band."
+                % (name, prior["key_fp"], name)), False
+    return None, True
+
+
 def _authkeys_add(pubkey, peer_fleet, from_ip):
     """Append the peer's forward-only key so THEY can dial into us. restrict =
     deny-all; port-forwarding re-grants exactly the transport; the forced command
@@ -3936,7 +5031,7 @@ def _authkeys_add(pubkey, peer_fleet, from_ip):
         raise ValueError("refusing card: pubkey is not a single well-formed ssh key")
     if from_ip and not _IP_RE.match(from_ip):
         raise ValueError("refusing card: tailscale_ip is not an IP")
-    if not re.match(r"^[a-z0-9][a-z0-9._-]{0,63}$", peer_fleet or ""):
+    if not re.match(r"^[a-z0-9][a-z0-9._-]{0,63}\Z", peer_fleet or ""):
         raise ValueError("refusing card: bad fleet name")
     marker = "com8-fleet:%s" % peer_fleet
     p = _authkeys_path()
@@ -3981,7 +5076,7 @@ def _pair_ssh(addr, cmd, timeout=25):
     """One far-host command over batch ssh (never prompts). Returns (rc, out)."""
     try:
         r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-                            addr, cmd], capture_output=True, text=True,
+                            "--", addr, cmd], capture_output=True, text=True,
                            timeout=timeout)
         return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
     except (subprocess.TimeoutExpired, OSError) as e:
@@ -4002,12 +5097,18 @@ def _cli_adopt(args):
     if err:
         print("adopt: %s" % err)
         return 1
+    err = _plain_addr_error(addr, "adopt copies the kernel with scp")
+    if err:
+        print("adopt: %s" % err)
+        return 1
     if spawn_name and not re.match(r"[a-z0-9][a-z0-9._-]{0,63}\Z", spawn_name):
         print("adopt: bad agent name %r" % spawn_name)
         return 1
 
     mydev = self_device() or "?"
-    my_addr = "%s@%s" % (getpass_user(), mydev)
+    # The far device dials the hub at its dial host (pair uses the same
+    # default), never at a device name that may not be a hostname.
+    my_addr = "%s@%s" % (getpass_user(), self_dial_host(mydev))
     here_dir = os.path.dirname(os.path.abspath(__file__))
     missing = ha.hub_missing_files(here_dir)
     if missing:
@@ -4043,7 +5144,7 @@ def _cli_adopt(args):
     rc, out = ha._run_ssh(addr, ha.probe_script(my_addr, hub_material),
                           timeout=45)
     if rc != 0 and "=" not in out:
-        print("  probe                    FAILED (%s)" % out.strip()[:120])
+        print("  probe                    FAILED (%s)" % _shown(out.strip(), 120))
         print("  fix: make `ssh %s true` work, then re-run." % addr)
         if rc == 124 or "tailscale" in out.lower():
             # A HANG (rather than a refusal) on a tailnet device is almost
@@ -4162,12 +5263,12 @@ def _cli_pair(args):
     if not pos:
         sys.stderr.write("usage: communicate com8 pair <user@host> "
                          "[--addr-me user@host] [--no-install] [--no-persist] "
-                         "[--force-handle] [--dry-run]\n")
+                         "[--force-handle] [--repoint] [--dry-run]\n")
         return 1
     addr = pos[0]
-    if addr.startswith("-"):
-        # A leading dash would be consumed by ssh as an option (-oProxyCommand=…).
-        sys.stderr.write("bad address %r\n" % addr)
+    bad = _plain_addr_error(addr, "pair copies the kernel with scp")
+    if bad:
+        sys.stderr.write("pair: %s\n" % bad)
         return 1
 
     def flagval(flag):
@@ -4177,15 +5278,24 @@ def _cli_pair(args):
 
     name_override = flagval("--name")
     addr_me = flagval("--addr-me")
+    if addr_me is not None:
+        # The far device dials this address back (its own ssh, its own link).
+        bad = _ssh_addr_error(addr_me)
+        if bad:
+            sys.stderr.write("pair: --addr-me: %s\n" % bad)
+            return 1
     dry = "--dry-run" in args
     no_install = "--no-install" in args
     no_persist = "--no-persist" in args
     force_handle = "--force-handle" in args
+    # Confirms that an existing link of the same name may move to this address
+    # (the same device, moved); without it a link never re-points (_do_link).
+    repoint = "--repoint" in args
     far_home = os.environ.get("COM8_PAIR_FAR_HOME")
 
     if dry:
         print("pair %s — the plan (nothing will be run):" % addr)
-        print("  [1/7] ssh reachability      ssh -o BatchMode=yes %s true" % addr)
+        print("  [1/7] ssh reachability      ssh -o BatchMode=yes -- %s true" % addr)
         print("  [2/7] far daemon            probe an installed release, the staged "
               "kernel, `communicate com8`; start it, or stage v%s (never over an "
               "installed release or a foreign service definition)" % COM8_VERSION)
@@ -4328,7 +5438,7 @@ def _cli_pair(args):
 
     def stage_kernel():
         _pair_ssh(addr, "mkdir -p %s" % far_stage_dir)
-        r = subprocess.run(["scp", "-q", "-o", "BatchMode=yes"] + kernel_files
+        r = subprocess.run(["scp", "-q", "-o", "BatchMode=yes", "--"] + kernel_files
                            + ["%s:%s/" % (addr, far_stage_dir)],
                            capture_output=True, text=True, timeout=60)
         return r.returncode == 0
@@ -4362,7 +5472,7 @@ def _cli_pair(args):
                   % (far_state or "~/.local/state/communicate", addr))
             return 1
         print("  [2/7] far daemon            installed release (was stopped) -> started "
-              "via its own CLI, v%s" % (_ver_of(far_status_raw) or "unversioned"))
+              "via its own CLI, v%s" % _shown(_ver_of(far_status_raw) or "unversioned"))
     elif far_status_raw is None:
         if no_install:
             print("  [2/7] far daemon            ABSENT (--no-install given)")
@@ -4375,7 +5485,8 @@ def _cli_pair(args):
             unit_state, foreign = far_unit_state()
             if unit_state == "foreign":
                 print("  [2/7] far daemon            REFUSED — %s is a service definition "
-                      "pair did not write; it is left untouched" % ", ".join(foreign))
+                      "pair did not write; it is left untouched"
+                      % ", ".join(_shown(u, 300) for u in foreign))
                 print("        fix, on %s:  com8 setup --service   (an installed release "
                       "manages its own daemon) — or re-run pair with --no-persist to "
                       "leave the service alone" % addr)
@@ -4407,7 +5518,7 @@ def _cli_pair(args):
             if sock_d:
                 far_prod_env[0] = "COM8_SOCK_DIR=%s " % shlex.quote(sock_d)
                 print("        (far /tmp/cc-socks belongs to another user — "
-                      "using %s)" % sock_d)
+                      "using %s)" % _shown(sock_d, 300))
         if no_persist or far_home:
             far_start_nohup()
         else:
@@ -4481,7 +5592,7 @@ def _cli_pair(args):
             # An installed release runs its immutable payload; the staged
             # kernel under ~/.local/share/com8 is a path it never reads.
             print("  [2/7] far daemon            %s (stale) — an INSTALLED release; "
-                  "staging cannot upgrade it" % (far_ver or "unversioned"))
+                  "staging cannot upgrade it" % _shown(far_ver or "unversioned"))
             print("        fix, on %s:  com8 update   (its own release channel; a "
                   "managed service restarts on the new payload)" % addr)
             fail = 1
@@ -4490,7 +5601,7 @@ def _cli_pair(args):
             # kernel under ~/.local/share is a path it never reads, so pushing
             # files would be theater. Say exactly what updates it.
             print("  [2/7] far daemon            %s (stale) — a REPO install; "
-                  "staging cannot upgrade it" % (far_ver or "unversioned"))
+                  "staging cannot upgrade it" % _shown(far_ver or "unversioned"))
             print("        fix, on %s:  git -C <communicate checkout> pull && "
                   "communicate com8 stop   (KeepAlive respawns the new kernel)"
                   % addr)
@@ -4518,16 +5629,16 @@ def _cli_pair(args):
             new_ver = _ver_of(far_status_raw)
             if new_ver == COM8_VERSION:
                 print("  [2/7] far daemon            %s (stale) -> pushed kernel "
-                      "v%s, restarted, VERIFIED" % (far_ver or "unversioned",
+                      "v%s, restarted, VERIFIED" % (_shown(far_ver or "unversioned"),
                                                     COM8_VERSION))
             else:
                 print("  [2/7] far daemon            upgrade did NOT take "
                       "(still %s) — its unit points at another kernel"
-                      % (new_ver or "unversioned"))
+                      % _shown(new_ver or "unversioned"))
                 fail = 1
         else:
             print("  [2/7] far daemon            v%s (%s)"
-                  % (far_ver, "installed release, current"
+                  % (_shown(far_ver), "installed release, current"
                      if far_prefix[0] == "installed" else "current"))
     # One truth for step 7: is the far kernel current ENOUGH to be asked for a
     # measured check (an old cli_call silently treats `link --check` as a
@@ -4547,12 +5658,12 @@ def _cli_pair(args):
         fardev = None
     if not mydev or not fardev:
         print("  [3/7] device names          FAILED to read (here: %s, there: %s)"
-              % (mydev, fardev))
+              % (mydev, _shown(fardev)))
         return 1
     if name_override and name_override != fardev and not far_home:
         print("  [3/7] device names          note: --name %s ignored — the far daemon "
-              "calls itself %s (the wire wins)" % (name_override, fardev))
-    print("  [3/7] device names          here: %s   there: %s" % (mydev, fardev))
+              "calls itself %s (the wire wins)" % (name_override, _shown(fardev)))
+    print("  [3/7] device names          here: %s   there: %s" % (mydev, _shown(fardev)))
     if mydev == fardev:
         print("        FAILED: both daemons claim the same device name — set COM8_SELF "
               "on one and retry")
@@ -4579,9 +5690,13 @@ def _cli_pair(args):
     if kept:
         print("  [4/7] link here -> there    kept (existed, transport unchanged)")
     else:
-        r = _call(dict({"op": "link", "device": fardev}, **transport))
+        r = _call(dict({"op": "link", "device": fardev, "repoint": repoint}, **transport))
         if not r.get("ok"):
-            print("  [4/7] link here -> there    FAILED: %s" % r.get("err"))
+            print("  [4/7] link here -> there    FAILED: %s" % _err_text(r, "failed"))
+            if r.get("refused") == "repoint":
+                print("        %s calls itself %s, a name already linked here to %s. Re-run "
+                      "pair with --repoint only if it is that same device." %
+                      (addr, fardev, prior.get("addr") or prior.get("sock")))
             return 1
         print("  [4/7] link here -> there    created (%s)"
               % (transport.get("addr") or transport.get("sock")))
@@ -4589,21 +5704,29 @@ def _cli_pair(args):
     # [5/7] link there -> here. The far side must link us REGARDLESS of
     # reverse reachability: linking is what binds its in/<mydev>.sock — the
     # arrival line MY forward mail lands on. Skipping the far link when
-    # reverse ssh failed previously left the forward path acking nothing. The reverse check only decides whether their link gets a
-    # usable outbound addr; without one, there->here queues honestly.
-    my_addr = addr_me or ("%s@%s" % (getpass_user(), "localhost" if far_home else mydev))
+    # reverse ssh failed previously left the forward path acking nothing. The
+    # reverse check only decides whether this run gives their link an address.
+    # Without one, a first pairing leaves their link with no address, and its
+    # mail to us queues. A re-pairing leaves the address their link already
+    # had (a 0.7.1 far kernel changes a link in place when no transport is
+    # given; an older one clears it). That is intended: one failed check from
+    # there proves nothing about an address that may still work, and replacing
+    # an address needs --repoint. A stale one only queues, as no address does.
+    my_addr = addr_me or ("%s@%s" % (getpass_user(),
+                                     "localhost" if far_home else self_dial_host(mydev)))
     if far_home:
         back = "--sock %s" % shlex.quote(os.path.join(state_root(), "in",
                                                       "%s.sock" % fardev))
         reverse_ok = True
     else:
-        rc, _o = _pair_ssh(addr, "ssh -o BatchMode=yes -o ConnectTimeout=8 %s true"
+        rc, _o = _pair_ssh(addr, "ssh -o BatchMode=yes -o ConnectTimeout=8 -- %s true"
                            % shlex.quote(my_addr), timeout=20)
         reverse_ok = (rc == 0)
         back = ("--addr %s" % shlex.quote(my_addr)) if reverse_ok else ""
-    rc2, out2 = far_cli(("link %s %s" % (shlex.quote(mydev), back)).strip())
+    rc2, out2 = far_cli(("link %s %s%s" % (shlex.quote(mydev), back,
+                                         " --repoint" if repoint else "")).strip())
     if rc2 != 0:
-        print("  [5/7] link there -> here    FAILED to create: %s" % out2)
+        print("  [5/7] link there -> here    FAILED to create: %s" % _shown(out2, 500))
         fail = 1
     elif reverse_ok:
         print("  [5/7] link there -> here    created (%s)" % my_addr)
@@ -4626,11 +5749,11 @@ def _cli_pair(args):
         if rc3 == 0:
             print("  [6/7] user sync             @%s written to the far user.json" % handle)
         elif "already claimed" in out3:
-            print("  [6/7] user sync             REFUSED — far device is %s" % out3.strip())
+            print("  [6/7] user sync             REFUSED — far device is %s" % _shown(out3.strip(), 500))
             print("        re-run with --force-handle to overwrite it.")
             fail = 1
         else:
-            print("  [6/7] user sync             FAILED: %s" % out3.strip())
+            print("  [6/7] user sync             FAILED: %s" % _shown(out3.strip(), 500))
             fail = 1
 
     # [7/7] round trips — the verdict. The word MEASURED prints only when BOTH
@@ -4645,7 +5768,7 @@ def _cli_pair(args):
         fwd_ms = None
         fail = 1
     else:
-        fwd_line = "here->there FAILED (%s)" % fwd.get("err")
+        fwd_line = "here->there FAILED (%s)" % _err_text(fwd, "failed")
         fail = 1
     rev_ms = None
     if not far_current:
@@ -4664,7 +5787,7 @@ def _cli_pair(args):
                     rev_ms = rev["rtt_ms"]
                     rev_line = "there->here %d ms" % rev_ms
                 elif not rev.get("ok"):
-                    rev_line = "there->here FAILED (%s)" % rev.get("err")
+                    rev_line = "there->here FAILED (%s)" % _err_text(rev, "failed")
             except ValueError:
                 pass
         if rev_ms is None:
@@ -4674,10 +5797,29 @@ def _cli_pair(args):
     print("  [7/7] %s %s    %s" % (header, fwd_line, rev_line))
 
     if not fail:
-        print("paired. Address its agents as <name>@%s; seats/move work once granted." % fardev)
+        print("paired. Address its agents as <name>@%s; seats/move work once granted." % _shown(fardev))
     else:
         print("pair INCOMPLETE — fix the lines above and re-run (pair is idempotent).")
     return fail
+
+
+def _own_names():
+    """This device's own names for the card checks (handle, fleet name,
+    device), read from the daemon without writing anything; None if the
+    daemon cannot say."""
+    me = _call({"op": "user"})
+    if not me.get("ok"):
+        return None
+    return {"user": (me.get("user") or {}).get("handle"),
+            "fleet": me.get("effective"), "device": me.get("device")}
+
+
+def _ensure_fleet_key():
+    """Make sure this device's fleet key exists once a fleet link is made
+    (the link dials with it; a `card` call mints it on first use): None when
+    it does, else why not."""
+    r = _call({"op": "card"})
+    return None if r.get("ok") else "fleet key: %s" % r.get("err")
 
 
 def _cli_connect(args):
@@ -4713,7 +5855,7 @@ def _cli_connect(args):
             return 1
         r = _call({"op": "card", "signed": True})
         if not r.get("ok"):
-            sys.stderr.write((r.get("err") or "failed") + "\n")
+            sys.stderr.write(_err_text(r, "failed") + "\n")
             return 1
         card = r["card"]
         who = card.get("user") or card.get("fleet")
@@ -4743,7 +5885,9 @@ def _cli_connect(args):
         card = _decode_card(blob)
         if not isinstance(card, dict) or card.get("kind") != "com8-card":
             raise ValueError("not a com8-card")
-        v = int(card.get("v") or 1)
+        v = _card_version(card)
+        if v is None:
+            raise ValueError("its version is not a number")
     except Exception as e:
         # A malformed code is a refusal, never a traceback.
         sys.stderr.write("bad code: %s\n" % e)
@@ -4753,24 +5897,16 @@ def _cli_connect(args):
         sys.stderr.write("--direct is the same-host test hook; set "
                          "COM8_CONNECT_DIRECT=1 if you really mean it\n")
         return 1
-    if v >= 2:
-        okv, fp, err = _verify_card_v2(card)
-        if not okv:
-            sys.stderr.write("refusing code: %s\n" % err)
-            return 1
-    else:
-        if "--allow-unsigned" not in rest:
-            sys.stderr.write("refusing an UNSIGNED (v1) card — it proves nothing "
-                             "about who holds the key.\nIf you trust the channel "
-                             "it came over, re-run with --allow-unsigned.\n")
-            return 1
-        fp = _card_fp(card.get("pubkey"))
-        if not fp:
-            sys.stderr.write("refusing card: cannot fingerprint its key\n")
-            return 1
-        sys.stderr.write("WARNING: unsigned v1 card accepted on your explicit "
-                         "--allow-unsigned; the fingerprint below was recomputed "
-                         "from its key.\n")
+    # Every field first (addr, inbound_dir, key, IP), before the signature,
+    # the prompt and any write: a bad card is refused up front, cleanly.
+    err = _card_fields_error(card, addr="skip" if "--direct" in rest else "required")
+    if err:
+        sys.stderr.write(err + "\n")
+        return 1
+    fp, err = _card_signature_fp(card, v, "--allow-unsigned" in rest, noun="code")
+    if err:
+        sys.stderr.write(err + "\n")
+        return 1
     # The card's own fingerprint claim must MATCH the key it carries — a
     # mismatch is a forged pairing of someone's fingerprint with another key.
     if card.get("fingerprint") and card["fingerprint"] != fp:
@@ -4780,45 +5916,32 @@ def _cli_connect(args):
     card_user = card.get("user") or card.get("fleet")
     if card_user != handle:
         sys.stderr.write("refusing code: it belongs to @%s, you typed @%s — "
-                         "check with the sender.\n" % (card_user, handle))
+                         "check with the sender.\n" % (_shown(card_user), handle))
         return 1
 
-    mine = _call({"op": "card"})
-    if not mine.get("ok"):
-        sys.stderr.write("cannot read own card: %s\n" % mine.get("err"))
+    # This device's own names, read without writing anything (a `card` call
+    # would mint this device's fleet key on first use, before a refusal).
+    mine = _own_names()
+    if mine is None:
+        sys.stderr.write("cannot read this device's names from the daemon\n")
         return 1
-    my_name = mine["card"].get("user")
+    my_name = mine.get("user")
     if not my_name:
         sys.stderr.write("claim a handle first (the link's return address is "
                          "your handle): communicate com8 init\n")
         return 1
-    if handle == my_name:
-        sys.stderr.write("refusing: @%s is YOUR OWN handle\n" % handle)
+    err, already = _fleet_petname_error(handle, fp, mine)
+    if err:
+        sys.stderr.write(err + "\n")
         return 1
-    if handle == mine["card"].get("device"):
-        sys.stderr.write("refusing: %s is one of your device names\n" % handle)
-        return 1
-    links = _read_json(os.path.join(state_root(), "links.json"), {})
-    prior = links.get(handle) or {}
-    already = False
-    if prior:
-        if prior.get("kind") != "fleet":
-            sys.stderr.write("refusing: %r is already a device link here — a "
-                             "handle may not shadow a device (collision)\n" % handle)
-            return 1
-        if prior.get("key_fp") and prior["key_fp"] != fp:
-            sys.stderr.write("refusing: @%s is already bound to a different key "
-                             "(%s).\nA re-key never happens silently — if this "
-                             "is real, `com8 federate revoke %s` first, and "
-                             "re-confirm out of band.\n"
-                             % (handle, prior["key_fp"], handle))
-            return 1
-        already = True
 
     print("card: @%-12s device %s   signature %s"
-          % (handle, card.get("device"),
+          % (handle, _shown(card.get("device")),
              "VERIFIED (v2)" if v >= 2 else "UNSIGNED (v1, --allow-unsigned)"))
     print("key fingerprint:  %s" % fp)
+    if v >= 2:
+        print("The signature shows this card was not changed after it was signed; "
+              "it does not show who made it.")
     print("\nConfirm this fingerprint with @%s out-of-band before trusting it." % handle)
     if "--yes" not in rest:
         if sys.stdin.isatty():
@@ -4835,21 +5958,10 @@ def _cli_connect(args):
             sys.stderr.write("re-run with --yes to link.\n")
             return 1
 
-    if "--no-authkey" not in rest and card.get("pubkey"):
-        try:
-            st = _authkeys_add(card["pubkey"], handle, card.get("tailscale_ip"))
-        except ValueError as e:
-            sys.stderr.write(str(e) + "\n")
-            return 1
-        print("• authorized_keys: %s (restrict, port-forwarding only%s)"
-              % (st, (", from=" + card["tailscale_ip"])
-                 if card.get("tailscale_ip") else ""))
-
-    idir = card.get("inbound_dir", "")
-    if "\n" in idir or "\x00" in idir:
-        sys.stderr.write("refusing card: bad inbound_dir\n")
-        return 1
-    remote_in = os.path.join(idir, my_name + ".sock")
+    # Every check has passed. The link goes first: a refused link writes
+    # nothing, while the key line is the write that cannot be refused once
+    # its fields are checked; should it fail anyway, a new link is undone.
+    remote_in = os.path.join(card["inbound_dir"], my_name + ".sock")  # checked above
     req = {"op": "link", "device": handle, "fleet": True,
            "remote_in": remote_in,
            "identity_file": os.path.join(state_root(), "keys", "fleet_ed25519"),
@@ -4857,16 +5969,26 @@ def _cli_connect(args):
     if "--direct" in rest:
         req["sock"] = remote_in
     else:
-        # The card's addr is peer-controlled and flows into the ssh argv —
-        # validate it exactly as pair does, even from a confirmed peer.
-        if not _valid_ssh_addr(card.get("addr")):
-            sys.stderr.write("refusing card: bad addr %r\n" % card.get("addr"))
-            return 1
-        req["addr"] = card.get("addr")
+        req["addr"] = card.get("addr")  # checked by _card_fields_error
     r = _call(req)
     if not r.get("ok"):
-        sys.stderr.write((r.get("err") or "link failed") + "\n")
+        sys.stderr.write(_err_text(r, "link failed") + "\n")
         return 1
+    bad = _ensure_fleet_key()
+    if not bad and "--no-authkey" not in rest and card.get("pubkey"):
+        try:
+            st = _authkeys_add(card["pubkey"], handle, card.get("tailscale_ip"))
+        except (ValueError, OSError) as e:
+            bad = str(e)
+    if bad:
+        if not already:
+            _call({"op": "unlink", "device": handle})
+        sys.stderr.write("%s (the link was not kept)\n" % _err_text({"err": bad}))
+        return 1
+    if "--no-authkey" not in rest and card.get("pubkey"):
+        print("• authorized_keys: %s (restrict, port-forwarding only%s)"
+              % (st, (", from=" + _shown(card["tailscale_ip"]))
+                 if card.get("tailscale_ip") else ""))
     print("• fleet link '%s' %s — petname is their handle; grants: deny-by-default"
           % (handle, "re-verified" if already else "created"))
 
@@ -4880,7 +6002,7 @@ def _cli_connect(args):
             # Never leave the loop silently open: if we can't sign a card
             # (e.g. OpenSSH < 8.0), say so and name the manual fallback.
             print("\n! Could not produce your counter-code (%s)."
-                  % (mineS.get("err") or "card signing failed"))
+                  % _err_text(mineS, "card signing failed"))
             print("  Send @%s your card another way:  communicate com8 federate "
                   "invite %s   (or update OpenSSH to >= 8.0 for signed cards)"
                   % (handle, handle))
@@ -4903,7 +6025,7 @@ def _cli_connect(args):
         if chk.get("transport") == "up" and chk.get("err"):
             # The wire worked; the far daemon answered with a real error —
             # show it instead of mislabeling a measured state as pending.
-            print("• transport up, but the far daemon errored: %s" % chk["err"])
+            print("• transport up, but the far daemon errored: %s" % _err_text(chk, "far error"))
         else:
             print("• transport pending — expected on first contact: their side "
                   "hasn't linked back yet.\n  Mail you send will queue durably "
@@ -4920,22 +6042,35 @@ def _cli_federate(args):
         return 1
     sub, rest = args[0], args[1:]
     if sub == "invite":
-        r = _call({"op": "card"})
+        # A signed (v2) card, as `connect --invite` issues: accept refuses an
+        # unsigned one unless told --allow-unsigned. This verb is also the
+        # documented fallback where signing is unavailable (OpenSSH < 8.0),
+        # so an unsigned card is still issued then, and says so.
+        r = _call({"op": "card", "signed": True})
+        unsigned = not r.get("ok")
+        if unsigned:
+            sys.stderr.write("! could not sign the card (%s); issuing it UNSIGNED — "
+                             "the acceptor must add --allow-unsigned\n"
+                             % _err_text(r, "card signing failed"))
+            r = _call({"op": "card"})
         if not r.get("ok"):
-            sys.stderr.write((r.get("err") or "failed") + "\n")
+            sys.stderr.write(_err_text(r, "failed") + "\n")
             return 1
         card = r["card"]
         blob = _encode_card(card)
         peer = rest[0] if rest else "<peer>"
-        print("# Your com8-card (fleet=%s, device=%s, fp=%s)."
-              % (card["fleet"], card["device"], card.get("fingerprint")))
-        print("# Send it to %s over a trusted channel; they run:" % peer)
-        print("communicate com8 federate accept %s --card '%s'" % (card["fleet"], blob))
+        print("# Your com8-card (fleet=%s, device=%s, fp=%s, %s)."
+              % (card["fleet"], card["device"], card.get("fingerprint"),
+                 "UNSIGNED v1" if unsigned else "signed v2"))
+        print("# Send it to %s over a trusted channel, and confirm the fp with them "
+              "out of band; they run:" % peer)
+        print("communicate com8 federate accept %s --card '%s'%s"
+              % (card["fleet"], blob, " --allow-unsigned" if unsigned else ""))
         return 0
     if sub == "accept":
         if not rest:
             sys.stderr.write("usage: communicate com8 federate accept <peer-fleet> --card '<blob>' "
-                             "[--yes] [--no-authkey]\n")
+                             "[--yes] [--allow-unsigned] [--no-authkey]\n")
             return 1
         peer_fleet = rest[0]
         if "--card" not in rest:
@@ -4946,58 +6081,97 @@ def _cli_federate(args):
         except Exception as e:
             sys.stderr.write("bad card: %s\n" % e)
             return 1
-        if peer.get("kind") != "com8-card":
+        if not isinstance(peer, dict) or peer.get("kind") != "com8-card":
             sys.stderr.write("not a com8-card\n")
             return 1
-        mine = _call({"op": "card"})
-        if not mine.get("ok"):
-            sys.stderr.write("cannot read own card: %s\n" % mine.get("err"))
+        v = _card_version(peer)
+        if v is None:
+            sys.stderr.write("bad card: its version is not a number\n")
             return 1
-        my_fleet = mine["card"]["fleet"]
-        # The fingerprint shown and stored is RECOMPUTED from the key this
-        # accept is about to install — never the card's own claim (a forged
-        # card can carry a victim's real fingerprint over an attacker's key).
-        real_fp = _card_fp(peer.get("pubkey"))
-        if not real_fp:
-            sys.stderr.write("refusing card: cannot fingerprint its key\n")
+        # Every field first, then the same signature gate as connect, before
+        # anything else: a v2 card must verify, a v1 card needs
+        # --allow-unsigned. The fingerprint shown
+        # and stored is RECOMPUTED from the key this accept is about to
+        # install — never the card's own claim (a forged card can carry a
+        # victim's real fingerprint over an attacker's key).
+        err = _card_fields_error(peer, addr="optional")
+        if err:
+            sys.stderr.write(err + "\n")
+            return 1
+        real_fp, err = _card_signature_fp(peer, v, "--allow-unsigned" in rest)
+        if err:
+            sys.stderr.write(err + "\n")
+            return 1
+        if not re.match(r"^[a-z0-9][a-z0-9._-]{0,63}\Z", peer_fleet):
+            sys.stderr.write("bad peer-fleet name\n")
+            return 1
+        # The petname is typed, not signed: bind it to the card's own (signed)
+        # name, as connect binds its handle, so a stranger's valid card cannot
+        # be accepted under the name of one of your devices or peers.
+        if peer_fleet not in [n for n in (peer.get("fleet"), peer.get("user")) if n]:
+            sys.stderr.write("refusing card: it names itself %s (user %s), not '%s' — "
+                             "accept it under its own fleet name, and check with "
+                             "the sender.\n"
+                             % (_quoted(peer.get("fleet")), _quoted(peer.get("user")),
+                                peer_fleet))
             return 1
         if peer.get("fingerprint") and peer["fingerprint"] != real_fp:
             sys.stderr.write("refusing card: its claimed fingerprint does not "
                              "match its key (tampering?)\n")
             return 1
-        sys.stderr.write("peer fleet=%s device=%s fingerprint=%s\n"
-                         % (peer.get("fleet"), peer.get("device"), real_fp))
-        if not re.match(r"^[a-z0-9][a-z0-9._-]{0,63}$", peer_fleet):
-            sys.stderr.write("bad peer-fleet name\n")
+        # This device's own names, read without writing anything.
+        mine = _own_names()
+        if mine is None:
+            sys.stderr.write("cannot read this device's names from the daemon\n")
             return 1
+        my_fleet = mine["fleet"]
+        # connect's collision guards, here too and before any write: never one
+        # of your own names, never over a device link, never a silent re-key.
+        err, already = _fleet_petname_error(peer_fleet, real_fp, mine)
+        if err:
+            sys.stderr.write(err + "\n")
+            return 1
+        sys.stderr.write("peer fleet=%s device=%s fingerprint=%s signature %s\n"
+                         % (_shown(peer.get("fleet")), _shown(peer.get("device")), real_fp,
+                            "VERIFIED (v2)" if v >= 2
+                            else "UNSIGNED (v1, --allow-unsigned)"))
+        if v >= 2:
+            sys.stderr.write("The signature shows this card was not changed after "
+                             "it was signed; it does not show who made it.\n")
+        sys.stderr.write("Confirm this fingerprint with the peer out-of-band "
+                         "before trusting it.\n")
         if "--yes" not in rest:
             sys.stderr.write("re-run with --yes to install the key + link.\n")
             return 1
-        if "--no-authkey" not in rest and peer.get("pubkey"):
-            try:
-                st = _authkeys_add(peer["pubkey"], peer_fleet, peer.get("tailscale_ip"))
-            except ValueError as e:
-                sys.stderr.write(str(e) + "\n")
-                return 1
-            sys.stderr.write("authorized_keys: %s\n" % st)
-        # Link outbound to them: our mail lands on THEIR in/<my_fleet>.sock.
-        # Guard the card's inbound_dir (it flows into a socket path we dial).
-        idir = peer.get("inbound_dir", "")
-        if "\n" in idir or "\x00" in idir:
-            sys.stderr.write("refusing card: bad inbound_dir\n")
-            return 1
-        remote_in = os.path.join(idir, my_fleet + ".sock")
+        # Every check has passed. Link outbound to them first (our mail lands
+        # on THEIR in/<my_fleet>.sock; inbound_dir was checked up front): a
+        # refused link writes nothing. Then the key line; should it fail
+        # anyway, a new link is undone, as connect does.
+        remote_in = os.path.join(peer["inbound_dir"], my_fleet + ".sock")
         req = {"op": "link", "device": peer_fleet, "fleet": True,
                "addr": peer.get("addr"), "remote_in": remote_in,
                "identity_file": os.path.join(state_root(), "keys", "fleet_ed25519"),
                "key_fp": real_fp}
         r = _call(req)
-        if r.get("ok"):
-            print("federated with %s (fleet link). Grant identities with: "
-                  "communicate com8 grant %s <name>" % (peer_fleet, peer_fleet))
-            return 0
-        sys.stderr.write((r.get("err") or "link failed") + "\n")
-        return 1
+        if not r.get("ok"):
+            sys.stderr.write(_err_text(r, "link failed") + "\n")
+            return 1
+        bad = _ensure_fleet_key()
+        if not bad and "--no-authkey" not in rest and peer.get("pubkey"):
+            try:
+                st = _authkeys_add(peer["pubkey"], peer_fleet, peer.get("tailscale_ip"))
+                sys.stderr.write("authorized_keys: %s\n" % st)
+            except (ValueError, OSError) as e:
+                bad = str(e)
+        if bad:
+            if not already:
+                _call({"op": "unlink", "device": peer_fleet})
+            sys.stderr.write("%s (the link was not kept)\n" % _err_text({"err": bad}))
+            return 1
+        print("federated with %s (fleet link%s). Grant identities with: "
+              "communicate com8 grant %s <name>"
+              % (peer_fleet, ", re-verified" if already else "", peer_fleet))
+        return 0
     if sub == "revoke":
         if not rest:
             sys.stderr.write("usage: communicate com8 federate revoke <peer-fleet>\n")
@@ -5078,9 +6252,28 @@ def _find_transcript(name):
     return hits[0][1]
 
 
+def _plain_addr_error(addr, copier):
+    """_ssh_addr_error, narrowed for a verb that copies files to the address
+    (`copier` says how): scp and rsync read `host:path`, so a colon, a
+    bracket, a slash or a percent sign in the address would split it at the
+    wrong place (`ssh://alice@host:dir/` copies to a host named `ssh`). The
+    address must be a plain user@host."""
+    bad = _ssh_addr_error(addr)
+    if bad is None and not re.match(r"[A-Za-z0-9._@-]+\Z", addr):
+        bad = ("address %s is not user@host: %s, which reads host:path, so use "
+               "letters, digits and . _ - @ only (for an IPv6 literal, a port or "
+               "an ssh:// address, add a Host alias in ~/.ssh/config)"
+               % (_quoted(addr), copier))
+    return bad
+
+
+def _move_addr_error(addr):
+    return _plain_addr_error(addr, "move copies with rsync")
+
+
 def _ssh_run(target, script, timeout=30):
     r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-                        target, "bash -lc " + _shq(script)],
+                        "--", target, "bash -lc " + _shq(script)],
                        capture_output=True, text=True, timeout=timeout)
     return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
 
@@ -5127,10 +6320,12 @@ def _cli_move(args):
     r = _move_run(lambda req: _call(req, timeout=60.0), name, dev, addr=addr,
                   as_name=as_name, spawn=spawn, fork=fork, dry=dry,
                   allow_missing_workspace=allow_missing_ws)
+    # The report carries text the far host wrote (paths under its $HOME, its
+    # arrive counts, its seat's answer): every line is shown, never raw.
     for ln in r.get("lines") or []:
-        print(ln)
+        print(_shown_body(ln))
     if not r.get("ok"):
-        sys.stderr.write((r.get("err") or "move failed") + "\n")
+        sys.stderr.write(_shown_body(r.get("err") or "move failed").rstrip("\n") + "\n")
         return 1
     return 0
 
@@ -5144,17 +6339,18 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
     report = []
     # Names/devices flow into ssh + rsync REMOTE paths (passed through the remote
     # login shell). Validate strictly so a crafted name can't inject a command.
-    NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-    DEV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")  # \Z: `$` passes a final newline
+    DEV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
     if not NAME_RE.match(name):
         return {"ok": False, "err": "invalid agent name\n", "lines": report}
     if not DEV_RE.match(dev):
         return {"ok": False, "err": "invalid device name\n", "lines": report}
     if as_name is not None and not NAME_RE.match(as_name):
         return {"ok": False, "err": "invalid --as name (want [a-z0-9][a-z0-9._-])\n", "lines": report}
-    if addr is not None and (addr.startswith("-") or "\n" in addr
-                             or not re.match(r"^[A-Za-z0-9._@-]+$", addr)):
-        return {"ok": False, "err": "invalid --addr\n", "lines": report}
+    if addr is not None:
+        bad = _move_addr_error(addr)
+        if bad:
+            return {"ok": False, "err": "invalid --addr: %s\n" % bad, "lines": report}
     if fork and not as_name:
         return {"ok": False, "err": ("--fork needs --as <new-name>: two live claimants of one " "name on two devices would diverge silently\n"), "lines": report}
 
@@ -5184,6 +6380,13 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
                     "err": ("could not read com8 status (%s) — pass --addr "
                             "user@host" % (st.get("err") or "no reply"))}
         addr = ((st.get("links") or {}).get(dev) or {}).get("addr")
+        if addr:
+            # A stored address can come from a peer's card: the same rules.
+            bad = _move_addr_error(addr)
+            if bad:
+                return {"ok": False, "lines": report,
+                        "err": ("refusing the link address stored for %s: %s "
+                                "(pass --addr user@host)\n" % (dev, bad))}
     if not addr:
         return {"ok": False, "err": ("no ssh address for %s (link it with --addr, or pass --addr here)" % dev), "lines": report}
 
@@ -5203,7 +6406,7 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
                                   "ls \"$HOME/.local/bin/communicate\" 2>/dev/null | head -1)\"; "
                                   "printf 'S:%s\\n' \"$(communicate com8 statepath 2>/dev/null)\"")
     if rc != 0:
-        return {"ok": False, "err": ("cannot reach %s (%s): %s" % (dev, addr, err)), "lines": report}
+        return {"ok": False, "err": ("cannot reach %s (%s): %s" % (dev, addr, _shown(err, 500))), "lines": report}
     rhome = rcomm = rstate = ""
     for ln in out.splitlines():
         if ln.startswith("H:"):
@@ -5241,7 +6444,7 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
                             "exit %s: %s) -- refusing to move on a guess. Fix "
                             "the connection, or pass --allow-missing-workspace "
                             "to move anyway."
-                            % (dev, wpath, rc, (werr or "").strip()[-200:]))}
+                            % (dev, wpath, rc, _shown((werr or "").strip()[-200:], 200)))}
         if not probed:
             ws_note = ("workspace : UNVERIFIED on %s (%s) -- the probe failed; "
                        "proceeding by request" % (dev, wpath))
@@ -5270,7 +6473,7 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
         rdir = "%s/.claude/projects/%s" % (rhome, _slug(rproj))
         rc, _, err = _ssh_run(addr, "mkdir -p %s %s" % (_shq(rdir), _shq(rproj)))
         if rc != 0:
-            return {"ok": False, "err": ("target prep failed: %s" % err), "lines": report}
+            return {"ok": False, "err": ("target prep failed: %s" % _shown(err, 500)), "lines": report}
         srcs = [transcript]
         side = os.path.join(os.path.dirname(transcript), sid)
         if os.path.isdir(side):
@@ -5316,7 +6519,7 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
             pass
         _ssh_run(addr, "rm -f %s" % _shq(staged))
         if rc != 0:
-            return {"ok": False, "err": ("arrive on %s failed: %s %s" % (dev, out, err)), "lines": report}
+            return {"ok": False, "err": ("arrive on %s failed: %s %s" % (dev, _shown(out, 500), _shown(err, 500))), "lines": report}
     else:
         # No mailbox file — still claim the name on the target.
         _ssh_run(addr, "%s com8 arrive %s --staged /dev/null --cursor 0"
@@ -5329,7 +6532,7 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
     if ws_note:
         report.append("  " + ws_note)
     report.append("  mailbox   : +%s delivered, +%s undelivered (deduped)"
-          % (merged.get("merged_delivered"), merged.get("merged_undelivered")))
+          % (_shown("%s" % merged.get("merged_delivered")), _shown("%s" % merged.get("merged_undelivered"))))
     if not fork:
         report.append("  address   : %s now proxies here -> %s (mail keeps flowing)" % (name, dev))
 
@@ -5340,15 +6543,90 @@ def _move_run(caller, name, dev, addr=None, as_name=None, spawn=False,
                    "cwd": rproj if transcript else None,
                    "device": dev, "name": target_name})
         if r.get("ok"):
-            report.append("  seat      : resumed in %s" % r.get("seat"))
+            report.append("  seat      : resumed in %s" % _shown(r.get("seat")))
         else:
             report.append("  seat      : not spawned (%s) — resume there: claude --resume %s"
-                  % (r.get("err"), sid))
+                  % (_err_text(r, "failed"), sid))
     elif sid:
         report.append("  resume    : (on %s) cd %s && claude --resume %s"
               % (dev, rproj if transcript else "~", sid))
     return {"ok": True, "lines": report, "name": name, "device": dev,
             "as": as_name, "merged": merged}
+
+
+def _lstart_epoch(text):
+    """`ps -o lstart=` text read in UTC, as Claude Code records its procStart
+    ("Sat Nov 28 00:02:04 2026"), in seconds since the epoch; None if it is not
+    such a time."""
+    import calendar
+    try:
+        return float(calendar.timegm(time.strptime(" ".join(str(text).split()),
+                                                   "%a %b %d %H:%M:%S %Y")))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _process_started(pid):
+    """When process `pid` started, in seconds since the epoch, or None when that
+    cannot be read. Linux: /proc/PID/stat's starttime after /proc/stat's btime;
+    elsewhere `ps -o lstart=` in UTC, which is how Claude Code measures its own
+    procStart."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+        with open("/proc/stat") as f:
+            btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
+        return btime + ticks / float(os.sysconf("SC_CLK_TCK"))
+    except (OSError, ValueError, IndexError, StopIteration):
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=5,
+                             env=dict(os.environ, LC_ALL="C", TZ="UTC")).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return _lstart_epoch(out)
+
+
+def _ancestor_chain(pid=None):
+    """[(pid, command name)] for `pid` (default: this process's parent) and its
+    parents, nearest first, from the process table as `com8 adopt` reads it;
+    None when the table cannot be read."""
+    try:
+        out = subprocess.run(["ps", "-eo", "pid=,ppid=,comm="], capture_output=True,
+                             text=True, timeout=5, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    parent, comm = {}, {}
+    for line in out.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) >= 2 and fields[0].isdigit() and fields[1].isdigit():
+            parent[int(fields[0])] = int(fields[1])
+            comm[int(fields[0])] = fields[2].strip() if len(fields) > 2 else ""
+    chain, seen, pid = [], set(), (os.getppid() if pid is None else pid)
+    while pid > 1 and pid not in seen and len(chain) < 64:
+        seen.add(pid)
+        chain.append((pid, comm.get(pid, "")))
+        pid = parent.get(pid, 0)
+    return chain
+
+
+def _ancestor_pids(pid=None):
+    """The pids of `_ancestor_chain`, nearest first; None when the table cannot
+    be read."""
+    chain = _ancestor_chain(pid)
+    return None if chain is None else [p for p, _ in chain]
+
+
+# Programs that may stand between a session and a pull typed in its shell
+# without being another agent: shells and the wrappers a command line uses.
+_SHELL_COMMANDS = frozenset(("sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "csh",
+                             "tcsh", "env", "nohup", "timeout", "setsid", "stdbuf",
+                             "nice", "time"))
+
+
+def _shell_command(comm):
+    return os.path.basename(str(comm or "")).lstrip("-") in _SHELL_COMMANDS
 
 
 def _call(req, timeout=10.0):
@@ -5405,6 +6683,134 @@ def _call(req, timeout=10.0):
                                     % line[:200].decode("utf-8", "replace")}
 
 
+STOP_WAIT_S = 20.0   # how long `com8 stop` waits for the daemon to exit
+
+
+def _process_identity(pid):
+    """What tells this pid's process from any later one given the same pid,
+    while it runs: (start, uid, command). None once it has exited, a zombie
+    included (an exited process not yet reaped holds no socket or lock);
+    False when it cannot be read here."""
+    if os.path.exists("/proc/self/stat"):
+        # Linux: the kernel's own record. starttime is field 22, counted in
+        # clock ticks after boot; the command name before it may hold spaces.
+        try:
+            with open("/proc/%d/stat" % pid, "rb") as f:
+                fields = f.read().rsplit(b")", 1)[1].split()
+            if fields[0] == b"Z":
+                return None
+            uid = os.stat("/proc/%d" % pid).st_uid
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                command = f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+            return (fields[19].decode(), uid, command)
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        except (OSError, IndexError):
+            return False
+    # Elsewhere ps: -ww so that no command is cut short, C locale for one
+    # start format ("Tue Dec  1 05:45:36 2026", five words).
+    try:
+        out = subprocess.run(["ps", "-ww", "-o", "stat=,uid=,lstart=,command=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=5,
+                             env=dict(os.environ, LC_ALL="C"))
+    except (OSError, subprocess.SubprocessError):
+        return False
+    fields = out.stdout.split(None, 7)
+    if out.returncode != 0 or not fields:
+        return None
+    if len(fields) < 7 or not fields[1].isdigit():
+        return False
+    if fields[0].startswith("Z"):
+        return None
+    return (" ".join(fields[2:7]), int(fields[1]), fields[7].strip() if len(fields) > 7 else "")
+
+
+def _daemon_identity(pid):
+    """The identity of this pid's process if it is a com8 process of this
+    user, else None: that start, with the pid, is what is waited on."""
+    ident = _process_identity(pid) if pid else None
+    if ident and ident[1] == os.getuid() and "com8" in ident[2]:
+        return ident
+    return None
+
+
+def _cli_stop(args):
+    """Ask the daemon to stop, then wait until its process has exited and its
+    control socket no longer answers, so an immediate start, or a restart by
+    an upgrade, finds nothing left of it. The process is named by its pid and
+    its start, read while it was known to be the daemon, so a later process
+    given the same pid is not taken for it. The wait is bounded; the daemon
+    is never signalled from here."""
+    usage = "usage: communicate com8 stop [--timeout SEC]\n"
+    wait_s = STOP_WAIT_S
+    if args:
+        try:
+            if len(args) != 2 or args[0] != "--timeout":
+                raise ValueError(args)
+            wait_s = float(args[1])
+            if not 0 < wait_s < float("inf"):
+                raise ValueError(args)
+        except ValueError:
+            sys.stderr.write(usage)
+            return 1
+    root = state_root()
+    sock = os.path.join(root, "com8.sock")
+    # A daemon from before the stop reply carried its pid is named by its pid
+    # file, which it removes while it shuts down: read it, and who runs at
+    # that pid, first.
+    try:
+        with open(os.path.join(root, "daemon.pid")) as f:
+            filed = int(f.read().strip())
+    except (OSError, ValueError):
+        filed = None
+    if filed is not None and filed <= 1:
+        filed = None
+    filed_ident = _daemon_identity(filed)
+    r = _call({"op": "stop"})
+    if not r.get("ok"):
+        print(json.dumps(r))
+        return 1
+    reply_pid = r.get("pid") if type(r.get("pid")) is int and r.get("pid") > 1 else None
+    exited = False
+    if reply_pid is None:
+        pid, ident = filed, filed_ident
+    else:
+        # The daemon answers before it shuts down, so it still runs here. For
+        # its pid file's pid, the identity read before the stop is kept: by
+        # now that pid could name another process.
+        pid = reply_pid
+        ident = filed_ident if reply_pid == filed and filed_ident else _daemon_identity(reply_pid)
+        exited = ident is None and _process_identity(reply_pid) is None
+    lock = os.path.join(root, "daemon.lock")
+    deadline = time.monotonic() + wait_s
+    while True:
+        if exited:
+            gone = True
+        elif ident:
+            now = _process_identity(pid)
+            gone = now is None or (now is not False and now[0] != ident[0])
+        else:
+            # Nothing names its process: the lock is the last thing it releases.
+            gone = not os.path.isdir(lock)
+        if gone:
+            if probe(sock) != "live":
+                print("stopped")
+                return 0
+            if ident or exited:
+                # The process that was asked has exited, so another one answers.
+                print("stopped%s; another com8 daemon now answers at %s, "
+                      "perhaps restarted by a service manager" % (" (pid %d)" % pid if pid else "", sock))
+                return 0
+        if time.monotonic() >= deadline:
+            what = ("the daemon (pid %d)" % pid) if ident else ("the daemon holding %s" % lock)
+            sys.stderr.write(
+                "com8 stop: %s was asked to stop and has not exited after %gs; "
+                "nothing was signalled. Its log: %s. A new daemon cannot start "
+                "until it has exited.\n" % (what, wait_s, os.path.join(root, "daemon.log")))
+            return 1
+        time.sleep(0.1)
+
+
 def _human_status(st):
     self_ = st.get("self", {})
     u = self_.get("user") or {}
@@ -5418,6 +6824,11 @@ def _human_status(st):
         out.append("identities:")
         for n, e in sorted(idents.items()):
             out.append("  %-24s %s" % (n, e.get("sock", "")))
+    parked = st.get("parked") or {}
+    if parked:
+        out.append("not answering (kept on file; release or rename them):")
+        for n, e in sorted(parked.items()):
+            out.append("  %-24s %s" % (n, e.get("err", "")))
     return "\n".join(out)
 
 
@@ -5499,7 +6910,7 @@ def _wait_args(args, pull):
     return names[0], to
 
 
-def _cli_pull(name, to, as_json, ack_on_stdin):
+def _cli_pull(name, to, as_json, ack_on_stdin, host=None):
     """`wait <name> --unread`: print the mail the name has not been given yet,
     and acknowledge it to the daemon only after it has been printed.
 
@@ -5519,10 +6930,16 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
         if as_json:
             print(json.dumps(reply))
         else:
-            _say((reply.get("err") or "timeout") + "\n")
+            _say(_err_text(reply, "timeout") + "\n")
         return code
 
-    req = {"op": "wait", "name": name, "timeout": to, "unread": True}
+    # What this command runs under, and its MCP server's host when it has one:
+    # a claim by the session whose own pull this is is then not refused as
+    # another agent's (_own_pull).
+    req = {"op": "wait", "name": name, "timeout": to, "unread": True,
+           "callers": [[p, c] for p, c in (_ancestor_chain() or [])]}
+    if host is not None:
+        req["host"] = host
     try:
         with open(os.path.join(state_root(), "control.token")) as f:
             tok = f.read().strip()
@@ -5602,7 +7019,7 @@ def _cli_pull(name, to, as_json, ack_on_stdin):
                 # could not carry would fail every pull, unacknowledged, and
                 # hold back all the mail behind it.
                 sys.stdout.write(_printable("".join(
-                    "%s: %s\n" % (m.get("from_name") or "?", m.get("text", ""))
+                    "%s:\n%s\n" % (_shown(m.get("from_name") or "?"), _framed(m.get("text", "")))
                     for m in reply.get("messages", [])), sys.stdout))
             sys.stdout.flush()
         except (AttributeError, OSError, ValueError) as e:
@@ -5680,20 +7097,18 @@ def cli_call(argv):
         if "--json" in args:
             print(json.dumps(st, indent=1))
         elif not st.get("ok"):
-            sys.stderr.write((st.get("err") or "status failed") + "\n")
+            sys.stderr.write(_err_text(st, "status failed") + "\n")
         else:
             print(_human_status(st))
         return 0 if st.get("ok") else 1
     if op == "stop":
-        r = _call({"op": "stop"})
-        print("stopped" if r.get("ok") else json.dumps(r))
-        return 0 if r.get("ok") else 1
+        return _cli_stop(args)
     if op == "agents":
         r = _call({"op": "agents"}, timeout=ROSTER_TIMEOUT)
         if "--json" in args:
             print(json.dumps(r, indent=1))
         elif not r.get("ok"):
-            sys.stderr.write((r.get("err") or "agents failed") + "\n")
+            sys.stderr.write(_err_text(r, "agents failed") + "\n")
         else:
             for a in r.get("agents", []):
                 seat = ("  seat:" + a["seat"]) if a.get("seat") else ""
@@ -5706,23 +7121,36 @@ def cli_call(argv):
                  "  --unread: exit 2 = no daemon served the pull: none is running, it went away, or it predates\n"
                  "            the pull and must be restarted\n")
         pull = "--unread" in args
+        host = None
+        if pull and "--mcp-session" in args:
+            # Set by com8_wait's pull, to its MCP server's parent (as claim's).
+            i = args.index("--mcp-session")
+            value = args[i + 1] if i + 1 < len(args) else ""
+            args = args[:i] + args[i + 2:]
+            parents = _ancestor_pids()
+            if not value.isdigit() or (parents is not None and int(value) not in parents):
+                sys.stderr.write("--mcp-session needs a parent process of this command\n")
+                return 1
+            host = int(value)
         parsed = _wait_args(args, pull)
         if parsed is None:
             sys.stderr.write(usage)
             return 1
         name, to = parsed
         if pull:
-            return _cli_pull(name, to, "--json" in args, "--ack-on-stdin" in args)
+            return _cli_pull(name, to, "--json" in args, "--ack-on-stdin" in args, host)
         # A plain wait: the daemon takes the timeout as it always has (0 is a
         # minute, a negative one ends at once).
         r = _call({"op": "wait", "name": name, "timeout": to}, timeout=max(to, 0.0) + 15)
         if "--json" in args:
             print(json.dumps(r))
         elif r.get("ok"):
+            # Each body escaped and set apart from COM8's own lines.
             for m in r.get("messages", []):
-                print("%s: %s" % (m.get("from_name") or "?", m.get("text", "")))
+                print("%s:" % _shown(m.get("from_name") or "?"))
+                print(_framed(m.get("text", "")))
         else:
-            sys.stderr.write((r.get("err") or "timeout") + "\n")
+            sys.stderr.write(_err_text(r, "timeout") + "\n")
         return 0 if r.get("ok") else 1
     if op in ("claim", "release"):
         boxed = "--boxed" in args
@@ -5736,6 +7164,31 @@ def cli_call(argv):
                 sys.stderr.write("--cwd needs a path\n")
                 return 1
             args = args[:i] + args[i + 2:]
+        # Set only by the com8_claim MCP tool, to its server's parent pid: the
+        # claim is that Claude Code session's claim for itself, and binds the
+        # name to it. A claim typed in a shell, a Claude session's Bash tool
+        # included, has no such flag and binds nothing.
+        mcp_session = None
+        unbound_note = None
+        if op == "claim" and "--mcp-session" in args:
+            i = args.index("--mcp-session")
+            value = args[i + 1] if i + 1 < len(args) else ""
+            if not value.isdigit() or int(value) <= 1:
+                sys.stderr.write("--mcp-session needs the pid of the Claude Code process "
+                                 "that runs the MCP server\n")
+                return 1
+            mcp_session = int(value)
+            args = args[:i] + args[i + 2:]
+            parents = _ancestor_pids()
+            if parents is None:
+                # Nothing proves which session asked: claim, and bind nothing.
+                unbound_note = "the process table could not be read, so no session could be bound"
+                mcp_session = None
+            elif mcp_session not in parents:
+                sys.stderr.write("--mcp-session %d is not a parent process of this command; only "
+                                 "the com8_claim MCP tool sets it, for the session that runs its "
+                                 "server\n" % mcp_session)
+                return 1
         args = [a for a in args if a not in ("--boxed", "--worktree")]
         if not args:
             sys.stderr.write("usage: communicate com8 %s <name> "
@@ -5749,7 +7202,36 @@ def cli_call(argv):
                 req["cwd"] = cwd
             if worktree:
                 req["worktree"] = True
+            if mcp_session is not None:
+                req["mcp_session"] = mcp_session
         r = _call(req)
+        if r.get("ok") and (mcp_session is not None or unbound_note) and not r.get("boxed"):
+            # Printed, not written to stderr: the MCP tool returns what this
+            # prints, and an agent told only "claimed" would wait for pushes.
+            done = "was already claimed" if r.get("already") else "claimed"
+            pull = "pull its mail with com8_wait and unread: true, or read it with com8_inbox"
+            bound = r.get("bound")
+            if unbound_note:
+                print("%s %s, but %s: its mail is not pushed to this session. Until a claim from this "
+                      "session binds it, %s" % (args[0], done, unbound_note, pull))
+            elif "bound" not in r:
+                print("%s %s, but the COM8 daemon that answered predates session binding, so no session "
+                      "was bound and its mail is not pushed here. Restart the daemon (com8 stop, then "
+                      "com8 start) and claim the name again; until then %s" % (args[0], done, pull))
+            elif bound:
+                print("%s %s; messages to it are pushed into this Claude Code session "
+                      "(pid %s), which they wake when it is idle%s"
+                      % (args[0], done, bound.get("pid"),
+                         " (moved from the session in pid %s)" % r["moved_from"]
+                         if r.get("moved_from") else ""))
+            elif r.get("arrives"):
+                # It reaches its agent another way: say which, not "pull".
+                print("%s %s; %s: %s" % (args[0], done, r.get("unbound") or "no session is bound",
+                                         r["arrives"]))
+            else:
+                print("%s %s. Its mail is not pushed to this session (%s): %s"
+                      % (args[0], done, r.get("unbound") or "no Claude Code session", pull))
+            return 0
         if r.get("ok"):
             if r.get("boxed"):
                 print("claimed %s (boxed). Publish these from the container:" % args[0])
@@ -5769,8 +7251,10 @@ def cli_call(argv):
             else:
                 print("%s %s" % (op + ("ed" if op == "claim" else "d"), args[0]))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
-        return 1
+        sys.stderr.write(_err_text(r, "failed") + "\n")
+        # 4: another agent's execution holds the name. The MCP server then
+        # keeps this session from reading or pulling the name's mail.
+        return 4 if r.get("held") else 1
     if op == "describe":
         what = askfor = None
         if "--what" in args:
@@ -5788,7 +7272,7 @@ def cli_call(argv):
         if r.get("ok"):
             print("described %s: %s" % (r["name"], r["card"]["what"]))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     if op == "send":
         literal = []
@@ -5796,7 +7280,9 @@ def cli_call(argv):
             boundary = args.index("--")
             args, literal = args[:boundary], args[boundary + 1:]
         frm = "cli"
-        if "--from" in args:
+        explicit_from = "--from" in args
+        empty_from = False
+        if explicit_from:
             i = args.index("--from")
             try:
                 frm = args[i + 1]
@@ -5804,6 +7290,9 @@ def cli_call(argv):
                 sys.stderr.write("--from needs a value\n")
                 return 1
             args = args[:i] + args[i + 2:]
+            if not frm:
+                # The daemon sends an empty sender as 'cli' (--from "$NAME" with NAME unset): say that, below.
+                frm, explicit_from, empty_from = "cli", False, True
         args = args + literal
         if len(args) < 2:
             sys.stderr.write("usage: communicate com8 send <name> <message...> [--from NAME]\n")
@@ -5815,13 +7304,21 @@ def cli_call(argv):
             if r.get("from_unclaimed"):
                 # Locally honest, globally false — the write succeeded, but
                 # the return address does not exist, so a reply to it dies.
-                _fn = r.get("from_name") or ""
-                sys.stderr.write(
-                    "warning: --from %r is not claimed on this device, so a "
-                    "reply addressed to that name will fail\n"
-                    "         (communicate com8 claim %s)\n" % (_fn, _fn))
+                # The daemon's answer carries no sender name: name the one
+                # this command sent.
+                if explicit_from:
+                    sys.stderr.write(
+                        "warning: --from %r is not claimed on this device, so a "
+                        "reply addressed to that name will fail\n"
+                        "         (claim it first: com8 claim %s)\n" % (frm, frm))
+                else:
+                    sys.stderr.write(
+                        "warning: sent as %r (%s), which is not claimed "
+                        "on this device, so a reply cannot reach you\n"
+                        "         (com8 claim NAME, then send with --from NAME)\n"
+                        % (frm, "--from was empty" if empty_from else "no --from given"))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     if op == "ask":
         literal = []
@@ -5851,9 +7348,12 @@ def cli_call(argv):
         if want_json:
             print(json.dumps(r))
         elif r.get("ok"):
-            print(r.get("reply", ""))
+            # The reply is the answerer's text: escaped, and set apart from
+            # COM8's own lines so none of it can pass for one.
+            print("reply from %s:" % _shown(r.get("from") or rest[0]))
+            print(_framed(r.get("reply", "")))
         else:
-            sys.stderr.write((r.get("err") or "failed") + "\n")
+            sys.stderr.write(_err_text(r, "failed") + "\n")
         return 0 if r.get("ok") else 1
     if op == "reply":
         literal = []
@@ -5877,7 +7377,7 @@ def cli_call(argv):
         if r.get("ok"):
             print("replied" + (" (resolved)" if r.get("resolved") else ""))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     if op == "group":
         frm = "cli"
@@ -5909,7 +7409,7 @@ def cli_call(argv):
             sys.stderr.write("usage: communicate com8 notify <reason...> [--from NAME]\n")
             return 1
         r = _call({"op": "notify", "reason": " ".join(args), "from": frm})
-        print("notified" if r.get("ok") else (r.get("err") or "failed"))
+        print("notified" if r.get("ok") else _err_text(r))
         return 0 if r.get("ok") else 1
     if op in ("spawn", "fan", "consult"):
         # --cli claude|codex|<command>, or a raw command after --. adopt (via
@@ -5986,7 +7486,7 @@ def cli_call(argv):
             r = _call(req, timeout=60)
             print(json.dumps(r) if want_json
                   else (("%s -> %s" % (r.get("name"), r.get("seat")))
-                        if r.get("ok") else (r.get("err") or "failed")))
+                        if r.get("ok") else _err_text(r)))
             return 0 if r.get("ok") else 1
         if op == "fan":
             req = {"op": "fan", "n": n, "cmd": cmd,
@@ -6005,7 +7505,7 @@ def cli_call(argv):
                    "text": " ".join(rest), "timeout": timeout, "adopt": adopt}
             r = _call(req, timeout=timeout + 30)
             print(json.dumps(r) if want_json
-                  else (r.get("reply", "") if r.get("ok") else (r.get("err") or "failed")))
+                  else (_framed(r.get("reply", "")) if r.get("ok") else _err_text(r)))
             return 0 if r.get("ok") else 1
     if op == "statepath":
         print(state_root())
@@ -6018,7 +7518,7 @@ def cli_call(argv):
         if r.get("ok"):
             print("restarted %s on %s" % (r["name"], r["seat"]))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     if op == "premove":
         if not args:
@@ -6071,7 +7571,9 @@ def cli_call(argv):
                 print(json.dumps(r))
             else:
                 for s in (r.get("seats") or []):
-                    print("%-7s %-12s %s" % (s["seat"], s["cmd"], s["title"]))
+                    # A pane's title is whatever its program set (a far host's
+                    # session included): shown, never raw.
+                    print("%-7s %-12s %s" % (_shown(s["seat"]), _shown(s["cmd"]), _shown(s["title"])))
             return 0 if r.get("ok") else 1
         if sub == "spawn":
             cwd = winname = dev = None
@@ -6104,19 +7606,25 @@ def cli_call(argv):
             req.update({"cmd": " ".join(rest), "cwd": cwd, "name": winname,
                         "device": dev})
             r = _call(req, timeout=40)
+            # A remote seat op returns the far daemon's own result: shown.
             print(json.dumps(r) if want_json else
-                  r.get("seat") if r.get("ok") else (r.get("err") or "failed"))
+                  _shown(r.get("seat")) if r.get("ok") else _err_text(r, "failed"))
             return 0 if r.get("ok") else 1
         if sub in ("send",):
-            if len(sargs) < 2:
-                sys.stderr.write("usage: communicate com8 seat send <seat> <text...>\n")
+            # A `--` after the seat separates the text, even text that is
+            # exactly -h or --help; it is not typed.
+            text_args = sargs[1:]
+            if text_args[:1] == ["--"]:
+                text_args = text_args[1:]
+            if not sargs or not text_args:
+                sys.stderr.write("usage: communicate com8 seat send <seat> [--] <text...>\n")
                 return 1
-            req.update({"seat": sargs[0], "text": " ".join(sargs[1:])})
+            req.update({"seat": sargs[0], "text": " ".join(text_args)})
             r = _call(req)
             if r.get("ok"):
                 print("sent")
                 return 0
-            sys.stderr.write((r.get("err") or "failed") + "\n")
+            sys.stderr.write(_err_text(r, "failed") + "\n")
             return 2 if r.get("sent") else 1
         if sub == "read":
             raw = "--raw" in sargs
@@ -6127,15 +7635,22 @@ def cli_call(argv):
                       and a != str(lines)][0] if sargs else ""
             req.update({"seat": seatid, "lines": lines, "raw": raw})
             r = _call(req)
+            if "--json" in sargs:
+                print(json.dumps(r))
+                return 0 if r.get("ok") else 1
             if r.get("ok"):
-                print(r.get("screen", ""))
+                # A screen can hold what a capture keeps (C1 controls such as
+                # U+009B and U+0085, bidi controls), and a far daemon writes the
+                # whole string: always escaped. --raw only turns off redaction;
+                # --json is how a tool takes the content.
+                print(_shown_body(r.get("screen", "")))
                 return 0
-            sys.stderr.write((r.get("err") or "failed") + "\n")
+            sys.stderr.write(_err_text(r, "failed") + "\n")
             return 1
         if sub == "state":
             req["seat"] = sargs[0] if sargs else ""
             r = _call(req)
-            print(r.get("state") if r.get("ok") else (r.get("err") or "failed"))
+            print(_shown(r.get("state")) if r.get("ok") else _err_text(r, "failed"))
             return 0 if r.get("ok") else 1
         if sub == "wait":
             to = 120.0
@@ -6149,7 +7664,7 @@ def cli_call(argv):
             req.update({"seat": sargs[0] if sargs else "",
                         "decision": "deny" if "--deny" in sargs else "allow"})
             r = _call(req)
-            print(r.get("responded") if r.get("ok") else (r.get("err") or "failed"))
+            print(_shown(r.get("responded")) if r.get("ok") else _err_text(r, "failed"))
             return 0 if r.get("ok") else 1
         if sub == "bind":
             relay = "--relay" in sargs
@@ -6161,12 +7676,12 @@ def cli_call(argv):
             req.update({"seat": pos[0], "name": pos[1], "relay": relay})
             r = _call(req)
             print(("bound (mail relay ON)" if relay else "bound")
-                  if r.get("ok") else (r.get("err") or "failed"))
+                  if r.get("ok") else _err_text(r, "failed"))
             return 0 if r.get("ok") else 1
         if sub in ("kill", "interrupt"):
             req["seat"] = sargs[0] if sargs else ""
             r = _call(req)
-            print("ok" if r.get("ok") else (r.get("err") or "failed"))
+            print("ok" if r.get("ok") else _err_text(r, "failed"))
             return 0 if r.get("ok") else 1
         sys.stderr.write("unknown seat op: %s\n" % sub)
         return 1
@@ -6179,7 +7694,7 @@ def cli_call(argv):
         if r.get("ok"):
             print("%s: %s" % (r["fleet"], ", ".join(r.get("granted") or []) or "(none)"))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     if op == "grants":
         r = _call({"op": "grants"})
@@ -6200,12 +7715,12 @@ def cli_call(argv):
             print(json.dumps(r["card"], indent=1) if "--json" in args
                   else _encode_card(r["card"]))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     if op == "user":
         r = _call({"op": "user"})
         if not r.get("ok"):
-            sys.stderr.write((r.get("err") or "failed") + "\n")
+            sys.stderr.write(_err_text(r, "failed") + "\n")
             return 1
         if "--json" in args:
             print(json.dumps(r, indent=1))
@@ -6264,7 +7779,7 @@ def cli_call(argv):
                   % (u.get("handle"), (" (%s)" % u["display"])
                      if u.get("display") else ""))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     if op == "board":
         # The fabric's front end — a VIEW over the measured ops, extracted to
@@ -6297,7 +7812,7 @@ def cli_call(argv):
             if result.get("ok"):
                 print("session in %s adopted '%s' (its sidecar confirms)" % (options.pane, options.name))
                 return 0
-            sys.stderr.write((result.get("err") or "adoption unconfirmed") + "\n")
+            sys.stderr.write(_err_text(result, "adoption unconfirmed") + "\n")
             return 2 if result.get("sent") else 1
         return _cli_adopt(args)
     if op == "connect":
@@ -6317,17 +7832,19 @@ def cli_call(argv):
                       "measured handshake (upgrade it: com8 pair)"
                       % (args[0], r.get("rtt_ms", -1)))
             elif r.get("ok") and r.get("far_device"):
-                who = (", @%s" % r["far_user"]) if r.get("far_user") else ""
+                # The far daemon wrote these: shown, never printed raw.
+                who = (", @%s" % _shown(r["far_user"])) if r.get("far_user") else ""
                 print("link %s: round trip %d ms (far: %s, v%s%s)"
-                      % (args[0], r.get("rtt_ms", -1), r.get("far_device"),
-                         r.get("far_version"), who))
+                      % (args[0], r.get("rtt_ms", -1), _shown(r.get("far_device")),
+                         _shown(r.get("far_version")), who))
             elif r.get("ok"):
                 # A fleet peer answers a bare pong (no roster oracle for
                 # foreign operators) — the measurement is the whole story.
                 print("link %s: round trip %d ms (transport up)"
                       % (args[0], r.get("rtt_ms", -1)))
             else:
-                sys.stderr.write((r.get("err") or "link check failed") + "\n")
+                # A far daemon's own error text can come back here: shown.
+                sys.stderr.write(_err_text(r, "link check failed") + "\n")
             return 0 if r.get("ok") else 1
         req = {"op": op, "device": args[0]}
         if "--sock" in args:
@@ -6350,6 +7867,8 @@ def cli_call(argv):
             req["allow_seats"] = False
         if "--fleet" in args:
             req["fleet"] = True
+        if "--repoint" in args:
+            req["repoint"] = True
         for flag, key in (("--remote-in", "remote_in"),
                           ("--identity-file", "identity_file"),
                           ("--key-fp", "key_fp")):
@@ -6369,7 +7888,7 @@ def cli_call(argv):
                 seatnote = " (seats %s)" % ("granted" if r["allow_seats"] else "denied")
             print("%sed %s%s" % (op, args[0], seatnote))
             return 0
-        sys.stderr.write((r.get("err") or "failed") + "\n")
+        sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
     sys.stderr.write("unknown op: %s\n" % op)
     return 1
@@ -6402,13 +7921,35 @@ def cli_retitle(argv):
 
 def main():
     if len(sys.argv) < 2:
-        sys.stderr.write("usage: com8.py {daemon|call|retitle|selfname} ...\n")
+        sys.stderr.write("usage: com8.py {daemon|call|retitle|selfname [--json]|sockdir [--json]} ...\n")
         sys.exit(1)
-    mode = sys.argv[1]
+    # A device name COM8 will not use stops whatever needed it, with one line that says why (a daemon start writes it
+    # to daemon.log), never a traceback.
+    try:
+        _main(sys.argv[1])
+    except DeviceNameError as error:
+        sys.stderr.write("com8: %s\n" % error)
+        sys.exit(1)
+
+
+def _main(mode):
     if mode == "daemon":
         Com8().run()
     elif mode == "selfname":
-        print(self_device())
+        # Reads only: a setup preview and doctor show the name a start would
+        # take (or keep) without saving it.
+        name, source = resolve_device()
+        if "--json" in sys.argv[2:]:
+            print(json.dumps({"device": name, "source": source}))
+        else:
+            print(name)
+    elif mode == "sockdir":
+        # Reads only, like selfname: where a start would bind COM8's sockets.
+        d, source = resolve_sock_dir()
+        if "--json" in sys.argv[2:]:
+            print(json.dumps({"sock_dir": d, "source": source}))
+        else:
+            print(d)
     elif mode == "retitle":
         sys.exit(cli_retitle(sys.argv[2:]))
     elif mode == "call":

@@ -10,7 +10,7 @@ _cards_dir() { printf '%s/cards\n' "$COMM_STATE"; }
 # Resolve <name|self> -> "<key>\t<display-name>"; key = sessionId else name:<name>
 _card_key() {
   local target="$1"
-  python3 - "$(comm_sessions_dir)" "${CLAUDE_CODE_MESSAGING_SOCKET:-}" "$target" <<'PY'
+  python3 -I -B - "$(comm_sessions_dir)" "${CLAUDE_CODE_MESSAGING_SOCKET:-}" "$target" <<'PY'
 import glob, json, os, sys
 sessions_dir, mysock, target = sys.argv[1:4]
 best = None
@@ -28,7 +28,11 @@ if best is None:
     sys.stderr.write("no agent named '%s' (see: communicate agents)\n" % target)
     raise SystemExit(3)
 sid = best.get("sessionId") or ""
-key = sid if sid else "name:" + best.get("name", target)
+# A sessionId names the card file: only a plain id counts (a bridged session's
+# sidecar was written on another machine).
+import re
+plain = isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9_-]+", sid) is not None
+key = sid if plain else "name:" + best.get("name", target)
 sys.stdout.write("%s\t%s" % (key.replace("/", "_"), best.get("name", target)))
 PY
 }
@@ -52,7 +56,7 @@ cards_cmd() {
       local kd; kd="$(_card_key "$target")" || exit 3
       local key="${kd%%$'\t'*}" disp="${kd#*$'\t'}"
       mkdir -p "$(_cards_dir)"
-      python3 - "$(_cards_dir)/$key.json" "$what" "$ask" "$disp" <<'PY'
+      python3 -I -B - "$(_cards_dir)/$key.json" "$what" "$ask" "$disp" <<'PY'
 import json, os, sys, time
 path, what, ask, disp = sys.argv[1:5]
 d = {}

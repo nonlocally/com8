@@ -135,7 +135,7 @@ _logline() { # <status> <detail>
 
 # Resolve symlinks in every existing ancestor of a path (the leaf may not
 # exist yet); the roots below are compared only in this form.
-_realpath() { python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
+_realpath() { python3 -I -B -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
 
 # 0 iff <path> is exactly a mount point in mount(8)'s table: the whole
 # mount-point field is compared, never a prefix or a pattern. The table is

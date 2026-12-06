@@ -4,12 +4,17 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pkgDir, com8Cli, packageVersion } from "./paths.mjs";
-import { dispatchActive } from "./runtime-selection.mjs";
+import { dispatchActive, lifecycleArgs, versionReport } from "./runtime-selection.mjs";
 
-const [command = "help", ...args] = process.argv.slice(2);
+const [command = "help", ...given] = process.argv.slice(2);
+const lifecycle = ["setup", "update", "uninstall", "rollback", "doctor"].includes(command);
+// version names the active release and, when it differs, this launcher, so it is answered here.
+const local = lifecycle || command === "version" || command === "--version" || command === "upgrade";
 try {
-  if (!["setup", "update", "uninstall", "rollback", "doctor"].includes(command) &&
-      dispatchActive("com8.mjs", [command, ...args])) {
+  // upgrade picks the newest upgrade code itself (see upgrade.mjs), so an older
+  // active release never receives it blindly and a newer one is preferred.
+  const args = lifecycle ? lifecycleArgs("com8.mjs", command, given) : given;
+  if (args === null || (!local && dispatchActive("com8.mjs", [command, ...args]))) {
     // The selected release supplied the result and exit status.
   } else {
   switch (command) {
@@ -23,7 +28,7 @@ try {
       break;
     }
     case "update":
-      await (await import("./setup.mjs")).runSetup(args);
+      await (await import("./setup.mjs")).runSetup(args, { update: true });
       break;
     case "uninstall":
       await (await import("./setup.mjs")).runSetup(["--uninstall", ...args]);
@@ -31,16 +36,26 @@ try {
     case "rollback":
       await (await import("./setup.mjs")).runRollback(args);
       break;
+    case "upgrade":
+      await (await import("./upgrade.mjs")).runUpgrade(args);
+      break;
     case "doctor":
-      await (await import("./setup.mjs")).runDoctor();
+      await (await import("./setup.mjs")).runDoctor(args);
       break;
     case "serve":
-      await (await import("./serve.mjs")).runServe();
+      await (await import("./serve.mjs")).runServe(args);
       break;
     case "version": case "--version": {
-      const manifest = path.join(pkgDir, "vendor", "release.json");
-      const source = existsSync(manifest) ? JSON.parse(readFileSync(manifest, "utf8")).source : null;
-      console.log(`COM8 ${packageVersion}${source ? ` (${source.commit}${source.dirty ? ", modified checkout" : ""})` : " (source checkout)"}`);
+      const describe = (dir) => {
+        const manifest = path.join(dir, "vendor", "release.json");
+        const source = existsSync(manifest) ? JSON.parse(readFileSync(manifest, "utf8")).source : null;
+        const version = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8")).version;
+        return `COM8 ${version}${source ? ` (${source.commit}${source.dirty ? ", modified checkout" : ""})`
+          : path.resolve(dir) === path.resolve(pkgDir) ? " (source checkout)" : " (no release manifest)"}`;
+      };
+      const { line, note } = versionReport("com8.mjs", "COM8", describe);
+      console.log(line);
+      if (note) console.error(`note: ${note}`);
       break;
     }
     default: {

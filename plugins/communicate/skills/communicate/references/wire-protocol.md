@@ -40,8 +40,11 @@ from Claude Code's own peer messaging; communicate adds nothing proprietary.
 ## Environment
 
 11. **Receipts** are sent only when `dirname(from) == dirname(receiver's
-    socket)` — keep every socket in ONE directory (`/tmp/cc-socks` by default)
-    so delivery receipts flow.
+    socket)` — put a socket in the Claude session's own directory
+    (`${XDG_RUNTIME_DIR:-/tmp}/cc-socks` by default) when it needs receipts.
+    Never create a shared `/tmp/cc-socks` yourself: on a machine with several
+    accounts the first to create it locks the others out. COM8's durable names
+    live in a per-user folder and need no receipts.
 12. **Local-only guard**: Claude refuses non-local addresses; an ssh-forwarded
     unix socket looks local and passes — that is the entire basis of
     cross-device bridging. Never try to point it at `http(s)://`.

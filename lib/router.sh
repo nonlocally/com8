@@ -9,17 +9,23 @@
 # description is the session's newest custom-title (the chat title the human
 # sees in their sidebar), pulled from the transcript. Names are addresses;
 # descriptions are for choosing whom to address.
-router_agents() {
+_router_agents() {
   comm_need_python
   local as_json=0
   [ "${1:-}" = "--json" ] && as_json=1
-  python3 - "$(comm_sessions_dir)" "$COMM_STATE" "${CLAUDE_CODE_MESSAGING_SOCKET:-}" "$as_json" <<'PY'
-import sys, json, glob, os, mmap
-sessions_dir, state_dir, mysock, as_json = sys.argv[1:5]
+  python3 -I -B - "$(comm_sessions_dir)" "$COMM_STATE" "${CLAUDE_CODE_MESSAGING_SOCKET:-}" "$as_json" \
+    "$COMM_HOME/lib" <<'PY'
+import sys, json, glob, os, mmap, re
+sessions_dir, state_dir, mysock, as_json, lib = sys.argv[1:6]
 cards_dir = os.path.join(state_dir, "cards")
 
+def plain_id(sid):
+    """A sessionId names files here (a card, a transcript glob): only a plain
+    id counts. A bridged session's sidecar was written on another machine."""
+    return isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9_-]+", sid) is not None
+
 def card_for(sid, name):
-    for key in ([sid] if sid else []) + ["name:" + name]:
+    for key in ([sid] if plain_id(sid) else []) + ["name:" + name]:
         p = os.path.join(cards_dir, key.replace("/", "_") + ".json")
         if os.path.exists(p):
             try: return json.load(open(p))
@@ -30,7 +36,7 @@ projects_dir = os.path.join(os.path.dirname(sessions_dir.rstrip("/")), "projects
 def newest_title(sid):
     """Last custom-title record in the session's transcript — scanned from the
     END via mmap.rfind so a huge transcript costs almost nothing."""
-    if not sid:
+    if not plain_id(sid):
         return ""
     for tf in glob.glob(os.path.join(projects_dir, "*", sid + ".jsonl")):
         try:
@@ -105,24 +111,44 @@ rows.sort(key=lambda x: (x["type"], x["name"]))
 if as_json == "1":
     print(json.dumps(rows))
     raise SystemExit
+# The table's fields come from sidecars (a bridged session's from another
+# machine), cards and chat titles: each shown by com8_text's one-line rule,
+# loaded from this checkout's lib/. If it cannot be loaded, no row is printed.
+sys.path.insert(0, lib)
+try:
+    from com8_text import shown
+except Exception:
+    sys.stderr.write("communicate: text from another machine was not shown: its filter "
+                     "(%s/com8_text.py) could not run\n" % lib)
+    raise SystemExit(70)
+def field(value, width):
+    text = value if isinstance(value, str) else str(value)
+    return shown(text[:width], 500)
 if not rows:
     print("  (no reachable agents)"); raise SystemExit
 print("  %-24s %-8s %-10s %-8s %-16s %s" % ("NAME","TYPE","VIA","STATUS","DIR","DESCRIPTION"))
 for r in rows:
     print("  %-24s %-8s %-10s %-8s %-16s %s" % (
-        r["name"][:24], r["type"], r["via"][:10], r["status"][:8],
-        r["dir"][:16], r["description"][:48]))
+        field(r["name"], 24), r["type"], field(r["via"], 10), field(r["status"], 8),
+        field(r["dir"], 16), field(r["description"], 48)))
 print()
 print("  address by NAME (communicate route <name>); DESCRIPTION = self-described card, else chat title")
 print("  sockets: communicate whereis <name> · full data: communicate agents --json")
 PY
 }
 
+# The table shows other sessions' names, titles and cards, bridged remote
+# sessions' among them: as_json goes out untouched (JSON, ASCII-escaped), and
+# the table shows each field by com8_text's one-line rule.
+router_agents() {
+  _router_agents "$@"
+}
+
 # Resolve a name to "type\tvia\tsocket".
 router_whereis() {
   comm_need_python
   local name="$1"; [ -n "$name" ] || die "usage: communicate whereis <name>"
-  python3 -c '
+  python3 -I -B -c '
 import sys, json, glob, os
 sessions_dir, state_dir, name = sys.argv[1:4]
 peers = {}; bridged = {}
@@ -155,6 +181,8 @@ router_route() {
   [ -n "$name" ] || die "usage: communicate route <name> [--coach] <message>"
   local -a extra=()
   [ "${1:-}" = "--coach" ] && { extra+=(--coach); shift; }
+  # A leading -- separates the message, even one that is exactly -h or --help; it is not part of it.
+  [ "${1:-}" = "--" ] && shift
   [ "$#" -gt 0 ] || die "empty message"
   local info; info="$(router_whereis "$name" 2>/dev/null)" || die "no agent named '$name' (see: communicate agents). Bridge/peer it first."
   local typ via sock

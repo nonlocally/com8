@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -493,6 +495,52 @@ class Profiles(unittest.TestCase):
         result = self.run_tool(mesh, "host", "add", "bad", "u@$(touch bad)", check=False)
         self.assertNotEqual(result.returncode, 0)
 
+    def mesh_with_recording_ssh(self):
+        """A manual host and stubs that record argv only: no real SSH,
+        Tailscale or VNC client runs. Returns (mesh, env, recorded, opened, port)."""
+        import socket
+        self.install(["mesh"])
+        mesh = str(self.home / ".local/bin/com8-mesh")
+        self.run_tool(mesh, "host", "add", "lab", "scientist@lab.example", "2222")
+        bindir = self.home / ".local/bin"
+        argv_log = self.home / "ssh-argv"
+        (bindir / "ssh").write_text('#!/usr/bin/env bash\nprintf "%s\\0" "$@" > "$SSH_ARGV_LOG"\n')
+        (bindir / "tailscale").write_text("#!/usr/bin/env bash\nexit 1\n")
+        opened = self.home / "vnc-opened"
+        for viewer in ("open", "vncviewer"):
+            (bindir / viewer).write_text('#!/usr/bin/env bash\nprintf "%%s\\n" "$*" > %s\n'
+                                         % shlex.quote(str(opened)))
+        for name in ("ssh", "tailscale", "open", "vncviewer"):
+            (bindir / name).chmod(0o755)
+        with socket.socket() as s:  # a local port nothing listens on
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        env = dict(self.env, SSH_ARGV_LOG=str(argv_log), MESH_VNC_CMD=":",
+                   MESH_VNC_LOCAL_PORT=str(port))
+
+        def recorded():
+            return argv_log.read_bytes().decode().split("\0")[:-1]
+        return mesh, env, recorded, opened, port
+
+    # `--` sits right before the destination, so a host can never be read as
+    # an ssh option; the remote command and -f/-L/-p are unchanged.
+    def test_mesh_probe_ends_ssh_options_before_the_host(self):
+        mesh, env, recorded, _opened, _port = self.mesh_with_recording_ssh()
+        self.run_tool(mesh, "probe", "lab", env=env, check=False)
+        argv = recorded()
+        self.assertEqual(argv[:6], ["-p", "2222", "--", "scientist@lab.example", "bash", "-c"], argv)
+        self.assertEqual(len(argv), 7, argv)
+        self.assertIn('echo "{"', argv[6])
+
+    def test_mesh_vnc_tunnel_ends_ssh_options_before_the_host(self):
+        mesh, env, recorded, opened, port = self.mesh_with_recording_ssh()
+        self.run_tool(mesh, "vnc", "lab", env=env)
+        self.assertEqual(recorded(), ["-f", "-o", "ExitOnForwardFailure=yes",
+                                      "-L", "%d:localhost:5900" % port,
+                                      "-p", "2222", "--", "scientist@lab.example", "sleep 10"])
+        if os.uname().sysname == "Darwin":  # the viewer reached is the stub, never a real one
+            self.assertEqual(opened.read_text(), "vnc://localhost:%d\n" % port)
+
     def test_fixture_processes_are_joined_before_the_home_is_removed(self):
         # Whatever a fixture starts must finish before its home is deleted; a
         # process that lingers is named, instead of surfacing later as a
@@ -599,16 +647,29 @@ class Profiles(unittest.TestCase):
             current = self.run_tool(*tm, "list-clients", "-F", "#{window_index}").stdout.splitlines()
             self.assertEqual(sorted(current), ["1", "2"])
         finally:
+            # Shutdown starts here. tmux 3.4 can die of SIGSEGV during it: as the control
+            # clients leave, the profile's destroy-unattached group session is destroyed,
+            # and a deferred session-window-changed notification then reads that session's
+            # NULL current window (fixed upstream in tmux 035447b08f, tmux GitHub #5244).
+            # From here on the test tolerates a SIGSEGV of tmux 3.4, never silently, and
+            # nothing else: the server was alive here, it exited by SIGSEGV, and tmux is
+            # exactly 3.4. It cannot tell this crash from another SIGSEGV at that point.
+            alive_at_shutdown = server.poll() is None
+            panes = []
             try:
-                for client in clients:
-                    client.terminate()
-                    client.wait(timeout=3)
-                    client.stdin.close()
+                try:
+                    # Listed before the clients leave, so the pane shells are joined below
+                    # even if tmux dies as they do.
+                    panes = self.run_tool(*tm, "list-panes", "-a", "-F", "#{pane_pid}", check=False).stdout.split()
+                finally:
+                    for client in clients:
+                        client.terminate()
+                        client.wait(timeout=3)
+                        client.stdin.close()
             finally:
                 # The server's exit reparents its pane shells and the hook jobs that
                 # closing the session starts (`bar`, `tile retile`); they are joined
                 # below, before the home is removed.
-                panes = self.run_tool(*tm, "list-panes", "-a", "-F", "#{pane_pid}", check=False).stdout.split()
                 subprocess.run(tm + ["kill-server"], env=self.env, capture_output=True, timeout=5)
                 try:
                     server.wait(timeout=5)
@@ -621,7 +682,20 @@ class Profiles(unittest.TestCase):
                     errors = server_log.read()
                     server_log.close()
                 left = join_fixture_processes(self.temp.name, [int(p) for p in panes if p.isdigit()], timeout=5)
-                self.assertEqual(server.returncode, 0, errors)
+                known_crash = False
+                if alive_at_shutdown and server.returncode == -signal.SIGSEGV:
+                    # A probe that fails or hangs counts as another version: the strict check applies.
+                    try:
+                        version = subprocess.run([tm[0], "-V"], capture_output=True, text=True,
+                                                 timeout=5).stdout.strip()
+                    except (OSError, subprocess.SubprocessError):
+                        version = ""
+                    known_crash = version == "tmux 3.4"
+                if known_crash:
+                    print(f"tmux 3.4 crashed during shutdown (known; tolerated); server stderr: {errors!r}",
+                          file=sys.stderr)
+                else:
+                    self.assertEqual(server.returncode, 0, errors)
                 self.assertEqual(left, [], f"fixture processes outlived the tmux server: {left!r}")
 
 

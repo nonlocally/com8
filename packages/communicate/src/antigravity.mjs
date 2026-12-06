@@ -96,7 +96,7 @@ const pluginFolders = (integrations) => (integrations || []).map((item) => path.
 // Whether every file of `dir` is the same file of one of COM8's own plugin folders.
 const partOfAny = (dir, folders) => !!dir && folders.some((folder) => !!folder && fs.existsSync(folder) && partOf(dir, folder));
 const partNote = " The plugin Antigravity held had only files of COM8's own plugin, so no copy of it was kept.";
-const leftNote = (kept) => fs.existsSync(kept)
+const leftNote = (kept, error) => error?.modeLeft ? ` ${error.message} A full com8 uninstall lists it.` : fs.existsSync(kept)
   ? ` The copy of the plugin from before setup could not be removed; it stays at ${kept}, and a full com8 uninstall lists it.`
   : " The copy of the plugin from before setup could not be removed whole; what is left is set aside, and a full com8 uninstall lists it.";
 const earlierNote = " The plugin Antigravity held had only files of the plugin from before setup, which stays kept whole, so no copy of it was kept.";
@@ -136,8 +136,8 @@ function keepAntigravity(snapshot) {
   if (fs.existsSync(kept) && !sameContent(kept, snapshot.content)) setAside(kept);
   if (!fs.existsSync(kept)) {
     fs.mkdirSync(keptRoot(), { recursive: true, mode: 0o700 });
-    // Made under a temporary name beside it and renamed: a folder never moves to another parent, which a read-only one
-    // could not do.
+    // Made under a temporary name beside it and renamed: a folder never moves to another parent. The temporary folder
+    // is its owner's to write (copyPlugin sets the mode of the folders inside it only), so every system renames it.
     const temp = fs.mkdtempSync(path.join(keptRoot(), UNFINISHED));
     try {
       copyPlugin(snapshot.path, temp, snapshot.content);
@@ -161,17 +161,69 @@ function dropUnfinished() {
 }
 const sameContent = (dir, content) => { try { return contentOf(dir) === content; } catch { return false; } };
 // Rename a kept copy, beside where it is, to a name that no record and no later copy uses (it is listed when COM8 is
-// uninstalled). The name is new, not a folder made for it: a read-only folder can be renamed within its parent, but
-// neither moved to another nor renamed over one. Returns its new path.
+// uninstalled). The name is new, not a folder made for it: no folder is renamed over another. Whether a folder its
+// owner cannot write may be renamed within its parent depends on the system: most allow it, and some macOS releases
+// (a CI guest among them) refuse it with EACCES or EPERM. Where that is refused, the folder is given its owner's write
+// permission for the rename alone, and its mode is put back after it. Only a folder of COM8's own kept copies is changed
+// so, and no permission but its owner's write is ever added. Its mode is changed through a descriptor of the folder
+// itself, opened without following a link and checked to be the folder looked at, so a link put in its place changes
+// nothing, and the mode goes back on the same folder under whichever name it then has. A folder that cannot be renamed
+// is left as it was, and the error says so; one in a folder of kept copies that is itself read-only is refused on every
+// system. A folder that is renamed but whose mode cannot be put back is an error too (`modeLeft`): nothing in it may be
+// removed, as its mode would have kept it. Returns its new path.
 function setAside(kept) {
   let aside;
   do aside = path.join(keptRoot(), `antigravity-set-aside-${randomBytes(6).toString("hex")}`); while (fs.existsSync(aside));
-  fs.renameSync(kept, aside);
-  return aside;
+  try { fs.renameSync(kept, aside); return aside; }
+  catch (error) {
+    const locked = ["EACCES", "EPERM"].includes(error.code) ? lockedKeptFolder(kept) : null;
+    if (!locked) throw notSetAside(kept, error, false);
+    let fd;
+    try { fd = fs.openSync(kept, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW); }
+    catch (open) {
+      // A folder its owner cannot read cannot be opened, though nothing took its place.
+      throw notSetAside(kept, error, false, open.code === "EACCES" && !(locked.mode & 0o400)
+        ? `It is left as it was: its owner cannot read it (mode ${locked.mode.toString(8)}), so COM8 cannot open it to change its mode.`
+        : `It is left as it was: it could not be opened as itself (${open.message}).`);
+    }
+    try {
+      const info = fs.fstatSync(fd, { bigint: true });
+      if (info.dev !== locked.dev || info.ino !== locked.ino)
+        throw notSetAside(kept, error, false, "It is left as it was: another folder took its place while COM8 looked at it.");
+      try { fs.fchmodSync(fd, locked.mode | 0o200); }
+      catch { throw notSetAside(kept, error, false); }
+      let refused = null;
+      try { fs.renameSync(kept, aside); }
+      catch (again) { refused = again; }
+      try { fs.fchmodSync(fd, locked.mode); }
+      catch (restore) {
+        const left = `its mode could not be put back to ${locked.mode.toString(8)} (${restore.message}), so it keeps its owner's write permission`;
+        if (refused) throw notSetAside(kept, refused, true, `It is left where it was, but ${left}.`);
+        throw Object.assign(new Error(`The folder ${kept} was set aside as ${aside}, but ${left}. Nothing in it was removed.`),
+          { code: restore.code, cause: restore, modeLeft: true, aside });
+      }
+      if (refused) throw notSetAside(kept, refused, true);
+      return aside;
+    } finally { fs.closeSync(fd); }
+  }
 }
+// The mode and identity of a folder of COM8's own kept copies that its owner (this user) cannot write; null for
+// anything else.
+function lockedKeptFolder(kept) {
+  try {
+    if (path.dirname(path.resolve(kept)) !== path.resolve(keptRoot()) || !path.basename(kept).startsWith("antigravity-")) return null;
+    assertManagedPath(kept);
+    const info = fs.lstatSync(kept, { bigint: true });
+    if (!info.isDirectory() || info.uid !== BigInt(process.getuid()) || info.mode & 0o200n) return null;
+    return { mode: Number(info.mode & 0o7777n), dev: info.dev, ino: info.ino };
+  } catch { return null; }
+}
+const notSetAside = (kept, error, retried, left = "It is left as it was.") => Object.assign(new Error(
+  `The folder ${kept} could not be set aside: ${error.message}${retried ? " (also with its owner's write permission added for the rename)" : ""}. ${left}`),
+  { code: error.code, cause: error });
 // Remove a kept copy, and nothing that is not one but what a copy cut off left; the folder goes with the last of them.
 // The copy is set aside first, so a removal that stops part way never leaves a part of it under the name that
-// `keepAntigravity` reuses.
+// `keepAntigravity` reuses. One set aside whose read-only mode could not be put back is not removed at all.
 function dropKept(kept) {
   if (kept && path.dirname(path.resolve(kept)) === path.resolve(keptRoot()) && path.basename(kept).startsWith("antigravity-")
       && fs.existsSync(kept))
@@ -435,7 +487,7 @@ export function antigravityUninstall(record, { named, log, save, integrations = 
       try { save(null); }
       catch (error) { throw new Error(`the plugin that was there before setup is back in Antigravity CLI, but the installer's ledger could not record this (${error.message}); run com8 uninstall --antigravity again.${keptNote(original)}`); }
       let partLeft = "";
-      try { dropKept(original.kept); } catch { partLeft = leftNote(original.kept); }
+      try { dropKept(original.kept); } catch (error) { partLeft = leftNote(original.kept, error); }
       log("the plugin that was there before setup is already back in Antigravity CLI; ended the registration." + partLeft);
       return true;
     }
@@ -482,7 +534,7 @@ export function antigravityUninstall(record, { named, log, save, integrations = 
     }
     dropRunCopy(current, original, spare);
     let partLeft = "";
-    try { dropKept(original.kept); } catch { partLeft = leftNote(original.kept); }
+    try { dropKept(original.kept); } catch (error) { partLeft = leftNote(original.kept, error); }
     log((partBack ? "the plugin that was there before setup was only partly back in Antigravity CLI; it was put back whole, and the registration ended."
       : (before.installed ? `removed the Antigravity plugin${original.installed && !lost ? " and put back the one that was there before setup" : ""}.`
         : `${original.installed && !lost ? "put back the plugin that was there before setup in Antigravity CLI" : "Antigravity CLI held no communicate plugin"}; ended the registration.`)
@@ -604,9 +656,11 @@ export function antigravityLeftovers(record) {
   } catch { return []; }
 }
 
-// One line for doctor: what the client holds, without changing anything.
-export function antigravityStatus(record) {
+// One line for doctor: what the client holds, without changing anything. Without inspect, agy is not run: the line
+// says what the record holds.
+export function antigravityStatus(record, { inspect = true } = {}) {
   const unsure = record?.uncertain ? "; a step did not finish, so run com8 setup --antigravity or com8 uninstall --antigravity" : "";
+  if (!inspect) return `registered by this installation${unsure}; agy not run (com8 doctor --clients runs it)`;
   if (!executable("agy")) return "agy CLI not found" + unsure;
   try {
     const state = snapshotAntigravity(10000);

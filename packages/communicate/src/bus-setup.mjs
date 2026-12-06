@@ -7,7 +7,31 @@ import path from "node:path";
 import { communicateCli } from "./paths.mjs";
 
 const MAX_INVITE = 8192;
-const label = (value) => typeof value === "string" ? value.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 160) : undefined;
+// A name the hub reports (an account, a device, a device ID) is another machine's text. It is shown by the rule of
+// lib/com8_text.py's shown(): every character Python's str.isprintable() rejects (Unicode C* and Z*, except the ASCII
+// space: C0 and C1 controls, bidi and other format characters, line and paragraph separators) becomes a visible
+// \xNN, \uNNNN or \UNNNNNNNN escape, a backslash is doubled so nothing can pose as an escape, the value is cut at 160
+// code points before escaping, and an altered value says so.
+const LABEL_LIMIT = 160;
+const UNPRINTABLE = /^[\p{C}\p{Z}]$/u;
+const escapeChar = (c) => {
+  const code = c.codePointAt(0);
+  return code < 0x100 ? `\\x${code.toString(16).padStart(2, "0")}`
+    : code < 0x10000 ? `\\u${code.toString(16).padStart(4, "0")}` : `\\U${code.toString(16).padStart(8, "0")}`;
+};
+const label = (value) => {
+  if (typeof value !== "string") return undefined;
+  const chars = Array.from(value);
+  let changed = false;
+  const text = chars.slice(0, LABEL_LIMIT).map((c) => {
+    if (c === "\\") return "\\\\";
+    if (c === " " || !UNPRINTABLE.test(c)) return c;
+    changed = true;
+    return escapeChar(c);
+  }).join("");
+  return text + (chars.length > LABEL_LIMIT ? `...(+${chars.length - LABEL_LIMIT} more)` : "")
+    + (changed ? " [non-printable characters shown escaped]" : "");
+};
 export function busOrigin(value, { local = false } = {}) {
   try {
     if (typeof value !== "string" || /\s/.test(value)) throw new Error();

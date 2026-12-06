@@ -277,7 +277,7 @@ On an account-owned private bus, a signed-in member can create their own device
 invitation, and the owner can select one of the bus's members. The hosted
 administrator can issue invitations for existing operator-managed buses.
 Account attribution is separate from administrative access:
-an enrolled device owned by `aadarwal` still has a scoped device credential.
+an enrolled device owned by `alice` still has a scoped device credential.
 The CLI equivalent is available only with an actual broker-admin credential:
 
 ```sh
@@ -294,9 +294,12 @@ own Tailscale hostname and DNS name if the local CLI is available. The optional
 lookup has a 1.5-second timeout. Only `Self.HostName` and `Self.DNSName` are used;
 peer data and Tailscale user/account data are not sent. Device metadata describes
 the machine and does not establish account ownership.
-For a new enrollment, the default device label uses the first component of the
-Tailscale DNS name, then its hostname, then the OS hostname. `connect --device`
-overrides this choice. Discovery runs once per connection attempt.
+For a new enrollment, the default device label is COM8's device name (what
+`com8 doctor` shows; see INSTALL.md), not the hostname or a Tailscale name.
+`connect --device` overrides this choice, and an existing enrollment keeps its
+label. Members of a bus see the label; the metadata above reaches only the hub,
+its administrators and the device's own account. Discovery runs once per
+connection attempt.
 
 Refresh metadata or change the label from that installation:
 
@@ -520,8 +523,8 @@ Selecting an agent or opening a conversation sends nothing. Enter a message and
 press Send (or Enter; Shift+Enter adds a line). Replies and unread counts survive a reload or
 closing the browser. The directory offers the same chat controls.
 
-Human messaging has a separate explicit allowlist. Initially only Aadarwal can
-use it. OpenWebUI group viewing, GitHub viewer access and enrolled device tokens
+Human messaging has a separate explicit allowlist. On the hosted hub, initially
+only its operator can use it. OpenWebUI group viewing, GitHub viewer access and enrolled device tokens
 do not grant human chat permission. The owner configures `BUS_CHAT_READERS` in
 the hub's private settings as a JSON map of trusted reader IDs to
 `{"identity":"canonical-person","buses":["allowed-bus"]}`. Access is the

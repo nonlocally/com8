@@ -10,7 +10,7 @@
 # answer (com8's natural-reply forgiveness, without tokens).
 
 _ask_codex_thread() { # <name> -> thread id of newest local codex session with that name
-  python3 - "$1" "${COMM_CODEX_INDEX:-$HOME/.codex/session_index.jsonl}" <<'PY'
+  python3 -I -B - "$1" "${COMM_CODEX_INDEX:-$HOME/.codex/session_index.jsonl}" <<'PY'
 import json, sys
 name, idx = sys.argv[1], sys.argv[2]
 best = None
@@ -65,7 +65,12 @@ ask_cmd() {
   # the timeout is saved to a file instead of hitting a removed socket.
   local grace="${COMM_ASK_GRACE:-600}"
   case "$grace" in ''|*[!0-9]*) die "COMM_ASK_GRACE must be whole seconds, got '$grace'";; esac
-  local rsock; rsock="$(comm_socket_dir)/ask-$$-$RANDOM.sock"
+  # Outside a Claude session this is the daemon's folder, which may not exist
+  # yet; it is created private, never the shared /tmp/cc-socks. A session's own
+  # directory is Claude Code's, used as it is.
+  local rdir; rdir="$(comm_socket_dir)"
+  [ -n "${CLAUDE_CODE_MESSAGING_SOCKET:-}" ] || comm_ensure_socket_dir "$rdir"
+  local rsock; rsock="$rdir/ask-$$-$RANDOM.sock"
   local out started
   if [ "$grace" -gt 0 ]; then
     local late_dir="$COMM_STATE/ask-late" tag="${asker//[^A-Za-z0-9._-]/_}" total
@@ -99,7 +104,7 @@ $(comm_coach_text "$asker" "$rsock")"
   case "$lane" in
     claude)
       log "ask -> $name [claude] (reply listener: $asker)"
-      python3 "$CC_PEER_PY" send --to "$sock" --text "$coached" --from "$rsock" --name "$asker" \
+      python3 "$CC_PEER_PY" send --to "$sock" "--text=$coached" --from "$rsock" --name "$asker" \
         || { _ask_stop "$rpid" "$spid"; rm -f "$out"; die "delivery failed"; };;
     codex)
       log "ask -> $name [codex session $thread] (reply listener: $asker)"
@@ -127,8 +132,13 @@ $(comm_coach_text "$asker" "$rsock")"
   # lands between the checks above is still the answer, not litter.
   wait "$rpid" 2>/dev/null || true
   if [ -s "$out" ]; then
-    cat "$out"; echo
-    rm -f "$out"; return 0
+    # The answerer's text: shown, never raw. If the filter cannot run, the
+    # reply is kept and its file named instead of being printed raw.
+    if comm_show_far < "$out"; then
+      echo; rm -f "$out"; return 0
+    fi
+    log "the reply is kept in $out"
+    return 1
   fi
   rm -f "$out"
   log "no reply within ${timeout}s — the question WAS delivered; the answer may arrive later (codex: check that session's UI/history)"

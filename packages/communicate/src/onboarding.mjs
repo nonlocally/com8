@@ -16,8 +16,10 @@ export const INSTALLERS = Object.freeze({
   codex: "https://chatgpt.com/codex/install.sh",
 });
 const NEW_FLAGS = ["--guided", "--install-missing", "--terminal", "--mesh", "--ghostty", "--login-claude", "--login-codex", "--model"];
-const SERVICE_ENV = ["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET"];
+const SERVICE_ENV = ["PATH", "COM8_SOCK_DIR", "COM8_SESSIONS_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COM8_TMUX_SOCKET", "COM8_DIAL_HOST"];
 export function shouldGuide(argv, { stdinTTY = process.stdin.isTTY, stdoutTTY = process.stdout.isTTY } = {}) {
+  // Help is answered by setup's own usage, whichever flags come with it.
+  if (argv.some((a) => a === "-h" || a === "--help")) return false;
   return (argv.length === 0 && !!stdinTTY && !!stdoutTTY) || argv.some((a) => NEW_FLAGS.includes(a) || a.startsWith("--bus=") || a.startsWith("--bus-invite-file="));
 }
 
@@ -41,10 +43,16 @@ export function parseOnboardingArgs(argv) {
       if (!path.isAbsolute(o.busInviteFile)) throw new Error("The invitation file must use an absolute path");
     }
     else if (a.startsWith("--service-inherit=") && SERVICE_ENV.includes(a.slice(18))) o.setupArgs.push(a);
+    // Passed on to setup, which they ask to install or refresh the service.
+    else if (a === "--service-new-path" || /^--service-domain=(gui|user|auto)$/.test(a)) { o.service = true; o.setupArgs.push(a); }
     else throw new Error(`unknown guided setup flag: ${a}`);
   }
   if (o.noClients && (o.claude || o.codex)) throw new Error("--no-clients cannot be combined with --claude or --codex");
   if (o.service && o.noService) throw new Error("--service and --no-service cannot be combined");
+  if (o.setupArgs.includes("--service-new-path") && o.setupArgs.includes("--service-inherit=PATH"))
+    throw new Error("--service-new-path composes the service PATH and --service-inherit=PATH copies this shell's; choose one");
+  if (o.setupArgs.some((a) => a.startsWith("--service-domain=")) && process.platform !== "darwin")
+    throw new Error("--service-domain applies to macOS launchd services only");
   if (o.bus !== null && o.busInviteFile !== null) throw new Error("Choose --bus or --bus-invite-file, not both");
   if (o.ghostty) o.terminal = true;
   if ((o.loginClaude && !o.claude) || (o.loginCodex && !o.codex))
@@ -60,6 +68,8 @@ const pythonSupported = (version) => {
 export function requirementMet(requirement, snapshot) {
   const tool = snapshot.tools?.[requirement.id];
   if (!tool?.path) return false;
+  // Found by a dry run, which does not run a client: the real run checks its version before relying on it.
+  if (tool.unprobed) return true;
   if (requirement.id === "python3") return pythonSupported(tool.version);
   if (requirement.id === "claude") return major(tool.version) >= 2;
   if (requirement.id === "codex") {
@@ -147,7 +157,8 @@ function version(command) {
   const r = spawnSync(command, ["--version"], { env: environment(), encoding: "utf8", timeout: 10000 });
   return r.status === 0 ? (r.stdout || r.stderr || "").match(/\d+(?:\.\d+)+/)?.[0] || "" : "";
 }
-export function probeOnboarding() {
+// clientVersions: false (a dry run) finds Claude Code and Codex on PATH without running them.
+export function probeOnboarding({ clientVersions = true } = {}) {
   const env = environment(), tools = {};
   for (const id of ["node", "python3", "bash", "sh", "claude", "codex", "tmux", "fzf", "jq", "ssh", "ghostty", "brew", "curl", "apt-get", "sudo"])
     if (find(id, env)) tools[id] = { path: find(id, env) };
@@ -161,7 +172,10 @@ export function probeOnboarding() {
         tools[id] = { path: file, version: v };
     }
   }
-  for (const id of ["claude", "codex"]) if (tools[id]) tools[id].version = version(tools[id].path);
+  for (const id of ["claude", "codex"]) if (tools[id]) {
+    if (clientVersions) tools[id].version = version(tools[id].path);
+    else tools[id].unprobed = true;
+  }
   const home = process.env.HOME || os.homedir();
   for (const dir of process.platform === "darwin" ? [path.join(home, "Library/Fonts"), "/Library/Fonts"] : [path.join(home, ".local/share/fonts"), "/usr/share/fonts/truetype/jetbrains-mono"])
     try { if (readdirSync(dir).some((name) => /JetBrainsMono.*Nerd.*\.(ttf|otf)$/i.test(name))) tools.font = { path: dir }; } catch {}
@@ -227,7 +241,10 @@ function promptSession() {
 export async function executeOnboarding(plan, io) {
   const { log = console.log, stdinTTY = false } = io;
   log("COM8 setup plan:");
-  for (const r of plan.requirements) log(`  ${requirementMet(r, plan.snapshot) ? "reuse" : "need"}: ${r.label}`);
+  for (const r of plan.requirements) {
+    const tool = plan.snapshot.tools?.[r.id];
+    log(`  ${requirementMet(r, plan.snapshot) ? "reuse" : "need"}: ${r.label}${tool?.unprobed ? ` (found at ${tool.path}; its version is checked when the plan is applied, not in a dry run)` : ""}`);
+  }
   for (const step of plan.steps) log(`  ${step.command} ${step.args.map((a) => JSON.stringify(a)).join(" ")}${step.url ? ` (download ${step.url} to a private temporary file first)` : ""}`);
   log(`  com8 setup ${plan.setupArgs.join(" ")}`);
   if (plan.profileArgs.length) log(`  com8 profile preview/install ${plan.profileArgs.join(" ")} (managed shell/tmux/Ghostty configuration; no live reload)`);
@@ -323,6 +340,8 @@ export async function executeOnboarding(plan, io) {
 
 export async function runOnboarding(argv, injected = {}) {
   const stdinTTY = injected.stdinTTY ?? !!process.stdin.isTTY;
+  // Setup and doctor report the com8 on the shell's PATH, not the one this guide puts the selected tools first on.
+  const shellPath = process.env.PATH;
   const stdoutTTY = injected.stdoutTTY ?? !!process.stdout.isTTY;
   const options = parseOnboardingArgs(argv);
   if (!argv.length && stdinTTY && stdoutTTY) options.guided = true;
@@ -332,7 +351,9 @@ export async function runOnboarding(argv, injected = {}) {
   const confirm = injected.confirm || prompt?.confirm || (async () => false);
   const ask = injected.ask || prompt?.ask || (async () => undefined);
   const secret = injected.secret || prompt?.secret || (async () => undefined);
-  const busStatus = injected.busStatus || (() => inspectBus({ env: environment() }));
+  // The saved selection, read from its file: the guide never contacts a hub before the person chooses one
+  // (com8 doctor --online checks the connection).
+  const busStatus = injected.busStatus || (() => inspectBus({ env: environment(), offline: true }));
   const applyBus = injected.applyBus || applyBusChoice;
   const probe = injected.probe || probeOnboarding;
   const profile = async (args) => {
@@ -392,7 +413,7 @@ export async function runOnboarding(argv, injected = {}) {
       setup: async (args) => {
         // Make newly installed per-user/Homebrew commands visible to the
         // existing installer without changing the user's shell configuration.
-        await withSelectedPath(async () => (await import("./setup.mjs")).runSetup(args));
+        await withSelectedPath(async () => (await import("./setup.mjs")).runSetup(args, { shellPath }));
       },
       profile,
       prepareModel: () => prepareModelChoice({ ask, secret, add: async (args, key) => {
@@ -409,7 +430,7 @@ export async function runOnboarding(argv, injected = {}) {
         if (stdinTTY && !await confirm(`Enroll this installation at ${hub} using this invitation?`)) return null;
         return { description: `invited enrollment at ${hub}`, apply: () => applySelectedBus({ mode: "invite", code }) };
       },
-      doctor: async () => { await withSelectedPath(async () => (await import("./setup.mjs")).runDoctor()); },
+      doctor: async () => { await withSelectedPath(async () => (await import("./setup.mjs")).runDoctor([], { shellPath })); },
       installScript: (step, options) => installScript(step, options, injected.run || runOnboardingCommand),
       inspectLogin: async (provider) => {
         const r = spawnSync(find(provider) || provider, provider === "claude" ? ["auth", "status"] : ["login", "status"], { env: environment(), stdio: "ignore", timeout: 10000 });
@@ -419,6 +440,6 @@ export async function runOnboarding(argv, injected = {}) {
       login: async (provider) => (injected.run || runOnboardingCommand)(provider, provider === "claude" ? ["auth", "login"] : ["login"]),
       ...injected,
     };
-    return await executeOnboarding(planOnboarding(options, await probe()), io);
+    return await executeOnboarding(planOnboarding(options, await probe(options.dryRun ? { clientVersions: false } : undefined)), io);
   } finally { prompt?.close(); }
 }

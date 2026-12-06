@@ -141,11 +141,11 @@ set_line="$(grep -n '^anu-secrets set /anu/agents/claude/accounts MY_ACCT$' "$LO
 assert_ok $? "…and mkdir runs before set"
 assert_contains "$(cat "$LOG")" "set-len 16" "the token travels on stdin, not argv"
 assert_not_contains "$(cat "$LOG")" "sk-ant-oat01-new" "the token never appears in argv"
-assert_contains "$(cat "$LOG")" "ssh usage-host" "add syncs to the serving host"
+assert_contains "$(cat "$LOG")" "ssh -- usage-host" "add syncs to the serving host, the device after --"
 assert_contains "$(cat "$FIX/ssh-stdin")" '"ACCOUNT_GAMMA"' "sync ships every token in the path"
 assert_contains "$out" "registered claude-my-acct on usage-host" "add registers on the serving host by default, and says so"
 assert_contains "$out" "add-claude -- my-acct" "…and points at the host-side command to add a poll grant, since the token alone can't read limits"
-ssh_calls="$(grep -c '^ssh usage-host' "$LOG")"
+ssh_calls="$(grep -c '^ssh -- usage-host' "$LOG")"
 assert_eq "2" "$ssh_calls" "sync and register are two separate calls to the serving host"
 reg="$(cat "$FIX/ssh-stdin-register")"
 assert_contains "$reg" '"id":"claude-my-acct"' "register ships the account id"
@@ -173,7 +173,7 @@ assert_contains "$out" "registered claude-labeled on usage-host" "…and add rep
 : > "$LOG"; rm -f "$FIX/ssh-stdin-register"
 out="$(printf 'sk-ant-oat01-nr\n' | "$ACCOUNT" add noreg --no-register 2>/dev/null)"
 assert_ok $? "add --no-register exits 0"
-ssh_calls="$(grep -c '^ssh usage-host' "$LOG")"
+ssh_calls="$(grep -c '^ssh -- usage-host' "$LOG")"
 assert_eq "1" "$ssh_calls" "--no-register skips the register call (sync still runs)"
 assert_not_contains "$(cat "$LOG")" "accounts.json" "…no accounts.json touched at all"
 assert_contains "$out" '"id": "claude-noreg"' "--no-register prints the entry instead"
@@ -194,7 +194,7 @@ esac'
 out="$(printf 'sk-ant-oat01-bad\n' | "$ACCOUNT" add badhost 2>&1)"; rc=$?
 assert_fail $rc "add fails when the register step fails (e.g. a malformed host accounts.json)"
 assert_contains "$(cat "$LOG")" "anu-secrets set /anu/agents/claude/accounts BADHOST" "…but the token was already stored before the failure"
-assert_contains "$(cat "$LOG")" "ssh usage-host" "…sync to the host still ran"
+assert_contains "$(cat "$LOG")" "ssh -- usage-host" "…sync to the host still ran"
 # the failure message itself must say so — not just the log the test can see
 # but what a human running this for real would see on their screen ($out).
 assert_contains "$out" "claude-badhost is stored and synced, but registering it on usage-host failed" \
@@ -206,7 +206,7 @@ install_ssh_stub
 
 "$ACCOUNT" sync other-host >/dev/null
 sync_line="$(tail -1 "$LOG")"
-assert_contains "$sync_line" "ssh other-host" "sync takes a device"
+assert_contains "$sync_line" "ssh -- other-host" "sync takes a device, after -- so it is never an ssh option"
 assert_contains "$sync_line" "umask 077" "…the remote write is umask 077"
 assert_contains "$sync_line" ".local/state" "…and warms THAT device's own launcher cache under its XDG_STATE_HOME (or \$HOME/.local/state)…"
 assert_contains "$sync_line" "com8/accounts/tokens.json" "…at the launcher cache path, not the old dashboard mirror"
@@ -753,7 +753,7 @@ assert_contains "$out" "cache write failed" "…with a warning that the cache wr
 : > "$LOG"
 out="$(ANU_ACCOUNT_CACHE="$cache_broken" "$ACCOUNT" sync other-host 2>&1)"; rc=$?
 assert_eq "0" "$rc" "sync still exits 0 (the device write still runs) when the local cache write fails"
-assert_contains "$(cat "$LOG")" "ssh other-host" "…and the device write still happened"
+assert_contains "$(cat "$LOG")" "ssh -- other-host" "…and the device write still happened"
 assert_contains "$out" "cache write failed" "…with a warning that the cache write failed"
 
 : > "$LOG"

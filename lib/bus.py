@@ -701,6 +701,13 @@ def register(args):
             if ident["kind"] == "codex" else "Registered existing session; socket connection verified."}
 
 
+def _shown(value, limit=300):
+    """Text a hub (or any other machine) wrote, for a terminal or the worker
+    log: com8_text's one rule, imported, never copied."""
+    from com8_text import shown
+    return shown(value, limit)
+
+
 def worker_note(text):
     """A dated line on stderr, which for a detached worker is its log."""
     print("%s worker %d %s" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), os.getpid(), text),
@@ -724,7 +731,7 @@ def current_status(record):
             UNMEASURED.add(key)
         if not said:
             worker_note("registration %s: status cannot be measured (%s: %s); reported offline"
-                        % (key, type(exc).__name__, " ".join(str(exc).split())[:200]))
+                        % (_shown(key, 80), type(exc).__name__, _shown(" ".join(str(exc).split()), 200)))
         return "offline"
 
 
@@ -883,7 +890,7 @@ def worker_main():
     try:
         result = worker()
     except BaseException as exc:
-        worker_note("stopped by %s: %s" % (type(exc).__name__, " ".join(str(exc).split())[:300]))
+        worker_note("stopped by %s: %s" % (type(exc).__name__, _shown(" ".join(str(exc).split()), 300)))
         raise
     # Asked to stop, or it gave way at once to a worker that already held the lock.
     worker_note("stopped without an error")
@@ -1295,10 +1302,25 @@ def rehome_connection(old, new):
             "note": "Connection, session adapters, and delivery receipts moved; existing memberships and reply windows retained."}
 
 
+class _Parser(argparse.ArgumentParser):
+    """A command with a message (send, reply) takes everything after the first "--" as the message, on every
+    Python. Python 3.9's argparse gives a '*' positional nothing once an option follows the positional before it,
+    and then refuses "-- MSG"; 3.12 and later parse it. So the message is taken off before argparse reads the rest."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        if args is not None and "--" in args and any(action.dest == "message" for action in self._actions):
+            args = list(args)
+            cut = args.index("--")
+            namespace, extras = super().parse_known_args(args[:cut], namespace)
+            namespace.message = args[cut + 1:]
+            return namespace, extras
+        return super().parse_known_args(args, namespace)
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--hub", help="use a connected HTTPS origin or local for this command only")
-    commands = p.add_subparsers(dest="command", required=True)
+    commands = p.add_subparsers(dest="command", required=True, parser_class=_Parser)
     reg = commands.add_parser("register", help="attach this session; general is the default bus")
     reg.add_argument("target", nargs="?", default="self")
     reg.add_argument("--bus", default="general")
@@ -1401,14 +1423,29 @@ def run(args):
         try:
             note = revive_worker()
         except Exception as exc:
-            note = "the outbound worker is not running and could not be started: %s" % " ".join(str(exc).split())[:200]
+            note = "the outbound worker is not running and could not be started: %s" % _shown(" ".join(str(exc).split()), 200)
         if note:
             print("communicate bus: " + note, file=sys.stderr)
     return result
 
 
+def checked_device_name(name, flag):
+    """A device name given on the command line, checked by the rule resolve_device applies to this device's own name
+    (com8.py), with the same message: the hub never receives a label COM8 would refuse for itself."""
+    import com8
+    try:
+        return com8.check_device_name(name, flag)
+    except com8.DeviceNameError as exc:
+        raise BusError(str(exc)) from None
+
+
 def run_command(args):
     cmd = args.command
+    # Before anything else runs, so a refused name starts no broker and sends nothing.
+    if cmd == "connect" and args.device is not None:
+        checked_device_name(args.device, "--device")
+    if cmd == "device" and args.name is not None:
+        checked_device_name(args.name, "--name")
     if cmd in ("serve", "__serve"):
         return serve_local(args.port)
     if cmd == "__worker":
@@ -1507,8 +1544,20 @@ def run_command(args):
             raise BusError("invitation uses a moved hub origin; ask for an invitation from the current hub origin")
         existing = cfg["connections"].get(url, {"url": url})
         metadata = device_metadata()
-        dns_label = metadata.get("tailscale_dns_name", "").split(".", 1)[0]
-        inferred_name = dns_label or metadata.get("tailscale_hostname") or metadata.get("hostname")
+        # Bus members see this label, so a new enrollment takes COM8's device name (com8.py selfname), never the
+        # hostname or Tailscale name; those stay in the metadata above. The hub keeps an existing device's label.
+        try:
+            import com8
+        except Exception:
+            com8 = None
+        try:
+            inferred_name = com8.resolve_device()[0] if com8 and args.device is None else None
+        except Exception as exc:
+            # A name resolve_device refuses stops the enrollment, as it stops a start; any other failure keeps the
+            # neutral label below.
+            if com8 and isinstance(exc, com8.DeviceNameError):
+                raise BusError(str(exc)) from None
+            inferred_name = None
         device_name = args.device if args.device is not None else device_text(inferred_name, 128) or "device"
         try:
             result = request(existing, "redeem", invite=invite, device=device_name, device_metadata=metadata)
@@ -1674,7 +1723,7 @@ def run_command(args):
                 start_worker()
             except (BusError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 print("communicate bus: message accepted; local worker maintenance failed: %s"
-                      % " ".join(str(exc).split())[:200], file=sys.stderr)
+                      % _shown(" ".join(str(exc).split()), 200), file=sys.stderr)
             return None
     if cmd == "receipt":
         return request(conn, "receipt", id=args.id)
@@ -1709,21 +1758,13 @@ def run_command(args):
 
 def main():
     try:
-        argv = sys.argv[1:]
-        # argparse subparser '*' cannot intermix trailing options reliably;
-        # separate the explicitly delimited message and preserve it verbatim.
-        message = None
-        if any(command in argv for command in ("send", "reply")) and "--" in argv:
-            split = argv.index("--")
-            message, argv = argv[split + 1:], argv[:split]
-        args = parser().parse_args(argv)
-        if message is not None:
-            args.message = message
+        # send and reply take the message after "--" verbatim (see _Parser).
+        args = parser().parse_args(sys.argv[1:])
         result = run(args)
         if result is not None:
             print(result if isinstance(result, str) else json.dumps(result, indent=2))
     except (BusError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        print("communicate bus: %s" % exc, file=sys.stderr)
+        print("communicate bus: %s" % _shown(str(exc), 500), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

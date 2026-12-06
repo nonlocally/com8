@@ -98,14 +98,17 @@ cmd_link() {
   local ts; ts="$(tailscale_bin)"
   if [ -n "$ts" ] && ! comm_is_local "$dev"; then
     local line; line="$("$ts" status 2>/dev/null | awk -v d="$dev" '$2==d || $1==d {print; found=1} END{}')"
-    [ -n "$line" ] && ok "tailscale: $line" || warn "tailscale: '$dev' not seen in tailnet (may still resolve via ssh config)"
+    # A tailnet's status lines name other machines: shown as one line.
+    [ -n "$line" ] && ok "tailscale: $(printf '%s' "$line" | comm_show_far --line)" || warn "tailscale: '$dev' not seen in tailnet (may still resolve via ssh config)"
   fi
   if device_reachable "$dev"; then
     ok "ssh: reachable"
+    # What the far device prints (its codex's version, its count) is far text
+    # inside COM8's own line: shown as one line.
     local rc; rc="$(codex_probe "$dev")"
-    [ -n "$rc" ] && ok "codex: $rc" || warn "codex: not installed on $dev"
+    [ -n "$rc" ] && ok "codex: $(printf '%s' "$rc" | comm_show_far --line)" || warn "codex: not installed on $dev"
     local cs; cs="$(on_device "$dev" 'ls "$HOME"/.claude/sessions/*.json 2>/dev/null | wc -l | tr -d " "')"
-    ok "claude: ${cs:-0} session sidecar(s) present"
+    ok "claude: $(printf '%s' "${cs:-0}" | comm_show_far --line) session sidecar(s) present"
   else
     die "ssh: NOT reachable — check Tailscale is up and ssh works: ssh $dev true"
   fi
@@ -120,7 +123,7 @@ cmd_ls() {
   fi
   log "Claude sessions on $dev:"; claude_list "$dev"
   local rc; rc="$(codex_probe "$dev")"
-  [ -n "$rc" ] && log "codex on $dev: $rc" || log "codex on $dev: (not installed)"
+  [ -n "$rc" ] && log "codex on $dev: $(printf '%s' "$rc" | comm_show_far --line)" || log "codex on $dev: (not installed)"
 }
 
 cmd_status() {
@@ -131,7 +134,9 @@ cmd_status() {
     local device remote_name; device=""; remote_name=""
     while IFS='=' read -r k v; do case "$k" in device) device="$v";; remote_name) remote_name="$v";; esac; done < "$sd/meta"
     local up="down"; [ -f "$sd/supervisor.pid" ] && kill -0 "$(cat "$sd/supervisor.pid")" 2>/dev/null && up="up"
-    printf '  claude-bridge  %-24s peer=%-20s [%s]\n' "$device" "${remote_name:-?}" "$up" >&2
+    # The peer's name came from the far session: each value shown as one line.
+    printf '  claude-bridge  %-24s peer=%-20s [%s]\n' "$(printf '%s' "$device" | comm_show_far --line)" \
+      "$(printf '%s' "${remote_name:-?}" | comm_show_far --line)" "$up" >&2
   done
   for sd in "$COMM_STATE"/peers/*/; do
     [ -f "$sd/meta" ] || continue; any=1
@@ -169,13 +174,36 @@ cmd_codex() {
     peer)   codex_peer "$@";;
     unpeer) codex_unpeer "$@";;
     forget) codex_forget "$@";;
-    probe)  codex_probe "$@";;
+    probe)  codex_probe "$@" | comm_show_far;;
     *) die "usage: communicate codex {queue|ask|peer|unpeer|forget|probe} ...";;
   esac
 }
 
+# -h or --help before a literal `--` asks for help: answer it and run nothing.
+# Several verbs act on whatever follows them: down tears everything down, and
+# send, route, ask and codex queue deliver their text. bus parses its own help,
+# and com8 answers it in com8_cmd.
+native_wants_help() {
+  local arg value=""
+  for arg in "$@"; do
+    # The word after an option that takes text is that text, never a help request. A number
+    # option (--every, --times, --timeout, --lines) is not listed: -h or --help after it asks for help.
+    if [ -n "$value" ]; then value=""; continue; fi
+    case "$arg" in
+      --) return 1 ;;
+      -h|--help) return 0 ;;
+      --what|--ask-me-for|--as|--from|--cwd|--name|--device|--cli|--model-connection|--handle|--display|--addr|--sock|--pane|--cursor|--dir|--thread|--message|--msg|--on-pr|--coach-as|--coach-to) value=1 ;;
+    esac
+  done
+  return 1
+}
+
 main() {
   local cmd="${1:-}"; shift || true
+  case "$cmd" in
+    bus|com8|''|-h|--help|help|__*) ;;
+    *) if native_wants_help "$@"; then usage; printf 'Nothing was run.\n'; return 0; fi ;;
+  esac
   case "$cmd" in
     bus)     COMM_STATE="$COMM_STATE" python3 "$COMM_HOME/lib/bus.py" "$@";;
     link)    cmd_link "$@";;
