@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -645,16 +647,29 @@ class Profiles(unittest.TestCase):
             current = self.run_tool(*tm, "list-clients", "-F", "#{window_index}").stdout.splitlines()
             self.assertEqual(sorted(current), ["1", "2"])
         finally:
+            # Shutdown starts here. tmux 3.4 can die of SIGSEGV during it: as the control
+            # clients leave, the profile's destroy-unattached group session is destroyed,
+            # and a deferred session-window-changed notification then reads that session's
+            # NULL current window (fixed upstream in tmux 035447b08f, tmux GitHub #5244).
+            # From here on the test tolerates a SIGSEGV of tmux 3.4, never silently, and
+            # nothing else: the server was alive here, it exited by SIGSEGV, and tmux is
+            # exactly 3.4. It cannot tell this crash from another SIGSEGV at that point.
+            alive_at_shutdown = server.poll() is None
+            panes = []
             try:
-                for client in clients:
-                    client.terminate()
-                    client.wait(timeout=3)
-                    client.stdin.close()
+                try:
+                    # Listed before the clients leave, so the pane shells are joined below
+                    # even if tmux dies as they do.
+                    panes = self.run_tool(*tm, "list-panes", "-a", "-F", "#{pane_pid}", check=False).stdout.split()
+                finally:
+                    for client in clients:
+                        client.terminate()
+                        client.wait(timeout=3)
+                        client.stdin.close()
             finally:
                 # The server's exit reparents its pane shells and the hook jobs that
                 # closing the session starts (`bar`, `tile retile`); they are joined
                 # below, before the home is removed.
-                panes = self.run_tool(*tm, "list-panes", "-a", "-F", "#{pane_pid}", check=False).stdout.split()
                 subprocess.run(tm + ["kill-server"], env=self.env, capture_output=True, timeout=5)
                 try:
                     server.wait(timeout=5)
@@ -667,7 +682,20 @@ class Profiles(unittest.TestCase):
                     errors = server_log.read()
                     server_log.close()
                 left = join_fixture_processes(self.temp.name, [int(p) for p in panes if p.isdigit()], timeout=5)
-                self.assertEqual(server.returncode, 0, errors)
+                known_crash = False
+                if alive_at_shutdown and server.returncode == -signal.SIGSEGV:
+                    # A probe that fails or hangs counts as another version: the strict check applies.
+                    try:
+                        version = subprocess.run([tm[0], "-V"], capture_output=True, text=True,
+                                                 timeout=5).stdout.strip()
+                    except (OSError, subprocess.SubprocessError):
+                        version = ""
+                    known_crash = version == "tmux 3.4"
+                if known_crash:
+                    print(f"tmux 3.4 crashed during shutdown (known; tolerated); server stderr: {errors!r}",
+                          file=sys.stderr)
+                else:
+                    self.assertEqual(server.returncode, 0, errors)
                 self.assertEqual(left, [], f"fixture processes outlived the tmux server: {left!r}")
 
 
