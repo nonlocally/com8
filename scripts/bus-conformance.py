@@ -31,8 +31,10 @@ spec's table of refusal texts (a SHOULD), or another SHOULD the server does not 
 check and stored in the JSON report; they never make a run RED.
   --strict           known defects count as ordinary checks, and a check that SKIPs at run time although every
                      capability it declares is configured FAILs (a hook or client release that turns out to lack
-                     the feature still SKIPs). A claim of conformance uses --strict.
+                     the feature still SKIPs, as not applicable). A claim of conformance uses --strict.
   --strict-wording   a refusal text that differs from the spec's table FAILs instead of being a NOTE.
+The JSON report (--json) lists the not-applicable checks under not_applicable, and its claim_complete is false when
+the persistence checks (S28, X01-X17) were not applicable and the run verified no migration (--seed-in).
 Exit status: 0 green (no FAIL or ERROR), 1 red, 2 for a usage or configuration error: no operator token, an empty
 selection, an --extra module that cannot be loaded, an unreadable --admin-token-file or --seed-in, an unwritable
 --seed-out or --json, a server whose /health is unreachable, answers 5xx or answers 401 (check --gateway-secret), an
@@ -655,6 +657,11 @@ class Ctx:
                 "gateway-everywhere": bool(self.gateway_secret) and self.gateway_everywhere,
                 "chat": bool(self.chat_groups), "client": bool(self.client_lib), "seed": bool(self.options.seed_out),
                 "seeded": self.seeded is not None, "admin": bool(self.admin_token)}.get(need, False)
+
+    def turned_absent(self, need):
+        """Whether the run configured this capability but it turned out to be absent (a clock hook that answered
+        /restart with 404): a check that needs it is not applicable, which the JSON report records."""
+        return need == "restart" and self.clock is not None and not self.restart_supported
 
     def need_hint(self, need):
         """What configures a capability, for the detail of a SKIP."""
@@ -2375,16 +2382,26 @@ def r07_identify_grant(ctx):
 
 @check("R08", "identify registers without publishing", spec="Registration and liveness")
 def r08_identify_unpublished(ctx):
-    """identify MUST return a registration whose buses list is empty and which no snapshot lists, MUST keep the id
-    the same session later registers with, and MUST report existing memberships when identifying a published
-    session (§9.2)."""
+    """identify MUST return a registration whose buses list is empty and whose id no snapshot carries, in an agent
+    row or a graph edge, even after it has exchanged messages on general; it MUST keep the id the same session later
+    registers with, and MUST report existing memberships when identifying a published session (§9.2, §13.2)."""
     dev, observer = ctx.device(), ctx.device()
     hidden = ctx.identify(dev)
     expect_eq(hidden.reg.get("buses"), [], "identify buses for a new session (no membership)")
     expect_type(hidden.reg.get("epoch"), int, "identify epoch")
-    for viewer in (dev, observer):
-        expect(not _listed_anywhere(ctx.ok(viewer.token, "snapshot"), hidden.id),
-               "an identified (unpublished) agent must not be listed in any snapshot")
+    # Traffic both ways on general, so that a graph not limited to listed agents would show the unpublished id.
+    peer = ctx.agent(observer)
+    sent = ctx.ok(dev.token, "send", sender=hidden.id, target=peer.id, bus="general",
+                  message="from an unpublished agent")
+    ctx.ack(peer, expect_one(ctx.poll(observer, [peer]), "the published peer's poll", sent["id"]))
+    reply = ctx.ok(observer.token, "reply", sender=peer.id, id=sent["id"], message="to an unpublished agent")
+    ctx.ack(hidden, expect_one(ctx.poll(dev, [hidden]), "the unpublished agent's poll", reply["id"]))
+    for who, snap in (("its own device", ctx.ok(dev.token, "snapshot")),
+                      ("its peer's device", ctx.ok(observer.token, "snapshot")),
+                      ("the operator", ctx.admin("snapshot"))):
+        expect(json.dumps(hidden.id) not in json.dumps(snap),
+               "an identified (unpublished) agent must not appear in the snapshot of %s, in an agent row or a graph "
+               "edge" % who)
     published = _reregister(ctx, hidden)
     expect_eq(published.get("id"), hidden.id, "id when the identified session registers on general")
     expect_eq(published.get("buses"), ["general"], "buses after registering on general")
@@ -2698,6 +2715,43 @@ def r21_liveness(ctx):
     ctx.clock.advance_to(ts + LIVE_TTL + 1)
     should(seen("46 s after the last heartbeat") == "offline",
            "46 s after the last heartbeat the status SHOULD show offline")
+
+
+@check("R22", "A second device of the same account cannot act for the first device's agents",
+       spec="Registration and liveness")
+def r22_device_ownership(ctx):
+    """An agent belongs to the device that registered it, not to that device's account: another device of the same
+    account MUST get 404 not_found when it polls, acknowledges for, replies or sends as, heartbeats, leaves or
+    retires the first device's agent, and none of those attempts may take effect, while the first device still can
+    (§1.2, §5.2, §9.1)."""
+    account = ctx.pick_user(0)
+    first, second = ctx.device(user=account), ctx.device(user=account)
+    expect_eq((first.enrollment.get("user"), second.enrollment.get("user")), (account, account),
+              "the account redeem reports for two devices invited for %s" % account)
+    mine = ctx.agent(first, status="live")
+    peer = ctx.agent(second, status="live")
+    sent = ctx.send(peer, mine, "to the first device's agent")
+    ctx.err(second.token, "poll_device", "not_found", phrase=AGENT_UNAVAILABLE, agents=[mine.id])
+    ctx.err(second.token, "poll", "not_found", phrase=AGENT_UNAVAILABLE, agent=mine.id)
+    envelope = expect_one(ctx.poll(first, [mine]), "the owning device's poll", sent["id"])
+    for op, fields in (("ack", {"agent": mine.id, "id": envelope["id"], "lease": envelope["lease"],
+                                "status": "delivered", "detail": ""}),
+                       ("reply", {"sender": mine.id, "id": sent["id"], "message": "a reply as another device's agent"}),
+                       ("send", {"sender": mine.id, "target": peer.id, "bus": "general",
+                                 "message": "a send as another device's agent"}),
+                       ("heartbeat", {"agents": [{"id": mine.id, "status": "offline"}]}),
+                       ("leave", {"agent": mine.id, "bus": "general"}),
+                       ("retire", {"agent": mine.id})):
+        ctx.err(second.token, op, "not_found", phrase=AGENT_UNAVAILABLE, **fields)
+    expect_eq(ctx.receipt(first, sent["id"])["status"], "leased", "the message's status after the refused attempts")
+    row = _snapshot_row(ctx, first, mine.id)
+    expect(row is not None, "the first device's agent must still be listed on general after the refused attempts")
+    expect_eq(row.get("status"), "live", "its status after the refused heartbeat")
+    expect_eq(ctx.poll(second, [peer]), [], "deliveries to the second device's agent after the refused reply and send")
+    ctx.ack(mine, envelope)
+    reply = ctx.ok(first.token, "reply", sender=mine.id, id=sent["id"], message="the owning device's reply")
+    expect_one(ctx.poll(second, [peer]), "the owning device's reply", reply["id"])
+    expect_eq(ctx.ok(first.token, "retire", agent=mine.id).get("retired"), True, "retire by the owning device")
 
 
 # --------------------------------------------------------------------------- M: messaging and receipts
@@ -4498,10 +4552,22 @@ def b01(ctx):
 
 
 def _gateway_variants(secret):
-    """The credential cases a gateway boundary refuses: none, a wrong one and a duplicated one."""
+    """The credential cases a gateway boundary refuses, as (label, headers): none, an empty value, a wrong value of
+    the same length, a one-character and a half-length prefix of the credential, the credential with one character
+    appended, and two copies of it. Callers send each one with an otherwise valid request (valid reader headers, a
+    valid bearer or a valid body), so that only the credential decides; a comparison that ignores length accepts
+    the prefixes or the longer value."""
     wrong = secret[:-1] + ("A" if secret[-1] != "A" else "B")
-    return (("no", []), ("a wrong", [(GATEWAY_HEADER, wrong)]),
+    return (("no", []), ("an empty", [(GATEWAY_HEADER, "")]), ("a wrong", [(GATEWAY_HEADER, wrong)]),
+            ("a one-character prefix of the", [(GATEWAY_HEADER, secret[:1])]),
+            ("a half-length prefix of the", [(GATEWAY_HEADER, secret[:len(secret) // 2])]),
+            ("a one-character-longer", [(GATEWAY_HEADER, secret + ("A" if secret[-1] != "A" else "B"))]),
             ("a duplicated", [(GATEWAY_HEADER, secret), (GATEWAY_HEADER, secret)]))
+
+
+def _gateway_wrong_variants(secret):
+    """The cases of _gateway_variants that carry no valid credential at all (every one but the duplicate)."""
+    return tuple(variant for variant in _gateway_variants(secret) if variant[0] != "a duplicated")
 
 
 def _json_request(body):
@@ -4522,8 +4588,9 @@ def _expect_gateway_refusal(resp, what):
 def b02(ctx):
     """In gateway mode GET /_bus/session, POST /_bus/chat and POST /_bus/sso/consume MUST answer 401 unauthorized,
     even with valid reader headers, unless the request carries exactly one X-Communicate-Bus-Gateway header equal to
-    the configured credential; with exactly one, the same requests are served (200 {ok:true} for a chat reader)
-    (§14.1)."""
+    the configured credential: no header, an empty one, a wrong one, a prefix of the credential, the credential with
+    a character appended and two copies are all refused. With exactly one, the same requests are served (200
+    {ok:true} for a chat reader) (§14.1)."""
     granted = bool(ctx.chat_groups)
     reader = _fixture(ctx).reader if granted else ctx.ungranted_reader
     reader_headers = list(ctx.gateway_headers(reader).items())
@@ -5261,21 +5328,30 @@ def b32(ctx):
     _human_envelope(ctx, agent, sent["message"]["id"])
 
 
-@check("B33", "A reader's view bounds its chat scope; expired or foreign views are 401", needs=("gateway", "chat"),
+@check("B33", "A reader's view bounds its chat scope; a view that breaks its rules is 401", needs=("gateway", "chat"),
        spec="Browser and chat bridge")
 def b33(ctx):
-    """For a view-scoped reader, a view without the chat bus MUST make chat_open fail with 404 not_found, and an
-    expired view, a view for another reader or a view naming an unknown bus MUST be answered with 401 unauthorized
-    (§14.2)."""
+    """For a view-scoped reader, a view without the chat bus MUST make chat_open fail with 404 not_found, and a view
+    that breaks a rule of §14.2 MUST be answered with 401 unauthorized: an expired view, a view for another reader, a
+    view whose reader_hash differs from the request's, one whose exp - iat is outside 1 to 60 seconds, one issued
+    more than 5 s ahead of the server's clock, and one naming an unknown bus (§14.2)."""
     fx = _fixture(ctx, need="scoped")
     reader = fx.reader if fx.reader.scoped else fx.other
     agent = _chat_agent(ctx)
     expect_refused(_bridge(ctx, reader, {"op": "chat_open", "bus": fx.bus, "agent": agent.id}, buses=[]), "not_found",
                    what="chat_open with a view that omits the chat bus")
     now = int(ctx.server_now())
+    # Each case breaks one rule and keeps the others: a view still current on the server's clock, for this reader.
     for view, what in ((ctx.reader_view(reader, [fx.bus], iat=now - 2 * VIEW_TTL, exp=now - VIEW_TTL),
                         "an expired view"),
                        (ctx.reader_view(reader, [fx.bus], reader=fx.ungranted.login), "another reader's view"),
+                       (ctx.reader_view(reader, [fx.bus], reader_hash=reader.rotated().hash),
+                        "a view whose reader_hash is not the request's"),
+                       (ctx.reader_view(reader, [fx.bus], iat=now + 4, exp=now + 4), "a view whose exp equals its iat"),
+                       (ctx.reader_view(reader, [fx.bus], iat=now - 1, exp=now + VIEW_TTL),
+                        "a view valid for %d s" % (VIEW_TTL + 1)),
+                       (ctx.reader_view(reader, [fx.bus], iat=now + 30, exp=now + VIEW_TTL),
+                        "a view issued 30 s ahead of the server's clock"),
                        (ctx.reader_view(reader, [fx.bus, ctx.unique("no-such-bus")]), "a view naming an unknown bus")):
         expect_refused(_bridge(ctx, reader, {"op": "chat_list"}, view=view), "unauthorized",
                        what="chat_list with %s" % what)
@@ -5376,7 +5452,7 @@ def b37(ctx):
     snap = expect_ok(_browser(ctx, reader, token, "snapshot"), "the reader's snapshot with the gateway credential")
     expect(snap.get("browser_session") is True, "the browser token must authenticate as the reader: %s" % short(snap))
     secret = ctx.gateway_secret
-    for label, extra in _gateway_variants(secret)[:2]:
+    for label, extra in _gateway_wrong_variants(secret):
         for op in ("snapshot", "chat_list"):
             headers, body = _json_request({"op": op})
             reader_headers = list(ctx.gateway_headers(reader).items())
@@ -5408,7 +5484,8 @@ def b37(ctx):
 def b38(ctx):
     """Where the deployment requires the gateway credential everywhere, POST /v1 with a valid device bearer and GET
     /health MUST answer 401 unauthorized unless the request carries exactly one X-Communicate-Bus-Gateway header
-    equal to the credential, and MUST be served with exactly one (§3.5, §14.1)."""
+    equal to the credential (an empty value, a prefix of it, the credential with a character appended and two copies
+    are refused), and MUST be served with exactly one (§3.5, §14.1)."""
     dev = ctx.device()
     headers, body = _json_request({"op": "snapshot"})
     requests = (("POST", "/v1", headers + [("Authorization", "Bearer " + dev.token)], body),
@@ -5444,6 +5521,96 @@ def b39(ctx):
     rows = {r.get("id"): r for r in _history(ctx, fx.reader, chat["id"])["messages"]}
     expect_eq(rows.get(unfetched["id"], {}).get("status"), "expired", "status of the unfetched message")
     expect_eq(ctx.receipt(agent.device, unfetched["id"])["status"], "expired", "receipt of the unfetched message")
+
+
+FOREIGN_ORIGIN = "https://conformance-other-origin.example"
+
+
+@check("B40", "The POST gateway routes apply the framing checks of /v1", needs=("gateway", "chat"),
+       spec="Browser and chat bridge")
+def b40(ctx):
+    """POST /_bus/chat and POST /_bus/sso/consume MUST refuse a request with another site's Origin with 403
+    forbidden and a request whose Content-Type is not application/json with 400 invalid_request, even when its
+    gateway credential, reader context and body are valid; with a same-origin Origin and application/json the same
+    requests are served, and a sign-in handoff that only refused requests carried is still unused (§3.2, §14.1)."""
+    fx = _fixture(ctx)
+    same_origin = "%s://%s" % (ctx.scheme, ctx.netloc)
+    refused = (([("Origin", FOREIGN_ORIGIN), ("Content-Type", "application/json")], "forbidden",
+                "another site's Origin"),
+               ([("Content-Type", "text/plain")], "invalid_request", "Content-Type text/plain"))
+    served = [("Origin", same_origin), ("Content-Type", "application/json")]
+    reader_headers = list(ctx.gateway_headers(fx.reader).items())
+    handoff = json.dumps({"jti": str(uuid.uuid4()), "exp": int(ctx.server_now()) + 60}).encode("ascii")
+    for path, extra, body in ((BRIDGE, reader_headers, json.dumps({"op": "chat_list"}).encode("ascii")),
+                              (SSO_CONSUME, [], handoff)):
+        for headers, code, what in refused:
+            resp = ctx.raw("POST", path, headers=headers + extra, body=body, timeout=BRIDGE_TIMEOUT)
+            ctx.check_response(resp)
+            expect_refused(resp, code, what="POST %s with %s" % (path, what))
+        resp = ctx.raw("POST", path, headers=served + extra, body=body, timeout=BRIDGE_TIMEOUT)
+        ctx.check_response(resp)
+        expect(resp.ok, "POST %s with a same-origin Origin and application/json must be served, got %s"
+               % (path, resp.describe()))
+
+
+@check("B41", "A browser reader's snapshot shows only the buses it can see", needs=("gateway", "chat"),
+       spec="Browser and chat bridge")
+def b41(ctx):
+    """A private bus and its agents MUST NOT appear anywhere in the snapshot of a browser reader that cannot see that
+    bus, and the snapshot of a browser reader that is not an administrator reader MUST NOT carry principals; a
+    group-view reader whose view names the bus sees it, with its agent (§13.1, §14.2, §14.4)."""
+    private = ctx.bus()
+    agent = ctx.agent(ctx.device(bus=private), bus=private)
+    readers = [reader for group in ctx.chat_groups.values() for reader in group]
+    checked = 0
+    for reader in readers:
+        snap = expect_ok(_browser(ctx, reader, _browser_token(ctx, reader), "snapshot"),
+                         "the browser snapshot of %s" % reader.login)
+        if snap.get("is_admin") is True:
+            continue  # an administrator reader has operator authority and sees every bus
+        checked += 1
+        names = [row.get("name") for row in snap.get("buses") or [] if isinstance(row, dict)]
+        expect(private not in names, "the browser snapshot of %s must not list the private bus %s: %s"
+               % (reader.login, private, names))
+        carried = json.dumps(snap)
+        for value, what in ((private, "the private bus's name"), (agent.id, "the id of the private bus's agent")):
+            expect(json.dumps(value) not in carried, "the browser snapshot of %s must not carry %s anywhere"
+                   % (reader.login, what))
+        expect("principals" not in snap, "the browser snapshot of %s must not carry principals: %s"
+               % (reader.login, short(snap.get("principals"))))
+    if not checked:
+        raise NotApplicable("every configured chat reader is an administrator reader, which sees every bus")
+    scoped = [reader for reader in readers if reader.scoped]
+    if scoped:
+        reader = scoped[0]
+        resp = ctx.post({"op": "snapshot"}, _browser_token(ctx, reader),
+                        headers=ctx.gateway_headers(reader, buses=[ctx.chat_bus, private]))
+        buses = _buses_by_name(expect_ok(resp, "a snapshot whose view names %s" % private), "browser snapshot")
+        expect(private in buses, "a view that names %s must show it: %s" % (private, sorted(buses)))
+        listed = {row.get("id") for row in buses[private].get("agents") or [] if isinstance(row, dict)}
+        expect(agent.id in listed, "a view that names %s must show its agent %s" % (private, agent.id))
+
+
+# A reader login that §14.2 allows but that is not an account handle (§2.3).
+UNHANDLED_READER = "conformance.reader@example.com"
+
+
+@check("B42", "GET /_bus/session refuses a valid reader context only with a mapped status", needs=("gateway",),
+       spec="Browser and chat bridge",
+       known_defect="reference broker 0.7.1: some /_bus/session refusals carry a status their code does not map to")
+def b42(ctx):
+    """GET /_bus/session for a valid reader context MUST either issue a browser session or refuse with the status
+    that §5.2 gives the refusal's code, and never with 401, which is for a missing or invalid gateway or reader
+    context; the reader here has a login that §14.2 allows but that is not an account handle (§5.2, §14.3)."""
+    reader = Reader(UNHANDLED_READER, scoped=ctx._scoped(UNHANDLED_READER))
+    resp = ctx.get(SESSION, headers=ctx.gateway_headers(reader))
+    if resp.ok:
+        expect(resp.json.get("browser_session") is True and isinstance(resp.json.get("token"), str),
+               "a session must be {ok:true, browser_session:true, token}: %s" % resp.describe())
+        return
+    expect(resp.status != 401, "GET /_bus/session for the valid reader context of %s must not answer 401: %s"
+           % (UNHANDLED_READER, resp.describe()))
+    expect_refused(resp, http_status=range(400, 500), what="GET /_bus/session for %s" % UNHANDLED_READER)
 
 
 # --------------------------------------------------------------------------- X: persistence and migration
@@ -6632,26 +6799,35 @@ def c04_snapshot_agents(ctx):
     _check_agent_entry(general[claude.id], "general snapshot agent %s" % claude.name)
 
 
-@check("C05", "Snapshot graphs carry the traffic edges the dashboard draws", spec="Snapshot")
+@check("C05", "Snapshot graphs carry the traffic edges the dashboard draws, never message text", spec="Snapshot")
 def c05_snapshot_graph(ctx):
     """A snapshot bus graph MUST have basis "retained_bus_messages", a positive numeric retention_seconds and an
     edges list in which retained traffic between two visible agents appears with their source and target ids, a
-    positive integer message_count, a numeric last_sent_at and integer counts per status (§13.2)."""
+    positive integer message_count, a numeric last_sent_at and integer counts per status; for the device and the
+    operator alike, no part of the graph may carry a message's text, a receipt's detail or a lease (§13.2)."""
     bus = ctx.bus()
     dev = ctx.device()
     ctx.grant(dev, bus)
     sender, target = ctx.agent(dev, bus=bus), ctx.agent(dev, bus=bus)
-    first = ctx.send(sender, target, "an edge", bus=bus)
-    ctx.send(sender, target, "another edge", bus=bus)
-    ctx.ack(target, expect_one(ctx.poll(dev, [target]), "poll", first["id"]))
-    buses = _buses_by_name(ctx.ok(dev.token, "snapshot"), "device snapshot")
-    expect(bus in buses, "the device snapshot must list %s" % bus)
-    graph = buses[bus].get("graph")
-    _check_graph(graph, "graph of %s" % bus)
-    edges = [edge for edge in graph["edges"] if edge.get("source") == sender.id and edge.get("target") == target.id]
-    expect(len(edges) == 1, "the retained traffic must appear as one edge: %r" % (graph["edges"],))
-    expect(edges[0]["message_count"] >= 1, "the edge must count its messages: %r" % (edges[0],))
-    expect(edges[0]["status_counts"], "the edge must count its messages by status: %r" % (edges[0],))
+    marker = "graph-sentinel-%s" % uuid.uuid4().hex
+    first = ctx.send(sender, target, "an edge: %s message text" % marker, bus=bus)
+    ctx.send(sender, target, "another edge: %s message text" % marker, bus=bus)
+    envelope = expect_one(ctx.poll(dev, [target]), "poll", first["id"])
+    ctx.ack(target, envelope, detail="%s receipt detail" % marker)
+    for who, snap in (("device", ctx.ok(dev.token, "snapshot")), ("operator", ctx.admin("snapshot"))):
+        buses = _buses_by_name(snap, who + " snapshot")
+        expect(bus in buses, "the %s snapshot must list %s" % (who, bus))
+        graph = buses[bus].get("graph")
+        _check_graph(graph, "%s graph of %s" % (who, bus))
+        edges = [edge for edge in graph["edges"]
+                 if edge.get("source") == sender.id and edge.get("target") == target.id]
+        expect(len(edges) == 1, "the retained traffic must appear as one edge: %r" % (graph["edges"],))
+        expect(edges[0]["message_count"] >= 1, "the edge must count its messages: %r" % (edges[0],))
+        expect(edges[0]["status_counts"], "the edge must count its messages by status: %r" % (edges[0],))
+        carried = json.dumps(graph, ensure_ascii=False)
+        expect(marker not in carried, "the %s graph of %s must never carry message text or receipt details: %s"
+               % (who, bus, short(graph["edges"])))
+        expect(envelope["lease"] not in carried, "the %s graph of %s must never carry a lease" % (who, bus))
 
 
 @check("C06", "Requests with urllib's default headers are served", spec="Framing")
@@ -6729,6 +6905,24 @@ def c07_body_encodings(ctx):
                "the %s message must be delivered next: %r" % (label, messages))
         expect_eq(messages[0].get("message"), TEXT, "%s body delivered byte-exactly" % label)
         ctx.ack(target, messages[0])
+
+
+@check("C08", "Only the operator's snapshot lists principals", spec="Snapshot")
+def c08_snapshot_principals(ctx):
+    """The operator's snapshot MUST list each device principal under principals, and the snapshot of a device MUST
+    NOT carry principals at all: that list holds every device's metadata and grants (§13.1)."""
+    dev = ctx.device(metadata=PRIVATE_METADATA)
+    ctx.agent(dev)
+    other = ctx.device(metadata=PRIVATE_METADATA)
+    for viewer in (dev, other):
+        snap = ctx.ok(viewer.token, "snapshot")
+        expect("principals" not in snap, "a device's snapshot must not carry principals: %s"
+               % short(snap.get("principals")))
+    rows = ctx.admin("snapshot").get("principals")
+    expect(isinstance(rows, list), "the operator's snapshot must list principals: %s" % short(rows))
+    listed = {row.get("id") for row in rows if isinstance(row, dict)}
+    expect({dev.principal, other.principal} <= listed, "the operator's principals must include the devices %s and %s"
+           % (dev.principal, other.principal))
 
 
 @check("C10", "The released Python client enrols, registers and reads a snapshot", needs=("client",),
@@ -7230,6 +7424,11 @@ def c35_snapshot_future_member(ctx):
 
 # --------------------------------------------------------------------------- runner
 
+# The checks that show persistence across a restart. A run in which they were not applicable, and which did not
+# verify a migration either (--seed-in), reports claim_complete false in its JSON report.
+PERSISTENCE_CHECKS = frozenset(["S28"] + ["X%02d" % number for number in range(1, 18)])
+
+
 def load_extra(path):
     spec = importlib.util.spec_from_file_location("bus_conformance_extra_%d" % abs(hash(path)), path)
     if spec is None or spec.loader is None:
@@ -7255,12 +7454,15 @@ def select(checks, only, skip):
 
 
 def run_check(ctx, c, strict):
-    """Run one check: (status, detail, notes). FixtureBudgetExhausted propagates and stops the run."""
+    """Run one check: (status, detail, notes, not_applicable). not_applicable is true for a SKIP because a
+    capability the run configured turned out to be absent. FixtureBudgetExhausted propagates and stops the run."""
     missing = [need for need in c.needs if not ctx.has(need)]
     if missing:
-        return "SKIP", "needs " + ", ".join("%s (%s)" % (need, ctx.need_hint(need)) for need in missing), []
+        absent = all(ctx.turned_absent(need) for need in missing)
+        return "SKIP", "needs " + ", ".join("%s (%s)" % (need, ctx.need_hint(need)) for need in missing), [], absent
     ctx.begin(c.id)
     _Run.ctx = ctx
+    absent = False
     try:
         c.fn(ctx)
         if ctx.violations:
@@ -7270,10 +7472,11 @@ def run_check(ctx, c, strict):
         raise
     except Skip as exc:
         outcome, detail = "SKIP", str(exc)
+        absent = isinstance(exc, NotApplicable)
         # Under --strict a check that every declared capability is configured for may not skip at run time, unless
         # a capability turned out to be absent (a hook without /restart, a client release without the feature).
         still = [need for need in c.needs if not ctx.has(need)]
-        if strict and not still and not isinstance(exc, NotApplicable):
+        if strict and not still and not absent:
             outcome, detail = "FAIL", "skipped at run time although its needs are configured (--strict): " + detail
     except CheckFailed as exc:
         outcome, detail = "FAIL", str(exc)
@@ -7287,7 +7490,7 @@ def run_check(ctx, c, strict):
         ctx.release()
     if c.known_defect and not strict:
         outcome = {"PASS": "XPASS", "FAIL": "XFAIL"}.get(outcome, outcome)
-    return outcome, detail, list(ctx.notes)
+    return outcome, detail, list(ctx.notes), absent and outcome == "SKIP"
 
 
 def _output(path, what, mode=None):
@@ -7433,12 +7636,15 @@ def main(argv=None):
     results = []
     notes = []
     counts = {}
+    not_applicable = []
     try:
         for c in checks:
             t0 = time.monotonic()
-            outcome, detail, check_notes = run_check(ctx, c, options.strict)
+            outcome, detail, check_notes, absent = run_check(ctx, c, options.strict)
             elapsed = int((time.monotonic() - t0) * 1000)
             counts[outcome] = counts.get(outcome, 0) + 1
+            if absent:
+                not_applicable.append(c.id)
             results.append({"id": c.id, "group": c.group, "title": c.title, "status": outcome, "detail": detail,
                             "ms": elapsed, "known_defect": c.known_defect, "spec": c.spec,
                             "requirement": c.requirement, "notes": check_notes})
@@ -7456,10 +7662,19 @@ def main(argv=None):
             json.dump(ctx.seed, seed_out, indent=2, sort_keys=True)
     bad = counts.get("FAIL", 0) + counts.get("ERROR", 0)
     green = bad == 0
+    # A run whose persistence checks were not applicable (a clock hook without /restart) has shown nothing about
+    # persistence, unless it verified a migration (--seed-in): it cannot support a claim of conformance.
+    unshown = [cid for cid in not_applicable if cid in PERSISTENCE_CHECKS]
+    claim_complete = not (unshown and not options.seed_in)
     summary = ", ".join("%d %s" % (counts[k], k) for k in ("PASS", "FAIL", "ERROR", "XFAIL", "XPASS", "SKIP")
                         if counts.get(k))
+    if not_applicable:
+        summary += " (%d not applicable)" % len(not_applicable)
     if notes:
         summary += "; %d NOTE" % len(notes)
+    if not claim_complete:
+        print("\nThe persistence checks %s were not applicable (the clock hook has no /restart) and no migration was "
+              "verified (--seed-in): this run cannot support a claim of conformance." % ", ".join(unshown))
     print("\nbus-conformance %s: %d checks: %s (clock: %s, gateway: %s%s, chat readers: %d, strict: %s%s) -> %s"
           % (SUITE_VERSION, len(results), summary or "none", "yes" if ctx.clock else "no",
              "yes" if ctx.gateway_secret else "no", " everywhere" if ctx.gateway_everywhere else "",
@@ -7470,8 +7685,9 @@ def main(argv=None):
             json.dump({"suite_version": SUITE_VERSION, "url": ctx.url, "started": started, "finished": time.time(),
                        "strict": options.strict, "strict_wording": options.strict_wording, "clock": bool(ctx.clock),
                        "gateway": bool(ctx.gateway_secret), "gateway_everywhere": ctx.gateway_everywhere,
-                       "chat": bool(ctx.chat_groups), "counts": counts, "green": green, "notes": notes,
-                       "results": results}, json_out, indent=2)
+                       "chat": bool(ctx.chat_groups), "seed_in": bool(options.seed_in), "counts": counts,
+                       "green": green, "not_applicable": not_applicable, "claim_complete": claim_complete,
+                       "notes": notes, "results": results}, json_out, indent=2)
     return 0 if green else 1
 
 

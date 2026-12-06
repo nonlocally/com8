@@ -12,8 +12,13 @@
 4. A liar server that answers 200 {"ok": true, "is_admin": true} to everything (so that it passes the operator
    preflight) must turn the suite RED (exit status 1) through FAILs, never ERRORs: a check that reads a member the
    server did not send fails.
+5. The runner's own guards, each against a server that differs from a correct one in one respect: a check whose own
+   assertions pass FAILs on a response that breaks a global response invariant; under --strict, a check that SKIPs
+   at run time although its needs are configured FAILs; a clock hook without /restart makes the persistence checks
+   not applicable (a SKIP even under --strict, listed in the JSON report, whose claim_complete is then false); and a
+   /restart answer without "restarted": true FAILs.
 
-A check marked as a known defect of the reference broker must report XFAIL wherever it runs.
+A check marked as a known defect of the reference broker must report XFAIL wherever it runs, and FAIL under --strict.
 
 Secrets reach the suite as --admin-token=VALUE and --gateway-secret=VALUE, because a generated token can begin with
 "-". Nothing outside a temporary directory is written, and every server binds to 127.0.0.1.
@@ -91,25 +96,60 @@ class Broker:
 
 
 class Liar(http.server.BaseHTTPRequestHandler):
-    """Answers 200 {"ok": true, "is_admin": true} to every request, whatever it asks."""
+    """Answers 200 {"ok": true, "is_admin": true} to every request, whatever it asks; a subclass changes the answer
+    to some requests in answer_for()."""
 
     protocol_version = "HTTP/1.0"
 
     def log_message(self, fmt, *args):
         return
 
-    def answer(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)
-        body = b'{"ok": true, "is_admin": true}'
-        self.send_response(200)
+    def answer_for(self):
+        return 200, {"ok": True, "is_admin": True}
+
+    def send_json(self, status, data):
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
+    def answer(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        self.send_json(*self.answer_for())
+
     do_GET = do_POST = answer
+
+
+class UncodedGatewayRoutes(Liar):
+    """A server without a gateway whose /_bus/* routes answer 404, as they should, but with an error object that
+    lacks its code: B01's own assertions pass, and only the global response invariants notice."""
+
+    def answer_for(self):
+        if self.path.startswith("/_bus/"):
+            return 404, {"ok": False, "error": "not found"}
+        return super().answer_for()
+
+
+class ClockHook(Liar):
+    """A test clock hook: GET /now reads the local clock, and POST /restart answers RESTART, (status, body)."""
+
+    RESTART = (404, {"ok": False, "error": "not found"})
+
+    def answer_for(self):
+        if self.command == "GET" and self.path == "/now":
+            return 200, {"now": time.time()}
+        if self.command == "POST" and self.path == "/restart":
+            return self.RESTART
+        return 404, {"ok": False, "error": "not found"}
+
+
+def clock_hook(restart):
+    """A ClockHook handler class whose POST /restart answers restart, (status, body)."""
+    return type("ClockHookAnswering%d" % restart[0], (ClockHook,), {"RESTART": restart})
 
 
 class LiarServer(http.server.ThreadingHTTPServer):
@@ -131,17 +171,29 @@ class ConformanceSuiteTest(unittest.TestCase):
         self.addCleanup(broker.stop)
         return broker
 
+    def serve(self, handler):
+        """Serve handler (a fake server or clock hook) on loopback for this test; returns its URL."""
+        server = LiarServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return "http://127.0.0.1:%d" % server.server_address[1]
+
     def suite(self, url, *args, label):
+        """Run the suite; returns (completed, {id: status}) and keeps the whole JSON report in self.report."""
         report = Path(self.tmp.name) / ("report-%s.json" % secrets.token_hex(4))
         completed = subprocess.run([sys.executable, "-I", str(SUITE), "--url", url, "--json", str(report)] + list(args),
                                    capture_output=True, text=True, timeout=RUN_TIMEOUT)
         summary = [line for line in completed.stdout.splitlines() if line.startswith("bus-conformance ")]
         print("%s: %s" % (label, summary[-1] if summary else "no summary (exit %d)" % completed.returncode),
               file=sys.stderr, flush=True)
-        results = {}
-        if report.exists():
-            results = {row["id"]: row["status"] for row in json.loads(report.read_text())["results"]}
+        self.report = json.loads(report.read_text()) if report.exists() else {"results": []}
+        results = {row["id"]: row["status"] for row in self.report["results"]}
         return completed, results
+
+    def detail(self, cid):
+        """The detail of check cid in the last report."""
+        return next(row["detail"] for row in self.report["results"] if row["id"] == cid)
 
     def assert_green(self, completed, results, label):
         bad = {cid: status for cid, status in results.items() if status in ("FAIL", "ERROR")}
@@ -173,19 +225,22 @@ class ConformanceSuiteTest(unittest.TestCase):
             # Without a gateway only B01 of group B runs; without a seed manifest X20-X29 skip.
             self.assert_statuses(results, lambda needs: "SKIP" if needs & {"gateway", "seed", "seeded"} else "PASS",
                                  label)
+            # The clock hook restarts the broker, so every persistence check ran: the run can support a claim.
+            self.assertEqual((self.report["not_applicable"], self.report["claim_complete"]), ([], True), label)
         label = "local mode, run 3 (no clock hook)"
         completed, results = self.suite(info["url"], *common, label=label)
         self.assert_green(completed, results, label)
         self.assert_statuses(results, lambda needs: "SKIP" if needs & {"clock", "restart", "gateway", "client", "seed",
                                                                        "seeded"} else "PASS", label)
-        if KNOWN_DEFECTS:
+        local = sorted(cid for cid in KNOWN_DEFECTS if not NEEDS[cid] & {"gateway", "chat", "client", "seed", "seeded"})
+        if local:
             # --strict counts known defects: the reference's own deviations then make the run RED, and nothing else.
             label = "local mode, run 4 (--strict)"
             completed, results = self.suite(info["url"], *common, "--clock-url", info["clock_url"], "--strict",
-                                            "--only", ",".join(sorted(KNOWN_DEFECTS)), label=label)
+                                            "--only", ",".join(local), label=label)
             self.assertEqual(completed.returncode, 1, "%s: the known defects must count\n%s"
                              % (label, completed.stdout[-2000:]))
-            self.assertEqual(results, {cid: "FAIL" for cid in KNOWN_DEFECTS}, label)
+            self.assertEqual(results, {cid: "FAIL" for cid in local}, label)
 
     def test_gateway_mode_with_chat_readers(self):
         secret = secrets.token_urlsafe(36)
@@ -201,6 +256,16 @@ class ConformanceSuiteTest(unittest.TestCase):
         self.assertEqual(results.get("B01"), "SKIP", "B01 checks a server without a gateway")
         self.assert_statuses(results, lambda needs: "SKIP" if needs & {"client", "seed", "seeded"} else None, label)
         self.assert_statuses(results, lambda needs: "PASS" if needs & {"gateway", "chat"} else None, label)
+        gateway = sorted(cid for cid in KNOWN_DEFECTS if NEEDS[cid] & {"gateway", "chat"})
+        if gateway:
+            label = "gateway mode, --strict (the known defects that need the gateway)"
+            completed, results = self.suite(info["url"], "--admin-token=" + info["admin_token"], "--clock-url",
+                                            info["clock_url"], "--gateway-secret=" + secret,
+                                            "--gateway-required-everywhere", *readers, "--strict", "--only",
+                                            ",".join(gateway), label=label)
+            self.assertEqual(completed.returncode, 1, "%s: the known defects must count\n%s"
+                             % (label, completed.stdout[-2000:]))
+            self.assertEqual(results, {cid: "FAIL" for cid in gateway}, label)
 
     def test_a_migration_manifest_verifies_twice(self):
         broker = self.broker()
@@ -233,11 +298,7 @@ class ConformanceSuiteTest(unittest.TestCase):
                              {cid for cid in group if NEEDS[cid] & {"clock", "seed"}}, label)
 
     def test_a_server_that_says_yes_to_everything_is_red(self):
-        server = LiarServer(("127.0.0.1", 0), Liar)
-        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        url = "http://127.0.0.1:%d" % server.server_address[1]
+        url = self.serve(Liar)
         completed, results = self.suite(url, "--admin-token=" + "-liar" + "x" * 40, label="liar server")
         self.assertEqual(completed.returncode, 1, "a server that answers 200 {ok:true} to everything must be RED:\n%s"
                          % (completed.stdout[-3000:] + completed.stderr[-1000:]))
@@ -249,6 +310,41 @@ class ConformanceSuiteTest(unittest.TestCase):
         self.assertTrue({"T01", "T02", "T04", "E04", "M01", "S01", "C01"} <= red,
                         "the liar must fail the transport, enrolment, messaging, fence and snapshot checks: %s"
                         % results)
+
+    def test_the_runner_guards_fire(self):
+        token = "--admin-token=" + "-guard" + "x" * 40
+        # A response that breaks a global response invariant fails a check whose own assertions all pass.
+        url = self.serve(UncodedGatewayRoutes)
+        label = "404s without an error code (global response invariants)"
+        completed, results = self.suite(url, token, "--only", "B01", label=label)
+        self.assertEqual((completed.returncode, results), (1, {"B01": "FAIL"}), label)
+        self.assertIn("is not JSON {ok:false,error,code}", self.detail("B01"), label)
+        # Under --strict, a check that skips at run time although its needs are configured fails.
+        url = self.serve(Liar)
+        one_identity = ["--gateway-secret=" + secrets.token_urlsafe(36),
+                        "--chat-reader=conformance-web-a=conformance-chat-a"]
+        label = "one chat identity (B24 needs two)"
+        completed, results = self.suite(url, token, *one_identity, "--only", "B24", label=label)
+        self.assertEqual((completed.returncode, results), (0, {"B24": "SKIP"}), label)
+        label = "one chat identity, --strict"
+        completed, results = self.suite(url, token, *one_identity, "--strict", "--only", "B24", label=label)
+        self.assertEqual((completed.returncode, results), (1, {"B24": "FAIL"}), label)
+        self.assertIn("(--strict)", self.detail("B24"), label)
+        # A clock hook without /restart: the persistence checks are not applicable, which --strict does not turn into
+        # FAIL; the report lists them, and the run cannot support a claim. A /restart answer without
+        # "restarted": true fails.
+        info = self.broker().info
+        common = ["--admin-token=" + info["admin_token"], "--only", "S28,X01"]
+        label = "a clock hook without /restart, --strict"
+        completed, results = self.suite(info["url"], *common, "--clock-url", self.serve(clock_hook((404, {}))),
+                                        "--strict", label=label)
+        self.assertEqual((completed.returncode, results), (0, {"S28": "SKIP", "X01": "SKIP"}), label)
+        self.assertEqual((self.report["not_applicable"], self.report["claim_complete"]), (["S28", "X01"], False),
+                         label)
+        label = 'a /restart answer without "restarted": true'
+        completed, results = self.suite(info["url"], *common, "--clock-url",
+                                        self.serve(clock_hook((200, {"restarted": False}))), label=label)
+        self.assertEqual((completed.returncode, results), (1, {"S28": "FAIL", "X01": "FAIL"}), label)
 
 
 if __name__ == "__main__":
