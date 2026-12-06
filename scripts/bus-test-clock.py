@@ -173,6 +173,8 @@ def main(argv=None):
         if not sep or not key:
             parser.error("--env takes KEY=VALUE")
         os.environ[key] = value
+    # Under python3 -I PYTHONDONTWRITEBYTECODE is ignored; never write a __pycache__ into the broker's lib/.
+    sys.dont_write_bytecode = True
     sys.path.insert(0, str(Path(args.lib).resolve()))
     import bus_broker  # noqa: E402  (imported after the configuration it reads)
 
