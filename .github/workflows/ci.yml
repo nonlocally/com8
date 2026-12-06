@@ -40,7 +40,7 @@ jobs:
     # Public repository: standard GitHub-hosted runners, a fresh VM per job;
     # scripts/disposable_runner.py admits them as github-hosted.
     runs-on: ${{ matrix.platform == 'macOS' && 'macos-15' || 'ubuntu-24.04-arm' }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: Admit a fresh isolated guest before checking out job code
         uses: nonlocally/com8/.github/actions/disposable-admission@72d4cb098fe2835bb7c468cc0d44a872498248b8
