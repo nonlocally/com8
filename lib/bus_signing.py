@@ -31,7 +31,7 @@ import uuid
 
 import ed25519_verify
 
-__all__ = ["PROTOCOL", "MODES", "DEFAULT_MODE", "LEGACY_MODE", "Refused", "agent_uuid", "key_id",
+__all__ = ["PROTOCOL", "MODES", "DEFAULT_MODE", "LEGACY_MODE", "Refused", "agent_uuid", "key_id", "file_key_id",
            "body_digest", "canonical", "envelope", "signing_input", "generate_key", "public_key",
            "sign", "sign_envelope", "verify_envelope", "check_fresh", "check_key", "mode",
            "strictest", "decide", "rotation", "sign_rotation", "verify_rotation", "resolve_pin",
@@ -250,6 +250,11 @@ def public_key(key_file):
     return _b64(raw)
 
 
+def file_key_id(key_file):
+    """The key id of the key in `key_file`."""
+    return key_id(_unb64(public_key(key_file), 32))
+
+
 def sign(key_file, namespace, message):
     """Ed25519 over signing_input(namespace, message): 86 characters of base64url."""
     armored = _ssh_keygen(["-Y", "sign", "-f", _private_key(key_file), "-n", namespace], message)
@@ -279,7 +284,7 @@ def sign(key_file, namespace, message):
 def sign_envelope(fields, key_file):
     """`fields` with its `signature`. The key in the file must be `key_id`."""
     message = canonical(fields)
-    if key_id(_unb64(public_key(key_file), 32)) != fields["key_id"]:
+    if file_key_id(key_file) != fields["key_id"]:
         raise Refused("wrong_key")
     return dict(fields, signature=sign(key_file, MESSAGE_NAMESPACE, message))
 
@@ -432,7 +437,7 @@ def _rotation_bytes(fields):
 def sign_rotation(fields, old_key_file):
     """`fields` signed by the key being replaced."""
     message = _rotation_bytes(fields)
-    if key_id(_unb64(public_key(old_key_file), 32)) != fields["old_key_id"]:
+    if file_key_id(old_key_file) != fields["old_key_id"]:
         raise Refused("wrong_key")
     return dict(fields, signature=sign(old_key_file, ROTATION_NAMESPACE, message))
 

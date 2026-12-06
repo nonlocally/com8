@@ -1821,9 +1821,7 @@ class Broker:
         The first key needs nothing more. A further key needs a rotation
         statement signed by the key it replaces, unless that key was revoked.
         """
-        if p["browser_reader"] is not None:
-            raise BusError("agents connect through an enrolled device", "forbidden")
-        agent = self._unretired(self._owned(db, p, r.get("agent")))
+        agent = self._unretired(self._owned(db, p, r.get("agent")))      # a browser session owns no agent
         try:
             public = r.get("public_key")
             key_id = bus_signing.key_id(bus_signing.ed25519_verify.load_public_key(public))
@@ -1879,7 +1877,9 @@ class Broker:
 
     def _op_signing_set(self, db, p, r, now):
         """Set one bus's mode: off, warn or require. Its owner's decision."""
-        bus = self._managed_bus(db, p, r.get("bus") if isinstance(r.get("bus"), str) else "")
+        if not isinstance(r.get("bus"), str):
+            raise BusError("bus management access required", "forbidden")
+        bus = self._managed_bus(db, p, r["bus"])
         if r.get("mode") not in bus_signing.MODES:
             raise BusError("mode must be off, warn or require")
         db.execute("INSERT INTO bus_signing(bus,mode) VALUES(?,?) ON CONFLICT(bus) DO UPDATE SET mode=excluded.mode",

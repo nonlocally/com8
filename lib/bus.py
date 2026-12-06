@@ -676,7 +676,7 @@ def agent_key(record):
     except OSError:
         return None
     try:
-        if bus_signing.key_id(base64.urlsafe_b64decode(bus_signing.public_key(root / "key") + "=")) != enrolled:
+        if bus_signing.file_key_id(root / "key") != enrolled:
             return None
     except bus_signing.Refused:
         return None
@@ -754,11 +754,9 @@ def key_command(conn, args):
     if args.action == "revoke":
         # Also the way out when the key file was lost: the device's session
         # withdraws whichever key the hub still holds for this agent.
-        active = held[1] if held else next((key["key_id"] for key in request(conn, "key_list", agent=record["id"])["keys"]
-                                            if key["revoked_at"] is None), None)
-        if active is None:
-            raise BusError("this agent has no active signing key")
-        result = request(conn, "key_revoke", agent=record["id"], key_id=active)
+        active = next((key["key_id"] for key in request(conn, "key_list", agent=record["id"])["keys"]
+                       if key["revoked_at"] is None), None)
+        result = request(conn, "key_revoke", agent=record["id"], key_id=active)       # with none active, the hub says so
         with locked("agent-keys"):
             for name in ("key", "enrolled", "key.next"):
                 (root / name).unlink(missing_ok=True)
@@ -791,7 +789,7 @@ def _receipts():
     db.execute("CREATE TABLE IF NOT EXISTS inbound (hub TEXT,id TEXT,sender TEXT,bus TEXT,conversation TEXT,at REAL,PRIMARY KEY(hub,id))")
     db.execute("CREATE TABLE IF NOT EXISTS seen_nonces (hub TEXT,agent TEXT,nonce TEXT,message TEXT,expires REAL,PRIMARY KEY(hub,agent,nonce))")
     db.execute("CREATE TABLE IF NOT EXISTS signed_requests (hub TEXT,sender TEXT,op TEXT,request_id TEXT,digest TEXT,signed TEXT,at REAL,PRIMARY KEY(hub,sender,op,request_id))")
-    db.execute("CREATE TABLE IF NOT EXISTS key_pins (hub TEXT,agent TEXT,public_key TEXT,current INTEGER,at REAL,PRIMARY KEY(hub,agent,public_key))")
+    db.execute("CREATE TABLE IF NOT EXISTS key_pins (hub TEXT,agent TEXT,public_key TEXT,at REAL,PRIMARY KEY(hub,agent))")
     db.commit()
     return db
 
@@ -801,7 +799,7 @@ def resolve_recipient(conn, bus, target):
     if re.fullmatch(r"a_[0-9a-f]{32}", target):
         return target
     listed = next((row for row in request(conn, "snapshot").get("buses", []) if row.get("name") == bus), {})
-    ids = sorted(agent["id"] for agent in listed.get("agents", []) if target in (agent.get("id"), agent.get("name")))
+    ids = sorted(agent["id"] for agent in listed.get("agents", []) if agent.get("name") == target)
     if not ids:
         raise BusError("unknown or unavailable recipient", "not_found")
     if len(ids) != 1:
@@ -826,11 +824,13 @@ def sign_outbound(conn, op, payload):
         if enroll_agent_key(conn, sender) is None:
             return payload
         key = agent_key(sender)
+    request_id = payload.get("request_id") if isinstance(payload.get("request_id"), str) else None
     db = _receipts()
     try:
         if op == "send":
-            payload = dict(payload, target=resolve_recipient(conn, payload.get("bus", "general"), payload["target"]))
-            context = {"bus": payload.get("bus", "general"), "recipient": payload["target"]}
+            bus_name = payload.get("bus", "general")
+            payload = dict(payload, target=resolve_recipient(conn, bus_name, payload["target"]))
+            context = {"bus": bus_name, "recipient": payload["target"]}
         else:
             row = db.execute("SELECT sender,bus,conversation FROM inbound WHERE hub=? AND id=?", (url, payload["id"])).fetchone()
             if row is None:
@@ -838,10 +838,9 @@ def sign_outbound(conn, op, payload):
             context = {"bus": row[1], "recipient": row[0], "conversation": row[2], "in_reply_to": payload["id"]}
         # A retry of one request is the same bytes on the wire, signature
         # included, for as long as the first signature could still be accepted.
-        request_id = payload.get("request_id")
-        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
         now = int(time.time())
-        if isinstance(request_id, str):
+        if request_id is not None:
             earlier = db.execute("SELECT digest,signed FROM signed_requests WHERE hub=? AND sender=? AND op=? AND request_id=?",
                                  (url, sender["id"], op, request_id)).fetchone()
             if earlier and earlier[0] == digest:
@@ -854,7 +853,7 @@ def sign_outbound(conn, op, payload):
             signed = bus_signing.sign_envelope(fields, key[0])
         except bus_signing.Refused as refusal:
             raise BusError("cannot sign this message (%s)" % refusal.reason) from None
-        if isinstance(request_id, str):
+        if request_id is not None:
             db.execute("INSERT OR REPLACE INTO signed_requests VALUES (?,?,?,?,?,?,?)",
                        (url, sender["id"], op, request_id, digest, json.dumps(signed), now))
             db.execute("DELETE FROM signed_requests WHERE at<?", (now - 86400,))
@@ -907,13 +906,12 @@ def inspect_inbound(db, record, envelope, now=None):
     signed, presented = envelope.get("signed"), envelope.get("sender_key")
     pin = None
     if signed is not None and isinstance(presented, dict):
-        pins = db.execute("SELECT public_key,current FROM key_pins WHERE hub=? AND agent=?", (hub, sender["id"])).fetchall()
+        # One pin per sender. Once it has moved to a new key the old key is
+        # no longer believed, whatever the hub says about it.
+        pinned = db.execute("SELECT public_key FROM key_pins WHERE hub=? AND agent=?", (hub, sender["id"])).fetchone()
         try:
-            if presented.get("public_key") in [row[0] for row in pins]:
-                pin = "pinned"
-            else:
-                pin = bus_signing.resolve_pin(next((row[0] for row in pins if row[1]), None), presented,
-                                              envelope.get("key_rotations") or [], agent=sender["id"])
+            pin = bus_signing.resolve_pin(pinned[0] if pinned else None, presented,
+                                          envelope.get("key_rotations") or [], agent=sender["id"])
         except (bus_signing.Refused, KeyError, TypeError):
             return None, "key_mismatch"
 
@@ -936,9 +934,7 @@ def inspect_inbound(db, record, envelope, now=None):
     db.execute("INSERT OR REPLACE INTO seen_nonces VALUES (?,?,?,?,?)",
                (hub, sender["id"], signed["nonce"], envelope["id"],
                 signed["sent_at"] + RECEIVE_PAST + bus_signing.INGEST_PAST))
-    if pin != "pinned":
-        db.execute("UPDATE key_pins SET current=0 WHERE hub=? AND agent=?", (hub, sender["id"]))
-        db.execute("INSERT OR REPLACE INTO key_pins VALUES (?,?,?,1,?)", (hub, sender["id"], presented["public_key"], now))
+    db.execute("INSERT OR REPLACE INTO key_pins VALUES (?,?,?,?)", (hub, sender["id"], presented["public_key"], now))
     db.commit()
     return bus_signing.label("verified", name=sender["name"], agent=sender["id"], key=signed["key_id"], pin=pin), None
 

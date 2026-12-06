@@ -18,22 +18,26 @@ with its reason.
 import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import copy
 import os
 from pathlib import Path
+import resource
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SUITES = ("scripts/test-bus-signing-spec.py", "scripts/test-bus-signing.py", "scripts/test-bus-signing-client.py")
+SPEC, UNIT, CLIENT = ("scripts/test-bus-signing-spec.py", "scripts/test-bus-signing.py", "scripts/test-bus-signing-client.py")
+# File, the functions in it that are mutated (None: all), and the suites that import it.
 TARGETS = {
-    "core": ("lib/bus_signing.py", None),
+    "core": ("lib/bus_signing.py", None, (SPEC, UNIT, CLIENT)),
     "hub": ("lib/bus_broker.py", {"_signing_mode", "_active_key", "_key_record", "_key_rotations", "_verify_signed",
-                                  "_op_key_enroll", "_op_key_revoke", "_op_key_list", "_op_signing_set"}),
+                                  "_op_key_enroll", "_op_key_revoke", "_op_key_list", "_op_signing_set"}, (UNIT, CLIENT)),
     "client": ("lib/bus.py", {"agent_key_dir", "agent_key", "enroll_agent_key", "resolve_recipient", "sign_outbound",
-                              "signed_request", "inspect_inbound", "key_command"}),
+                              "signed_request", "inspect_inbound", "key_command"}, (CLIENT,)),
 }
 SWAPS = {ast.Eq: ast.NotEq, ast.NotEq: ast.Eq, ast.Lt: ast.LtE, ast.LtE: ast.Lt, ast.Gt: ast.GtE, ast.GtE: ast.Gt,
          ast.Is: ast.IsNot, ast.IsNot: ast.Is, ast.In: ast.NotIn, ast.NotIn: ast.In,
@@ -47,6 +51,16 @@ ACCEPTED = {
     "core": {
         "_ssh_keygen: 20 -> 21 in `20`":
             "the bound on how long ssh-keygen may take; one second more changes no decision",
+    },
+    "client": {
+        "enroll_agent_key: True -> False in `True`":
+            "missing_ok on removing key.pub, which ssh-keygen has always just written",
+        "key_command: True -> False in `True` #4":
+            "missing_ok on removing key.next.pub, which ssh-keygen has always just written",
+        "sign_outbound: condition forced true in `if key is None:`":
+            "enrols again a key that is enrolled, which returns the same key without asking the hub",
+        "sign_outbound: condition forced true in `if request_id is not None:`":
+            "looks up a stored envelope under no request id, and there is never one",
     },
 }
 
@@ -75,9 +89,13 @@ def _sites(tree, functions):
             return
         # The wording of an error for a programmer or an operator is not behaviour.
         if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id in ("ValueError", "BusError") and node.args
-                and isinstance(node.args[0], ast.Constant)):
-            skip.add(id(node.args[0]))
+                and node.func.id in ("ValueError", "BusError") and node.args):
+            wording = node.args[0]
+            if isinstance(wording, ast.BinOp) and isinstance(wording.op, ast.Mod):
+                skip.add(id(wording))       # a formatted message: neither the template nor the `%`
+                wording = wording.left
+            if isinstance(wording, ast.Constant):
+                skip.add(id(wording))
         if functions is None or owner in functions:
             if id(node) not in skip:
                 yield owner or "<module>", node
@@ -124,7 +142,8 @@ def _statement_mutations(body):
             yield "raise removed", index
         elif isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
             yield "call removed", index
-        elif isinstance(statement, ast.Return) and statement.value is not None:
+        elif (isinstance(statement, ast.Return) and statement.value is not None
+              and not (isinstance(statement.value, ast.Constant) and statement.value.value is None)):
             yield "return None", index
 
 
@@ -164,18 +183,35 @@ def mutants(source, functions):
                 yield emit(owner, body[position], description, clone)
 
 
-def run(work, relative, mutated):
+TIME_LIMIT = 180
+DESCRIPTOR_LIMIT = 512
+
+
+def _confine():
+    resource.setrlimit(resource.RLIMIT_NOFILE, (DESCRIPTOR_LIMIT, DESCRIPTOR_LIMIT))
+
+
+def run(work, relative, mutated, suites):
     """True when a suite notices the mutant."""
     (work / relative).write_text(mutated)
     environment = {key: value for key, value in os.environ.items() if not key.startswith(("BUS_", "COM8_", "COMM_"))}
     environment.update(PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(work / "tmp"))
-    for suite in SUITES:
+    for suite in suites:
+        # A mutant may loop, leak descriptors or fork without end. It gets a
+        # small descriptor table and a process group of its own, and the whole
+        # group is killed when its time is up, so it cannot take the machine's.
+        process = subprocess.Popen([sys.executable, "-B", str(work / suite)], cwd=work, env=environment,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   start_new_session=True, preexec_fn=_confine)
         try:
-            result = subprocess.run([sys.executable, "-B", str(work / suite)], cwd=work, env=environment,
-                                    capture_output=True, timeout=180)
+            code = process.wait(timeout=TIME_LIMIT)
         except subprocess.TimeoutExpired:
-            return True
-        if result.returncode:
+            code = None
+        finally:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        if code != 0:
             return True
     return False
 
@@ -187,7 +223,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     parser.add_argument("--only", help="run only mutants whose description contains this text")
     args = parser.parse_args()
-    relative, functions = TARGETS[args.target]
+    relative, functions, suites = TARGETS[args.target]
     source = (ROOT / relative).read_text()
     found = [item for item in mutants(source, functions) if not args.only or args.only in item[0]]
     if args.list:
@@ -207,7 +243,7 @@ def main():
             (work / "tmp").mkdir()
             works.append(work)
         # The unmutated copy must pass, or a "kill" would mean nothing.
-        if run(works[0], relative, source):
+        if run(works[0], relative, source, suites):
             print("the suites fail on the unmutated copy; nothing was measured")
             return 2
         free = list(works)
@@ -215,7 +251,7 @@ def main():
         def judge(item):
             work = free.pop()
             try:
-                return item[0], run(work, relative, item[1])
+                return item[0], run(work, relative, item[1], suites)
             finally:
                 (work / relative).write_text(source)
                 free.append(work)

@@ -661,6 +661,8 @@ class HubIngest(HubFixture):
     def test_an_unsigned_message_is_refused_and_nothing_is_queued(self):
         self.refuse("send", code="signature_required", **self.send(signed=None))
         self.assertEqual(self.poll(), [])
+        refusal = self.refuse("send", code="bad_signature", **self.send("x", signed=self.envelope("y")))
+        self.assertEqual(refusal["error"], "signature refused: wrong_body")
 
     def test_a_signed_message_is_accepted_and_delivered_with_its_signature_and_key(self):
         request = self.send("hello bob")
@@ -806,6 +808,8 @@ class HubModes(HubFixture):
 
     def test_only_the_hub_or_bus_owner_sets_the_mode_and_only_to_a_mode(self):
         self.refuse("signing_set", token=self.alice, code="forbidden", bus="general", mode="off")
+        for bus in (None, 5, [], {}):
+            self.refuse("signing_set", code="forbidden", bus=bus, mode="warn")
         self.refuse("signing_set", bus="general", mode="strict")
         self.refuse("signing_set", code="forbidden", bus="absent", mode="warn")
         self.assertEqual(self.call("register", token=self.alice, session_key="alice", name="alice")["signing"]["mode"], "require")
@@ -880,9 +884,18 @@ class HubRegistry(HubFixture):
 
     def test_enrolment_is_idempotent_owned_and_validated(self):
         again = self.enroll(self.alice, self.a, self.public)
-        self.assertEqual(again["key"]["key_id"], self.key_id)
-        self.assertEqual(again["agent_uuid"], signing.agent_uuid(self.a))
-        self.assertEqual(set(again["key"]), {"key_id", "public_key", "created_at", "revoked_at", "reason", "prev_key_id"})
+        record = {"key_id": self.key_id, "public_key": self.public, "created_at": float(NOW), "revoked_at": None,
+                  "reason": None, "prev_key_id": None}
+        self.assertEqual(again, {"ok": True, "agent": self.a, "agent_uuid": signing.agent_uuid(self.a),
+                                 "protocol": signing.PROTOCOL, "key": record})
+        first = self.enroll(self.bob, self.b, self.other_public)
+        self.assertEqual(first, {"ok": True, "agent": self.b, "agent_uuid": signing.agent_uuid(self.b),
+                                 "protocol": signing.PROTOCOL, "key": dict(record, key_id=self.other_id(),
+                                                                         public_key=self.other_public)})
+        self.call("key_revoke", token=self.bob, agent=self.b, key_id=self.other_id())
+        # The hub's owner may read any agent's keys; another device may not.
+        self.assertEqual(self.call("key_list", agent=self.a),
+                         {"ok": True, "agent": self.a, "agent_uuid": signing.agent_uuid(self.a), "keys": [record], "rotations": []})
         self.refuse("key_enroll", token=self.bob, code="not_found", agent=self.a, public_key=self.other_public)
         for bad in ("short", None, "A" * 43, self.public + "="):
             self.refuse("key_enroll", token=self.bob, agent=self.b, public_key=bad)
@@ -901,15 +914,21 @@ class HubRegistry(HubFixture):
         forged = signing.rotation(agent=self.a, old_public=self.public, new_public=self.other_public, rotated_at=NOW)
         forged["signature"] = signing.sign(self.other, signing.ROTATION_NAMESPACE,
                                            json.dumps(forged, sort_keys=True, separators=(",", ":")).encode())
-        self.refuse("key_enroll", token=self.alice, code="bad_signature", agent=self.a,
-                    public_key=self.other_public, rotation=forged)
+        refusal = self.refuse("key_enroll", token=self.alice, code="bad_signature", agent=self.a,
+                              public_key=self.other_public, rotation=forged)
+        self.assertEqual(refusal["error"], "rotation refused: bad_signature")
         third = self.root / "hub-third" / "key"
         if not third.exists():
             signing.generate_key(third)
+        # A statement names one new key; it does not enrol a different one.
+        honest = signing.sign_rotation(signing.rotation(agent=self.a, old_public=self.public,
+                                                       new_public=self.other_public, rotated_at=NOW), self.key)
+        self.refuse("key_enroll", token=self.alice, code="invalid_request", text="names another key", agent=self.a,
+                    public_key=signing.public_key(third), rotation=honest)
+        self.assertEqual(len(self.call("key_list", token=self.alice, agent=self.a)["keys"]), 1)
         statement, result = self.rotate()
         self.assertEqual(result["key"]["prev_key_id"], self.key_id)
-        # The statement names one new key; it does not enrol a different one.
-        self.refuse("key_enroll", token=self.alice, agent=self.a, public_key=signing.public_key(third), rotation=statement)
+        self.assertEqual(result["agent"], self.a)
         self.now[0] += 10
         self.refuse("send", code="bad_signature", text="superseded_key", **self.send())
         fields = signing.envelope(agent=self.a, name="alice", bus="general", recipient=self.b, body="hello",
@@ -941,7 +960,13 @@ class HubRegistry(HubFixture):
         self.call("send", **self.send("before"))
         self.refuse("key_revoke", token=self.bob, code="not_found", agent=self.a, key_id=self.key_id)
         self.refuse("key_revoke", token=self.alice, code="not_found", agent=self.a, key_id=self.other_id())
-        self.assertEqual(self.call("key_revoke", token=self.alice, agent=self.a, key_id=self.key_id)["revoked"], True)
+        self.assertEqual(self.call("key_revoke", token=self.alice, agent=self.a, key_id=self.key_id),
+                         {"ok": True, "agent": self.a, "key_id": self.key_id, "revoked": True})
+        # With no active key there is nothing for a rotation to hand over from.
+        orphan = signing.sign_rotation(signing.rotation(agent=self.a, old_public=self.public,
+                                                       new_public=self.other_public, rotated_at=NOW), self.key)
+        self.refuse("key_enroll", token=self.alice, code="conflict", text="no active key", agent=self.a,
+                    public_key=self.other_public, rotation=orphan)
         self.call("key_revoke", token=self.alice, agent=self.a, key_id=self.key_id)       # idempotent
         self.refuse("send", code="bad_signature", text="revoked_key", **self.send("after"))
         (queued,) = self.poll()
@@ -951,6 +976,20 @@ class HubRegistry(HubFixture):
         self.refuse("key_enroll", token=self.alice, code="conflict", agent=self.a, public_key=self.public)
         reset = self.enroll(self.alice, self.a, self.other_public)
         self.assertIsNone(reset["key"]["prev_key_id"])
+
+    def test_an_agent_cannot_enrol_keys_without_end(self):
+        import bus_broker
+        with mock.patch.object(bus_broker, "MAX_AGENT_KEYS", 2):
+            self.rotate()                                   # the second key
+            third = self.root / "hub-limit" / "key"
+            if not third.exists():
+                signing.generate_key(third)
+            statement = signing.sign_rotation(signing.rotation(agent=self.a, old_public=self.other_public,
+                                                              new_public=signing.public_key(third), rotated_at=NOW), self.other)
+            self.refuse("key_enroll", token=self.alice, code="limit", agent=self.a,
+                        public_key=signing.public_key(third), rotation=statement)
+        with mock.patch.object(bus_broker, "MAX_AGENT_KEYS", 3):
+            self.enroll(self.alice, self.a, signing.public_key(third), rotation=statement)
 
     def test_the_hub_owner_can_revoke_any_agents_key(self):
         self.call("key_revoke", agent=self.a, key_id=self.key_id)

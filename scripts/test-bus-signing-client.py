@@ -7,10 +7,12 @@ fixtures and nothing is delivered to a real agent: the text an agent would
 have been handed is captured instead.
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -129,8 +131,78 @@ class Registration(ClientFixture):
             self.assertFalse(Path(str(key_file) + ".pub").exists())
             listed = self.run_bus("key", "show")
         self.assertEqual([key["key_id"] for key in listed["keys"]], [key_id])
-        self.assertEqual(listed["agent_uuid"], signing.agent_uuid(record["id"]))
-        self.assertEqual(listed["local_key_id"], key_id)
+        self.assertEqual({k: v for k, v in listed.items() if k != "keys"},
+                         {"ok": True, "agent": record["id"], "agent_uuid": signing.agent_uuid(record["id"]),
+                          "name": "alice", "local_key_id": key_id})
+
+    def test_the_key_lives_where_the_document_says(self):
+        self.register("alice")
+        alice = self.record("alice")
+        with self.on("alice"):
+            expected = bus.state_dir() / "agent-keys" / hashlib.sha256((URL + "|" + alice["id"]).encode()).hexdigest()[:32]
+            self.assertEqual(bus.agent_key_dir(URL, alice["id"]), expected)
+            self.assertEqual(sorted(path.name for path in expected.iterdir()), ["enrolled", "key"])
+            self.assertEqual(stat.S_IMODE((expected / "enrolled").stat().st_mode), 0o600)
+            self.assertTrue((bus.state_dir() / "agent-keys.lock").exists())
+            key_file, key_id = bus.agent_key(alice)
+            self.assertEqual((key_file, key_id), (expected / "key", signing.file_key_id(expected / "key")))
+            # A marker that names another key is not this key's enrolment.
+            (expected / "enrolled").write_text("ak-" + "A" * 16 + "\n")
+            self.assertIsNone(bus.agent_key(alice))
+
+    def test_an_enrolled_key_is_not_enrolled_again_and_a_hub_that_forgot_it_is_told(self):
+        result = self.register("alice")
+        alice = self.record("alice")
+        with self.on("alice"):
+            conn = bus.connection()
+            before = self.calls.count("key_enroll")
+            self.assertEqual(bus.enroll_agent_key(conn, alice), result["signing"]["key_id"])
+            self.assertEqual(bus.enroll_agent_key(conn, alice, {"signing": result["signing"]}), result["signing"]["key_id"])
+            self.assertEqual(self.calls.count("key_enroll"), before)
+            # The hub reports no key for the agent: enrol the one this device holds.
+            forgot = {"signing": dict(result["signing"], key_id=None)}
+            self.assertEqual(bus.enroll_agent_key(conn, alice, forgot), result["signing"]["key_id"])
+            self.assertEqual(self.calls.count("key_enroll"), before + 1)
+            # A response that advertises nothing, or another protocol, enrols nothing.
+            self.assertIsNone(bus.enroll_agent_key(conn, alice, {}))
+            self.assertIsNone(bus.enroll_agent_key(conn, alice, {"signing": {"protocol": "something-else"}}))
+            self.assertIsNone(bus.enroll_agent_key(conn, alice, {"signing": "yes"}))
+            self.assertEqual(self.calls.count("key_enroll"), before + 1)
+
+    def test_a_hub_that_answers_enrolment_with_nonsense_is_treated_as_one_that_does_not_sign(self):
+        self.register("alice")
+        alice = self.record("alice")
+        with self.on("alice"):
+            root = bus.agent_key_dir(URL, alice["id"])
+            (root / "enrolled").unlink()
+            for answer in ({"ok": True}, {"ok": True, "key": "text"}, {"ok": True, "key": {"key_id": 5}}):
+                (root / "unsupported").unlink(missing_ok=True)
+                with mock.patch("bus.request", return_value=answer):
+                    self.assertIsNone(bus.enroll_agent_key(bus.connection(), alice))
+                self.assertEqual(stat.S_IMODE((root / "unsupported").stat().st_mode), 0o600)
+                self.assertFalse((root / "enrolled").exists())
+            # Asked again within the hour: not at all. At the hour: again.
+            with mock.patch("bus.request") as asked:
+                os.utime(root / "unsupported", (time.time() - 3590, time.time() - 3590))
+                self.assertIsNone(bus.enroll_agent_key(bus.connection(), alice))
+                asked.assert_not_called()
+            now = time.time()
+            os.utime(root / "unsupported", (now - 3600, now - 3600))
+            with mock.patch("bus.time.time", return_value=now):
+                self.assertIsNotNone(bus.enroll_agent_key(bus.connection(), alice))
+            self.assertFalse((root / "unsupported").exists())
+            self.assertIsNotNone(bus.agent_key(alice))
+
+    def test_a_key_that_cannot_be_made_is_an_error_that_says_so(self):
+        self.register("alice")
+        alice = self.record("alice")
+        with self.on("alice"):
+            root = bus.agent_key_dir(URL, alice["id"])
+            (root / "enrolled").unlink()
+            (root / "key").chmod(0o644)                 # no longer private: not used, and not replaced
+            with self.assertRaises(bus.BusError) as caught:
+                bus.enroll_agent_key(bus.connection(), alice)
+            self.assertIn("unsafe_key", str(caught.exception))
 
     def test_registering_again_keeps_the_key_and_each_agent_has_its_own(self):
         first = self.register("alice")["signing"]["key_id"]
@@ -239,6 +311,8 @@ class SendAndReceive(ClientFixture):
                          (None, "wrong_conversation"))
         self.assertEqual(self.receive("bob", {k: v for k, v in envelope.items() if k != "signed"}), (None, "unsigned"))
         self.assertEqual(self.receive("bob", {k: v for k, v in envelope.items() if k != "sender_key"}), (None, "unknown_key"))
+        self.assertEqual(self.receive("bob", dict(envelope, sender_key=dict(envelope["sender_key"], key_id="ak-" + "A" * 16))),
+                         (None, "unknown_key"))
         self.assertEqual(self.receive("bob", dict(envelope, signing="sometimes")), (None, "unknown_mode"))
         # Handed to another agent than the one it was signed for.
         self.register("bob", "other")
@@ -297,8 +371,102 @@ class SendAndReceive(ClientFixture):
     def test_an_old_message_is_refused_and_a_queued_one_is_not(self):
         self.send("alice", "bob", "--", "queued")
         _, (envelope,) = self.fetch("bob")
-        self.assertEqual(self.receive("bob", envelope, now=time.time() + 86400 + 400), (None, "stale"))
-        self.assertIsNone(self.receive("bob", envelope, now=time.time() + 86000)[1])
+        sent_at = envelope["signed"]["sent_at"]
+        # A day in the queue and the hub's five minutes, to the second.
+        self.assertEqual(self.receive("bob", envelope, now=sent_at + 86701), (None, "stale"))
+        self.assertEqual(self.receive("bob", envelope, now=sent_at - 301), (None, "from_the_future"))
+        self.assertIsNone(self.receive("bob", envelope, now=sent_at + 86700)[1])
+        with self.on("bob"):
+            db = bus._receipts()
+            try:
+                self.assertEqual(db.execute("SELECT agent,nonce,message,expires FROM seen_nonces").fetchall(),
+                                 [(envelope["sender"]["id"], envelope["signed"]["nonce"], envelope["id"], sent_at + 86700)])
+                self.assertEqual(db.execute("SELECT agent,public_key FROM key_pins").fetchall(),
+                                 [(envelope["sender"]["id"], envelope["sender_key"]["public_key"])])
+            finally:
+                db.close()
+
+    def test_what_this_device_keeps_about_a_message_and_for_how_long(self):
+        self.send("alice", "bob", "--", "kept")
+        record, (envelope,) = self.fetch("bob")
+        with self.on("bob"):
+            db = bus._receipts()
+            other = sqlite3.connect(bus.state_dir() / "receipts.sqlite")
+            try:
+                now = 2000000000
+                db.execute("INSERT INTO inbound VALUES (?,?,?,?,?,?)", (URL, "eight-days", "a", "b", None, now - 8 * 86400))
+                db.execute("INSERT INTO inbound VALUES (?,?,?,?,?,?)", (URL, "older", "a", "b", None, now - 8 * 86400 - 1))
+                db.execute("INSERT INTO seen_nonces VALUES (?,?,?,?,?)", (URL, "a", "live", "m", now))
+                db.execute("INSERT INTO seen_nonces VALUES (?,?,?,?,?)", (URL, "a", "expired", "m", now - 1))
+                db.commit()
+                plain = {k: v for k, v in envelope.items() if k not in ("signing", "signed", "sender_key")}
+                self.assertEqual(bus.inspect_inbound(db, record, plain, now), (None, None))       # a hub from before signing
+                # Committed: another connection sees it at once.
+                self.assertEqual({row[0] for row in other.execute("SELECT id FROM inbound")}, {"eight-days", envelope["id"]})
+                self.assertEqual(other.execute("SELECT sender,bus,conversation FROM inbound WHERE id=?", (envelope["id"],)).fetchone(),
+                                 (envelope["sender"]["id"], "general", envelope["conversation_id"]))
+                self.assertEqual({row[0] for row in other.execute("SELECT nonce FROM seen_nonces")}, {"live"})
+                # Envelopes that are not what a hub sends are not recorded and do not raise.
+                for strange in ({"id": "m1", "sender": "text", "bus": "general"}, {"id": 5, "sender": {"id": "a"}, "bus": "general"},
+                                {"id": "m2", "sender": {"id": "a"}}, {}):
+                    self.assertEqual(bus.inspect_inbound(db, record, strange, now), (None, None))
+                self.assertEqual(bus.inspect_inbound(db, record, {"id": "m3", "sender": {"id": "a"}, "bus": "general",
+                                                                  "conversation_id": 7}, now), (None, None))
+                self.assertEqual({row[0]: row[1] for row in other.execute("SELECT id,conversation FROM inbound WHERE id LIKE 'm%' AND length(id)=2")},
+                                 {"m3": None})
+            finally:
+                db.close()
+                other.close()
+
+    def test_an_exact_id_is_not_looked_up_and_a_default_bus_is_general(self):
+        bob, alice = self.record("bob"), self.record("alice")
+        with self.on("alice"):
+            conn = bus.connection()
+            before = self.calls.count("snapshot")
+            signed = bus.sign_outbound(conn, "send", {"sender": alice["id"], "target": bob["id"], "message": "x"})
+            self.assertEqual(self.calls.count("snapshot"), before)
+            self.assertEqual((signed["signed"]["bus"], signed["signed"]["recipient"]), ("general", bob["id"]))
+            elsewhere = bus.sign_outbound(conn, "send", {"sender": alice["id"], "target": bob["id"], "bus": "side", "message": "x"})
+            self.assertEqual(elsewhere["signed"]["bus"], "side")
+            self.assertEqual(bus.resolve_recipient(conn, "general", "bob"), bob["id"])
+            self.assertEqual(self.calls.count("snapshot"), before + 1)
+            with self.assertRaises(bus.BusError):
+                bus.resolve_recipient(conn, "no-such-bus", "bob")
+            # Nothing is kept for a send that carries no request id, or one that is not text.
+            bus.sign_outbound(conn, "send", {"sender": alice["id"], "target": bob["id"], "message": "x", "request_id": 5})
+            db = bus._receipts()
+            try:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM signed_requests").fetchone()[0], 0)
+            finally:
+                db.close()
+
+    def test_only_sends_and_replies_are_signed(self):
+        self.hub.handle(self.hub.admin_token, {"op": "signing_set", "bus": "general", "mode": "warn"})
+        with self.on("alice"), mock.patch("bus.sign_outbound", side_effect=lambda conn, op, payload: payload) as signer:
+            conn = bus.connection()
+            bus.signed_request(conn, "snapshot")
+            signer.assert_not_called()
+            alice, bob = self.record("alice"), self.record("bob")
+            bus.signed_request(conn, "send", sender=alice["id"], target=bob["id"], bus="general", message="x")
+            self.assertEqual(signer.call_args.args[1], "send")
+            with self.assertRaises(bus.BusError):
+                bus.signed_request(bus.connection(), "reply", sender=alice["id"], id="m_" + "0" * 32, message="x")
+            self.assertEqual(signer.call_args.args[1], "reply")
+
+    def test_a_retired_registration_and_a_failing_signer(self):
+        alice, bob = self.record("alice"), self.record("bob")
+        payload = {"sender": alice["id"], "target": bob["id"], "bus": "general", "message": "x"}
+        with self.on("alice"):
+            conn = bus.connection()
+            with mock.patch("bus_signing.sign_envelope", side_effect=signing.Refused("signer_failed")):
+                with self.assertRaises(bus.BusError) as caught:
+                    bus.sign_outbound(conn, "send", dict(payload))
+            self.assertEqual(str(caught.exception), "cannot sign this message (signer_failed)")
+            rows = bus.registrations()
+            for row in rows.values():
+                row["retired"] = True
+            bus.write_json(bus.state_dir() / "registrations.json", rows)
+            self.assertEqual(bus.sign_outbound(conn, "send", dict(payload)), payload)
 
     def test_a_retry_of_one_request_id_sends_the_same_signed_bytes(self):
         bob = self.record("bob")
@@ -318,10 +486,36 @@ class SendAndReceive(ClientFixture):
             del plain["request_id"]
             self.assertNotEqual(bus.sign_outbound(conn, "send", dict(plain))["signed"]["nonce"],
                                 bus.sign_outbound(conn, "send", dict(plain))["signed"]["nonce"])
-            # Past half the hub's window the stored signature is not reused.
-            with mock.patch("bus.time.time", return_value=time.time() + 200):
-                later = bus.sign_outbound(conn, "send", dict(request, message="once"))
-            self.assertNotEqual(later["signed"]["nonce"], changed["signed"]["nonce"])
+            # The same content with its fields in another order is the same request.
+            ordered = dict(request, request_id="r-3")
+            kept = bus.sign_outbound(conn, "send", dict(ordered))
+            self.assertEqual(bus.sign_outbound(conn, "send", dict(reversed(list(ordered.items())))), kept)
+            # A stored signature is reused for half the hub's window and no longer.
+            sent_at = kept["signed"]["sent_at"]
+            with mock.patch("bus.time.time", return_value=sent_at + 149.5):
+                self.assertEqual(bus.sign_outbound(conn, "send", dict(ordered)), kept)
+            with mock.patch("bus.time.time", return_value=sent_at + 150):
+                later = bus.sign_outbound(conn, "send", dict(ordered))
+            self.assertNotEqual(later["signed"]["nonce"], kept["signed"]["nonce"])
+            self.assertEqual(later["signed"]["sent_at"], sent_at + 150)
+            # Stored envelopes are dropped after a day, to the second.
+            db = bus._receipts()
+            try:
+                for name, age in (("day-old", 86400), ("older", 86401)):
+                    db.execute("INSERT INTO signed_requests VALUES (?,?,?,?,?,?,?)", (URL, alice["id"], "send", name, "d", "{}", 1000000 - age))
+                db.commit()
+                with mock.patch("bus.time.time", return_value=1000000):
+                    bus.sign_outbound(conn, "send", dict(request, request_id="r-4"))
+                kept_ids = {row[0] for row in db.execute("SELECT request_id FROM signed_requests")}
+            finally:
+                db.close()
+            self.assertIn("day-old", kept_ids)
+            self.assertNotIn("older", kept_ids)
+            # After a rotation the stored envelope is the old key's, and is not reused.
+            fresh = dict(request, request_id="r-5")
+            old = bus.sign_outbound(conn, "send", dict(fresh))
+            self.run_bus("key", "rotate")
+            self.assertNotEqual(bus.sign_outbound(conn, "send", dict(fresh))["signed"]["key_id"], old["signed"]["key_id"])
 
     def test_a_reply_to_a_message_this_device_never_received_is_left_unsigned(self):
         with self.on("bob"):
@@ -410,7 +604,7 @@ class Modes(ClientFixture):
                     "conversation_id": "hc_" + "0" * 32, "in_reply_to": None, "signing": "require"}
         text, refusal = self.receive("bob", envelope)
         self.assertIsNone(refusal)
-        self.assertIn("Signature: NONE. From a signed-in person", text)
+        self.assertIn("\nSignature: NONE. From a signed-in person through the hub's browser gateway, not from an agent.\n", text)
 
     def test_only_a_hub_owner_sets_a_bus_mode_from_the_command_line(self):
         self.register("alice")
@@ -439,6 +633,7 @@ class HubWithoutSigning(ClientFixture):
                 self.run_bus("send", "bob", "--", "two")
                 self.assertEqual(self.calls.count("key_enroll"), 1)
                 marker = bus.agent_key_dir(URL, self.record("alice")["id"]) / "unsupported"
+                self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
                 os.utime(marker, (time.time() - 3700, time.time() - 3700))
                 self.run_bus("send", "bob", "--", "three")
                 self.assertEqual(self.calls.count("key_enroll"), 2)
@@ -467,7 +662,10 @@ class RotationAndRevocation(ClientFixture):
         with self.on("alice"):
             old = bus.agent_key(self.record("alice"))[1]
             rotated = self.run_bus("key", "rotate")
-            self.assertEqual(rotated["replaced"], old)
+            self.assertEqual(rotated, {"ok": True, "agent": self.record("alice")["id"], "key_id": rotated["key_id"], "replaced": old})
+            root = bus.agent_key_dir(URL, self.record("alice")["id"])
+            self.assertEqual(sorted(path.name for path in root.iterdir()), ["enrolled", "key"])
+            self.assertEqual((root / "enrolled").read_text(), rotated["key_id"] + "\n")
             self.assertEqual(bus.agent_key(self.record("alice"))[1], rotated["key_id"])
             self.assertFalse((bus.agent_key_dir(URL, self.record("alice")["id"]) / "key.next").exists())
         text, refusal = self.exchange("after")
@@ -475,18 +673,41 @@ class RotationAndRevocation(ClientFixture):
         self.assertIn("key %s)." % rotated["key_id"], text)
         self.assertNotIn("first message seen", text)
 
+    def test_an_interrupted_rotation_is_finished_with_the_key_it_had_made(self):
+        alice = self.record("alice")
+        with self.on("alice"):
+            root = bus.agent_key_dir(URL, alice["id"])
+            signing.generate_key(root / "key.next")
+            waiting = signing.file_key_id(root / "key.next")
+            with mock.patch("bus_signing.sign_rotation", side_effect=signing.Refused("signer_failed")):
+                with self.assertRaises(bus.BusError) as caught:
+                    self.run_bus("key", "rotate")
+            self.assertIn("signer_failed", str(caught.exception))
+            self.assertEqual(signing.file_key_id(root / "key.next"), waiting)
+            self.assertEqual(self.run_bus("key", "rotate")["key_id"], waiting)
+            self.assertEqual(bus.agent_key(alice)[1], waiting)
+            self.assertLessEqual({path.name for path in bus.state_dir().glob("*.lock")},
+                                 {"agent-keys.lock", "client.lock", "registrations.lock"})
+
     def test_a_revoked_key_is_deleted_and_its_successor_is_not_believed_until_trusted(self):
         self.exchange("before")
         alice = self.record("alice")
         with self.on("alice"):
             root = bus.agent_key_dir(URL, alice["id"])
-            self.assertTrue(self.run_bus("key", "revoke")["revoked"])
-            self.assertFalse((root / "key").exists())
+            (root / "key.next").write_text("left by an interrupted rotation")
+            revoked = self.run_bus("key", "revoke")
+            self.assertEqual({k: v for k, v in revoked.items() if k != "note"},
+                             {"ok": True, "agent": alice["id"], "key_id": revoked["key_id"], "revoked": True})
+            self.assertTrue(revoked["note"].startswith("The key is withdrawn and deleted here."))
+            self.assertTrue(revoked["note"].endswith("until they trust it."))
+            self.assertEqual(list(root.iterdir()), [])
+            self.assertLessEqual({path.name for path in bus.state_dir().glob("*.lock")},
+                                 {"agent-keys.lock", "client.lock", "registrations.lock"})
             self.assertIsNone(bus.agent_key(alice))
         self.register("alice")
         self.assertEqual(self.exchange("after a reset"), (None, "key_mismatch"))
         with self.on("bob"):
-            self.assertEqual(self.run_bus("key", "trust", alice["id"])["pins_forgotten"], 1)
+            self.assertEqual(self.run_bus("key", "trust", alice["id"]), {"ok": True, "agent": alice["id"], "pins_forgotten": 1})
             with self.assertRaises(bus.BusError):
                 self.run_bus("key", "trust", "alice")
         text, refusal = self.exchange("after trust")

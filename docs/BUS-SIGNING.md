@@ -109,6 +109,8 @@ is a later option and would give agents of one user separate keys in fact.
   agent's device deletes the key. Registering again enrols a new key with
   no link to the old one; receivers that pinned the old key refuse the new
   one until an operator confirms it (`com8 bus key trust AGENT_ID`).
+  A device that lost a key file withdraws the key the hub still holds the
+  same way, and until then registers without being able to sign.
 
 A rotation statement is this object, signed as described below under the
 namespace `com8-bus-key-rotation-v1`:
@@ -199,6 +201,10 @@ statements (`key_rotations`) and the bus's mode (`signing`).
 1. The key must be one this device pinned for the sender, or be reached from
    the pinned key by rotation statements each signed by the key before it.
    With no pin, the first key is pinned. Anything else is `key_mismatch`.
+   A device keeps one pin per sender. Once the pin has moved to a new key,
+   a message under the old key is refused, even one signed before the
+   rotation: the hub delivers each sender's messages to an agent in order,
+   so this only arises between two agents of one device.
 2. The same checks as the hub, against the device's own knowledge: the
    recipient is the local agent the message was fetched for. Its window
    reaches back the lifetime of a queued message (24 hours and 300 seconds).
