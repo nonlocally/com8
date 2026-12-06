@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import os from "node:os";
 import path from "node:path";
 import { applyBusChoice, busOrigin, busSummary, inspectBus, invitationOrigin, readPrivateInvitation } from "../src/bus-setup.mjs";
+import { busWorkerServiceSpec, busWorkerServiceStatus, uninstallBusWorkerService } from "../src/lifecycle.mjs";
 
 const temp = mkdtempSync(path.join(os.tmpdir(), "com8-bus-setup-"));
 const state = path.join(temp, "state"), config = path.join(state, "bus/client.json");
@@ -117,6 +118,39 @@ try {
     const status = inspectBus({ env, run: () => { throw new Error("must not call"); } });
     assert.equal(status.configured, false);
     assert.deepEqual(readFileSync(config), before);
+  });
+  check("supervised bus worker service cleanup respects ownership on darwin and linux", () => {
+    const prevHome = process.env.HOME, prevXdg = process.env.XDG_CONFIG_HOME;
+    try {
+      process.env.HOME = temp;
+      process.env.XDG_CONFIG_HOME = path.join(temp, ".config");
+      for (const [plat, expectedLabel, content] of [
+        ["darwin", "com.communicate.bus-worker", "<plist><string>bus.py</string><string>__worker</string></plist>\n"],
+        ["linux", "com8-bus-worker.service", "[Service]\nExecStart=python3 lib/bus.py __worker --supervised\n"],
+      ]) {
+        const spec = busWorkerServiceSpec(plat);
+        assert.equal(spec.label, expectedLabel);
+        assert.equal(busWorkerServiceStatus(plat).installed, false);
+        mkdirSync(path.dirname(spec.path), { recursive: true });
+        // Non-COM8 file is never touched by uninstall
+        writeFileSync(spec.path, "user-owned-unit\n", { mode: 0o600 });
+        assert.equal(busWorkerServiceStatus(plat).owned, false);
+        assert.equal(uninstallBusWorkerService(false, { platform: plat, log: () => {}, run: () => { throw new Error("must not run"); } }), false);
+        assert.equal(existsSync(spec.path), true);
+        // Owned unit is reported, dry-run preserves it, live uninstall unloads and removes it
+        writeFileSync(spec.path, content, { mode: 0o600 });
+        assert.equal(busWorkerServiceStatus(plat).owned, true);
+        const cmds = [];
+        assert.equal(uninstallBusWorkerService(true, { platform: plat, log: () => {}, run: () => { throw new Error("must not run"); } }), true);
+        assert.equal(existsSync(spec.path), true);
+        assert.equal(uninstallBusWorkerService(false, { platform: plat, log: () => {}, run: (c, a) => cmds.push([c, ...a]) }), true);
+        assert.equal(existsSync(spec.path), false);
+        assert.ok(cmds.length > 0);
+      }
+    } finally {
+      process.env.HOME = prevHome;
+      if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg;
+    }
   });
 } finally { rmSync(temp, { recursive: true, force: true }); }
 console.log(`${count} bus setup privacy and nonstarting inspection checks passed`);

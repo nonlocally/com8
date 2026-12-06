@@ -135,7 +135,9 @@ Serve, Tailscale Funnel or an HTTPS reverse proxy; see
 [another person's device](#another-persons-device).
 
 `scripts/install-bus-hub.py` installs a tested release as the macOS LaunchAgent
-`com.communicate.bus-hub`, with automatic restart and private state. The private
+`com.communicate.bus-hub` or Linux systemd user unit `com8-bus-hub.service`
+(with `--platform darwin|linux` and `--dry-run` preview), with automatic restart
+and private state. The private
 settings JSON contains `BUS_GATEWAY_SHARED_SECRET`, `BUS_ADMIN_READERS`, and
 `BUS_READER_USERS`. The last setting maps internal reader identifiers to canonical
 account owners; it is deployment configuration, not a built-in list of users.
@@ -616,6 +618,53 @@ cancels messages still in the broker; a payload already fetched by a client or
 written to an agent's queue cannot be retracted. Remote input remains peer text
 and does not attest a sender's agent permission mode.
 
+### Verified sender provenance and untrusted field wrapping
+
+Every delivered bus message places a broker-attested provenance header **outside**
+the per-delivery 128-bit random boundary:
+
+- `Verified sender:` carries only broker-attested identity fields (`user`,
+  `device_id`, and `bus`). When `user` starts with `guest-`, the banner
+  explicitly labels the sender `UNVERIFIED EVENT GUEST (<user>)` with a warning.
+- `Peer labels (untrusted):` carries self-chosen `name` and `device` display
+  labels wrapped in per-delivery random nonces with control/bidi characters
+  escaped.
+- `bus list`, `bus agents`, and `bus receipt` similarly sanitize control
+  characters and wrap peer-authored `description` and `detail` strings (plus
+  `untrusted_name` / `untrusted_device` and broker-attested `provenance`
+  metadata) so remote text cannot spoof agent instructions or verified identity.
+
+### Auto-accept and permission-bypass registration guardrails
+
+When `com8 bus register` detects that the session is configured for automatic
+inbound acceptance (`crossSessionInbound: "accept"` in Claude settings, sidecar,
+or launch command — including COM8's own `com8 spawn --cli claude`, `com8 adopt`,
+and `com8 model run` workers) or permission bypass (`--dangerously-skip-permissions`,
+`--yolo`, `--dangerously-bypass-approvals-and-sandbox`,
+`--permission-mode bypassPermissions`, Codex `approval_policy = "never"` with
+`sandbox_mode = "danger-full-access"`, or `COM8_AUTO_ACCEPT=1`), it refuses to
+publish on:
+
+- `general`,
+- any bus joined via an event code or containing active event codes or `guest-`
+  participants, or
+- any non-`general` bus whose event status cannot be verified because `snapshot`
+  failed (fail closed).
+
+To publish an auto-accept or permission-bypass session safely, choose one of:
+
+1. Publish on a private non-event bus (`com8 bus register --bus my-private-bus`).
+2. Restrict local inbound delivery to specific broker-attested sender accounts
+   using `--allow-from <user_or_pattern>` (repeatable or comma-separated
+   case-sensitive glob patterns; MCP `bus_register` accepts `allow_from: [...]`).
+   A non-wildcard `--allow-from` pattern satisfies the guard without
+   `--allow-untrusted`. The worker checks `allow_from` against broker-attested
+   `sender.user` (never self-chosen `sender.name`) before local delivery,
+   acknowledging blocked messages as `failed` without revealing the allowlist.
+   Use `--clear-allow-from` to remove a saved allowlist on re-registration.
+3. Explicitly override the guard with `--allow-untrusted` (MCP `bus_register`
+   accepts `allow_untrusted: true`).
+
 Receipts distinguish:
 
 | Status | What is known |
@@ -665,8 +714,35 @@ to stop and replaced cooperatively. The broker and native local routes remain
 running. If the old worker cannot release its lock within 30 seconds, the
 command reports the failure instead of killing a PID or starting a competitor.
 
-Nothing supervises the worker: it is not restarted when it is killed or when
-the machine restarts. `bus status` therefore reports what the worker's lock
+By default the detached worker is not supervised by the OS: it is not restarted
+when it is killed or when the machine restarts. To install OS supervision so the
+outbound worker restarts automatically on crash or reboot, run:
+
+```sh
+com8 bus worker install            # installs & loads LaunchAgent / systemd user unit
+com8 bus worker install --dry-run  # preview unit contents and path without modifying the system
+com8 bus worker status             # inspect installed unit + live worker lock state
+com8 bus worker uninstall          # unload and remove the supervised unit
+```
+
+On macOS this manages LaunchAgent `com.communicate.bus-worker`
+(`KeepAlive: {SuccessfulExit: false}`, `RunAtLoad: true`); on Linux it manages
+systemd user unit `com8-bus-worker.service` (`Restart=on-failure`,
+`WantedBy=default.target`). Installing hands off cleanly by stopping any
+detached worker first, and the supervised worker passes `--supervised` so a lock
+collision exits non-zero for clean manager retry. `com8 uninstall` removes an
+owned bus worker service before stopping the worker, and `com8 doctor` reports
+it when installed.
+
+The client reuses persistent HTTP/HTTPS keep-alive connections per hub, runs
+dedicated per-hub poll worker threads with jittered exponential backoff
+(`0.5s` to `30s`) so one unreachable hub never stalls another, and automatically
+negotiates protocol `1.1` long-poll (`wait_ms=25000` with a 35-second read
+timeout and immediate backlog drain) when a hub advertises `X-Bus-Protocol: 1.1`
+or `capabilities.long_poll`/`capabilities.wait_ms`, while remaining strictly on
+the 2-second poll cadence for `v1.0` brokers.
+
+`bus status` reports what the worker's lock
 shows rather than the worker's own file. `worker_alive` says whether a worker
 is running now. A worker that is gone while its file says `starting` or
 `running` is reported with `worker.state` `dead` and the file's word in

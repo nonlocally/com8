@@ -18,10 +18,11 @@ a substitute agent or target another route silently.
 | `com8 seat ls` | Execution endpoints for the configured seat driver. |
 | `com8 seat ls --json` | Seats plus the configured tmux selector and observed server socket/PID. |
 | `com8 seat spawn --json -- 'bash --norc --noprofile'` | Start a seat and return its pane ID and server coordinates. |
-| `com8 bus register` | Exact current session on the configured broker. |
+| `com8 bus register [--bus NAME] [--allow-from PAT] [--allow-untrusted]` | Attach the exact current session on the configured broker, with optional local sender allowlist and auto-accept guardrail override. |
 | `com8 bus register-service` | Intentionally publish a configured application service; see [service adapters](SERVICE-ADAPTERS.md). |
-| `com8 bus agents --json` | Registered sessions on that broker. |
+| `com8 bus agents --json` | Registered sessions on that broker (peer-authored names, descriptions, and device labels are sanitized/wrapped as untrusted). |
 | `com8 bus send ID --bus NAME -- MESSAGE` | Bus delivery with membership checks. |
+| `com8 bus worker install\|uninstall\|status [--dry-run]` | Manage the supervised outbound bus worker (macOS `com.communicate.bus-worker` LaunchAgent or Linux `com8-bus-worker.service` systemd user unit). |
 | `com8 native agents` | Existing native socket/SSH routing table. |
 | `com8 native route NAME MESSAGE` | Native session route. |
 | `com8 profile preview --terminal --mesh` | Preview optional configuration. |
