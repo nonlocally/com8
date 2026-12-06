@@ -37,9 +37,9 @@ jobs:
         node: ['20', '22']
         # Retain both Node versions on Linux; the dashboard consumes Node 20.
         exclude: ${{ fromJSON(github.event_name == 'pull_request_target' && '[{"platform":"macOS","node":"20"}]' || '[]') }}
-    runs-on:
-      group: nonlocally-public-disposable
-      labels: [self-hosted, "${{ matrix.platform }}", ARM64, isolated, disposable]
+    # Public repository: standard GitHub-hosted runners, a fresh VM per job;
+    # scripts/disposable_runner.py admits them as github-hosted.
+    runs-on: ${{ matrix.platform == 'macOS' && 'macos-15' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 45
     steps:
       - name: Admit a fresh isolated guest before checking out job code
@@ -110,9 +110,7 @@ jobs:
   dashboard:
     needs: core
     if: github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on:
-      group: nonlocally-public-disposable
-      labels: [self-hosted, Linux, ARM64, isolated, disposable]
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
       - name: Admit a fresh isolated guest before checking out job code
@@ -147,9 +145,7 @@ jobs:
 
   systemd:
     if: github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on:
-      group: nonlocally-public-disposable
-      labels: [self-hosted, Linux, ARM64, isolated, disposable]
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
       - name: Admit a fresh isolated guest before checking out job code
@@ -187,9 +183,7 @@ jobs:
   homebrew:
     if: (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository) && (startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/release/com8-public' || (github.event_name == 'workflow_dispatch' && inputs.release_qualification))
     # Canonical install/uninstall requires a clean supported macOS guest.
-    runs-on:
-      group: nonlocally-public-disposable
-      labels: [self-hosted, macOS, ARM64, isolated, disposable]
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - name: Admit a fresh isolated guest before checking out job code
@@ -250,9 +244,7 @@ jobs:
     # code only; it never checks out the PR's head or dispatch's source_ref.
     if: always()
     needs: [core, dashboard, systemd, homebrew]
-    runs-on:
-      group: nonlocally-public-disposable
-      labels: [self-hosted, Linux, ARM64, isolated, disposable]
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
       - name: Admit a fresh isolated guest
