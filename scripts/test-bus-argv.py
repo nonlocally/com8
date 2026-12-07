@@ -27,7 +27,7 @@ SHAPES = r"""
 import { TOOLS } from %s;
 const values = { hub: "https://hub.example", target: "agent-1", bus: "fixture-bus", name: "fixture-name",
   session: "11111111-2222-3333-4444-555555555555", kind: "codex", description: "a description", from: "sender-1",
-  id: "m_fixture", open: true };
+  id: "m_fixture", open: true, allow_from: ["alice", "team-*"], allow_untrusted: true };
 const messages = JSON.parse(process.argv[1]);
 const out = [];
 for (const tool of TOOLS.filter((t) => t.name.startsWith("bus_"))) {
@@ -79,7 +79,8 @@ class BusArgvTest(unittest.TestCase):
                     self.assertEqual(parsed.message, [args["message"]])
                     self.assertEqual(parsed.sender, args.get("from", "self"))
                 for key, attr in (("target", "target"), ("id", "id"), ("bus", "bus"), ("name", "name"),
-                                  ("session", "session"), ("kind", "kind"), ("description", "description")):
+                                  ("session", "session"), ("kind", "kind"), ("description", "description"),
+                                  ("allow_from", "allow_from"), ("allow_untrusted", "allow_untrusted")):
                     if key in args and hasattr(parsed, attr):
                         self.assertEqual(getattr(parsed, attr), args[key], (key, parsed))
 

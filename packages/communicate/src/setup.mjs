@@ -11,6 +11,7 @@ import { isDeepStrictEqual } from "node:util";
 import { copyRuntimeDependencies, hasRuntimeDependencies } from "./runtime-deps.mjs";
 import { home, dataRoot, currentLink, ledgerPath, readJson, writeJson, hash, linkTarget, switchCurrent,
   withInstallLock, executable, stateRoot, daemonRequest, installService, uninstallService, unloadService, loadService, assertManagedPath, installLockStatus, serviceDomainReport, launchdPreflight, servicePathReport, servicePython,
+  busWorkerServiceStatus, uninstallBusWorkerService,
   resolveDevice, describeDevice, python } from "./lifecycle.mjs";
 import { communicateCli, kernelFile } from "./paths.mjs";
 import { activeRelease, launcherPackage, compareVersions, quote, readRegular, GUARD_SINCE, wantsHelp } from "./runtime-selection.mjs";
@@ -682,6 +683,7 @@ export async function runSetup(argv, { narratePlan = false, update = false, shel
         log("[dry-run] would stop the bus worker and any owned local broker; registrations and enrollment are kept");
       const saved = readJson(ledgerPath());
       if (!f.selective) await uninstallService(saved.service, true);
+      if (!f.selective) uninstallBusWorkerService(true, { log });
     } else {
       stabilize(true);
       const saved = readJson(ledgerPath());
@@ -731,6 +733,11 @@ export async function runSetup(argv, { narratePlan = false, update = false, shel
         delete saved.clients.antigravity; writeJson(ledgerPath(), saved);
       }
       if (!f.selective && await uninstallService(saved.service)) { delete saved.service; writeJson(ledgerPath(), saved); }
+      // Unload any supervised bus worker unit before stopping the worker so launchd/systemd does not relaunch it.
+      if (!f.selective) {
+        try { uninstallBusWorkerService(false, { log }); }
+        catch { log("warning: could not remove the supervised bus worker service; run com8 bus worker uninstall"); }
+      }
       // An uninstalled machine must not keep polling a hub or delivering messages.
       if (!f.selective) {
         try {
@@ -1158,6 +1165,8 @@ export async function runDoctor(argv = [], { shellPath } = {}) {
       if (bus.deviceId) found.push(["bus device ID", bus.deviceId]);
       if (bus.configured) found.push(["bus worker", !ask.online ? "not inspected offline; doctor never starts it"
         : bus.workerRecent ? "recent heartbeat (not proof of model activity)" : "no recent heartbeat; registration starts its worker; doctor never starts it"]);
+      const workerSvc = busWorkerServiceStatus();
+      if (workerSvc.installed) found.push(["bus worker service", workerSvc.owned ? `${workerSvc.label} at ${workerSvc.path}` : `non-COM8 file at ${workerSvc.path}`]);
       return found;
     });
     await check("installation lock", () => {

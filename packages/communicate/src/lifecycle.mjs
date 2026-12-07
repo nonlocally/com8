@@ -854,3 +854,64 @@ export async function uninstallService(record, dry = false) {
   console.log(original ? `restored original service ${record.path}${original.active ? " and reloaded it" : " (previously inactive)"}` : `removed owned service ${record.path}`);
   return true;
 }
+
+export const BUS_WORKER_LAUNCHD_LABEL = "com.communicate.bus-worker";
+export const BUS_WORKER_SYSTEMD_UNIT = "com8-bus-worker.service";
+
+export function busWorkerServiceSpec(platform = process.platform) {
+  if (platform === "darwin") {
+    return { platform, label: BUS_WORKER_LAUNCHD_LABEL,
+      path: path.join(home(), "Library/LaunchAgents", BUS_WORKER_LAUNCHD_LABEL + ".plist") };
+  }
+  if (platform === "linux") {
+    return { platform, label: BUS_WORKER_SYSTEMD_UNIT,
+      path: path.join(process.env.XDG_CONFIG_HOME || path.join(home(), ".config"), "systemd/user", BUS_WORKER_SYSTEMD_UNIT) };
+  }
+  return null;
+}
+
+function isOwnedBusWorkerUnit(filePath) {
+  try {
+    const text = fs.readFileSync(filePath, "utf8");
+    return text.includes("bus.py") && text.includes("__worker");
+  } catch { return false; }
+}
+
+// Read-only report for com8 doctor; never mutates state or throws.
+export function busWorkerServiceStatus(platform = process.platform) {
+  const spec = busWorkerServiceSpec(platform);
+  if (!spec) return { installed: false, owned: false, label: null, path: null };
+  try {
+    const installed = fs.existsSync(spec.path);
+    const owned = installed && isOwnedBusWorkerUnit(spec.path);
+    return { installed, owned, label: spec.label, path: spec.path };
+  } catch { return { installed: false, owned: false, label: spec.label, path: spec.path }; }
+}
+
+// Unload and remove an owned supervised bus worker unit during com8 uninstall.
+// Leaves non-COM8 units untouched and does not fail if no unit was installed.
+export function uninstallBusWorkerService(dry = false, options = {}) {
+  const platform = options.platform ?? process.platform;
+  const log = options.log ?? console.log;
+  const run = options.run ?? ((cmd, args) => serviceRun(cmd, args, true));
+  const spec = busWorkerServiceSpec(platform);
+  if (!spec || !fs.existsSync(spec.path)) return false;
+  assertManagedPath(spec.path);
+  if (!isOwnedBusWorkerUnit(spec.path)) {
+    log(`kept non-COM8 service unit: ${spec.path}`);
+    return false;
+  }
+  if (dry) {
+    log(`[dry-run] would unload and remove owned bus worker service ${spec.label} at ${spec.path}`);
+    return true;
+  }
+  if (platform === "darwin") {
+    for (const domain of LAUNCHD_DOMAINS) run("launchctl", ["bootout", launchdTarget(domain, spec.label)]);
+  } else if (platform === "linux") {
+    run("systemctl", ["--user", "disable", "--now", spec.label]);
+  }
+  fs.rmSync(spec.path, { force: true });
+  if (platform === "linux") run("systemctl", ["--user", "daemon-reload"]);
+  log(`removed owned bus worker service ${spec.path}`);
+  return true;
+}
