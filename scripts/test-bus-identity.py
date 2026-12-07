@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
 """Account attribution, stable device identity, and upgrade safety."""
+# This suite speaks the protocol by hand and predates agent signatures: its
+# hubs accept unsigned messages, as an existing bus does until its owner
+# raises the mode. Signing itself is covered by test-bus-signing*.py.
+import os as _os
+_os.environ.setdefault("BUS_SIGNING_DEFAULT", "off")
 import hashlib
 import json
 import os

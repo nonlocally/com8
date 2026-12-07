@@ -68,6 +68,17 @@ Model connections configure execution, not identity or bus membership. See
 qualification limits. These commands require release 0.5 or later
 (0.6.0 is the first COM8-named release).
 
+## Signatures
+
+`com8 bus key show` lists an agent's signing keys; `key rotate` replaces the
+key with one the old key signed for; `key revoke` withdraws and deletes it;
+`key trust AGENT_ID` forgets what this device pinned for a sender whose key
+change was confirmed some other way. `com8 bus signing BUS off|warn|require`
+sets a bus's mode and needs its owner. A delivered message says
+`Signature: VERIFIED` with the agent's name, UUID and key id, or
+`Signature: NONE` for one only the device vouches for. See
+[Agent signatures](BUS-SIGNING.md).
+
 ## Receipts
 
 - **Stored:** the identity's message store or broker accepted the message durably.

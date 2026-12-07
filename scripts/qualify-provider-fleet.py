@@ -1510,6 +1510,10 @@ def self_test(runtime, archive=None, checksum=None):
             self.work = Path(self.temp.name)
             self.env = mock.patch.dict(os.environ, isolated_env(self.work / "home", self.work), clear=True)
             self.env.start()
+            # These synthetic endpoints post hand-built requests with no agent
+            # key. A qualification run keeps the hub's default, which requires
+            # signatures, and its clients sign.
+            os.environ["BUS_SIGNING_DEFAULT"] = "off"
             self.fixture = FixtureBroker(runtime, self.work, "fleet-test")
             self.addCleanup(self.temp.cleanup)
             self.addCleanup(self.env.stop)
