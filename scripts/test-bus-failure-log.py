@@ -25,7 +25,7 @@ SECRETS = [
     "commbus1.eyJ1cmwiOiJodHRwczovL2h1Yi5leGFtcGxlIiwiaW52aXRlIjoic2VjcmV0In0",
     "fixture-only-device-credential-0123456789abcdef0123456789",
     "Bearer abcdefabcdefabcdefabcdefabcdefabcdef",
-    "laptop-7.tail1234.ts.net", "hub.example.org", "100.101.102.103", "10.0.0.7", "fe80::1",
+    "laptop-7.tail1234.ts.net", "hub.example.org", "198.51.100.23", "10.0.0.7", "fe80::1",
     "https://hub.example.org/v1", '{"connections": {}}', "p_principal_id_value", "a_agent_id_value",
 ]
 
@@ -41,13 +41,13 @@ class Redaction(unittest.TestCase):
         event["device"] = "p_principal_id_value"
         event["agent"] = "a_agent_id_value"
         event["token"] = SECRETS[1]
-        event["error"] = "hub unreachable: connect to 100.101.102.103 (laptop-7.tail1234.ts.net) failed"
+        event["error"] = "hub unreachable: connect to 198.51.100.23 (laptop-7.tail1234.ts.net) failed"
         return event
 
     def test_no_secret_hostname_ip_or_id_survives(self):
         clean = redact(self.hostile())
         text = json.dumps(clean)
-        for value in SECRETS + ["tail1234", "ts.net", "100.101", "Bearer", "commbus1", "error", "token"]:
+        for value in SECRETS + ["tail1234", "ts.net", "198.51.100", "Bearer", "commbus1", "error", "token"]:
             self.assertNotIn(value, text)
         self.assertEqual(clean["reasons"], ["hub_unreachable"])
         self.assertTrue(clean["device"].startswith("h_") and len(clean["device"]) == 18)
