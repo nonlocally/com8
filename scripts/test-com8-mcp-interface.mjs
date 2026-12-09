@@ -13,6 +13,7 @@ const entry = process.env.COM8_MCP_TEST_ENTRY || path.join(root, "packages/commu
 const cli = process.env.COM8_TEST_CLI || path.join(root, "bin/communicate");
 const temp = realpathSync(mkdtempSync(path.join(os.tmpdir(), "com8-mcp-core-")));
 const env = { ...process.env, HOME: temp, COMM_STATE: path.join(temp, "state"),
+  COMM_BUS_PORT: "0",
   COMMUNICATE_DATA: path.join(temp, "data"), COM8_SOCK_DIR: path.join(temp, "sockets"),
   COM8_SESSIONS_DIR: path.join(temp, "sessions"), COM8_SELF: "fixture", COM8_TICK: "1",
   COM8_MODEL_CONFIG: path.join(temp, "models") };
@@ -80,7 +81,12 @@ try {
   child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
   const tools = (await rpc("tools/list", {})).result.tools;
   const names = tools.map((tool) => tool.name);
-  for (const name of ["bus_dashboard", "bus_reply", "route", "com8_claim", "com8_seat_bind", "com8_model_list", "com8_model_doctor"]) assert(names.includes(name));
+  for (const name of ["bus_dashboard", "bus_reply", "bus_inbox", "bus_ack", "bus_wait", "bus_retire", "route", "com8_claim", "com8_seat_bind", "com8_model_list", "com8_model_doctor"]) assert(names.includes(name));
+  const busRegKind = tools.find((tool) => tool.name === "bus_register").inputSchema.properties.kind;
+  assert(busRegKind.enum.includes("mailbox") && busRegKind.enum.includes("antigravity"),
+    "bus_register supports mailbox and antigravity kinds");
+  const busWaitInput = tools.find((tool) => tool.name === "bus_wait").inputSchema.properties;
+  assert(busWaitInput.timeout.maximum >= 86400, "bus_wait may wait up to a day");
   assert(tools.find((tool) => tool.name === "com8_spawn").inputSchema.properties.model_connection);
   const waitInput = tools.find((tool) => tool.name === "com8_wait").inputSchema.properties;
   assert.equal(waitInput.unread?.type, "boolean", "com8_wait offers the pull of unread mail");
@@ -294,6 +300,33 @@ try {
     assert.match(plain.content[0].text, /predates the pull/);
     assert.match(plain.content[0].text, /restart it/);
     assert(!plain.content[0].text.includes("arrived during a plain wait"), "mail from a plain wait is passed on");
+
+    // Bus mailbox wait cancellation through MCP never loses unread mail (at-least-once --ack-on-stdin).
+    const mboxA = JSON.parse(await call("bus_register", { kind: "antigravity", name: "mcp-mbox-a", bus: "general", hub: "local" }));
+    const mboxB = JSON.parse(await call("bus_register", { kind: "mailbox", name: "mcp-mbox-b", bus: "general", hub: "local" }));
+    assert.equal(mboxA.kind, "mailbox");
+    assert.equal(mboxB.kind, "mailbox");
+    const busHub = mboxA.hub;
+    const cancelledBusWait = main.begin("tools/call", { name: "bus_wait", arguments: { target: "mcp-mbox-b", hub: busHub, timeout: 120 } });
+    await pause(800);
+    main.forget(cancelledBusWait.id);
+    main.notify("notifications/cancelled", { requestId: cancelledBusWait.id, reason: "client cancelled bus_wait" });
+    await pause(500);
+    const busSent = JSON.parse(await call("bus_send", { target: mboxB.id, from: "mcp-mbox-a", bus: "general", hub: busHub, message: "after cancelled bus_wait" }));
+    // Non-consuming bus_wait with no_ack: true must leave mail unread for a real pull.
+    const peekedWait = JSON.parse(await call("bus_wait", { target: "mcp-mbox-b", hub: busHub, timeout: 15, no_ack: true }));
+    assert.equal(peekedWait.messages.length, 1);
+    assert.equal(peekedWait.messages[0].message, "after cancelled bus_wait");
+    const stillUnread = JSON.parse(await call("bus_inbox", { target: "mcp-mbox-b", hub: busHub }));
+    assert.equal(stillUnread.unread_count, 1, "no_ack bus_wait must not advance cursor");
+    // Real consuming bus_wait hands over the mail and advances cursor via --ack-on-stdin.
+    const consumedWait = JSON.parse(await call("bus_wait", { target: "mcp-mbox-b", hub: busHub, timeout: 15 }));
+    assert.equal(consumedWait.messages.length, 1);
+    assert.equal(consumedWait.messages[0].msg_id, busSent.id);
+    assert.equal(JSON.parse(await call("bus_inbox", { target: "mcp-mbox-b", hub: busHub })).unread_count, 0);
+    await call("bus_retire", { target: "mcp-mbox-a", hub: busHub });
+    await call("bus_retire", { target: "mcp-mbox-b", hub: busHub });
+    spawnSync(cli, ["bus", "stop"], { env, encoding: "utf8", timeout: 15000 });
   } finally {
     staleDaemon.close();
     for (const server of [other, left, stale]) {

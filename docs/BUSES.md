@@ -22,9 +22,60 @@ com8 bus register
 com8 bus dashboard --open
 ```
 
-Registration attaches the current exact Claude or Codex session. It does not
-create a replacement session. A named bus requires explicit membership; use
+Registration attaches the current exact Claude or Codex session, or registers a
+first-class local **mailbox** adapter (`--kind mailbox`, or `--kind antigravity`
+alias) for clients without a native push socket such as Antigravity (`agy`) or
+headless sessions. Mailbox registration requires an explicit `--name` or
+`--session` so sessions never collide, and never creates a replacement Claude or
+Codex process. A named bus requires explicit membership; use
 `com8 bus register --bus photonics` only when that is the intended destination.
+
+### First-class Antigravity and headless bus mailboxes
+
+Clients without a Claude messaging socket or Codex thread ID register with
+`--kind mailbox` (or `--kind antigravity`, normalized to `mailbox`):
+
+```sh
+com8 bus register --kind mailbox --name gemini-review --bus photonics
+com8 bus inbox gemini-review
+com8 bus wait gemini-review --timeout 300 --json
+com8 bus ack gemini-review --through 3
+com8 bus reply m_... --from gemini-review -- "Reviewed and approved."
+com8 bus send a_peer --bus photonics --from gemini-review -- "Ready for next batch"
+com8 bus retire gemini-review
+```
+
+The outbound bus worker reports `mailbox` adapters as `queueable` (heartbeating
+so they stay reachable until retired via `com8 bus retire`), enforces
+`--allow-from` sender allowlists before writing anything to disk, and writes
+arriving envelopes atomically and idempotently (deduplicated by `msg_id`) to the
+canonical shared local mailbox store under `<state_dir>/mailboxes/` (mode
+`0700`, symlink components refused, all files mode `0600`, interoperable with
+`nl-bus` 0.9.0):
+
+- `mailboxes/<hub_hash>/<agent_id>/inbox.jsonl` — compact JSONL with monotonic
+  local `seq`, `msg_id`, broker-attested `verified_user` / `verified_device_id`
+  / `is_event_guest`, and full `sender` + `message`.
+- `mailboxes/<hub_hash>/<agent_id>/cursor.json` — monotonic `acked_seq`.
+- `mailboxes/<hub_hash>/<agent_id>/meta.json` — per-agent head/acked/unread
+  counts and up to 8 unread sender labels.
+- `mailboxes/<hub_hash>/<agent_id>/mailbox.lock` and `wait.lock` — exclusive
+  `flock` locks (`wait.lock` enforces one active waiter at a time unless
+  `--takeover` replaces it).
+- `mailboxes/summary.json` (guarded by `mailboxes/summary.lock`) — atomic
+  fast-path aggregate unread summary across all local bus mailboxes (preserving
+  other tools' entries such as `nl-bus`, and removing retired agents cleanly).
+
+`com8 bus inbox`, `com8 bus ack`, and `com8 bus wait` perform zero network
+calls: the supervised `com8 bus worker` maintains hub connectivity. `com8 bus
+wait --ack-on-stdin` uses the same 8-second `ok` handshake as `com8 wait
+--unread --ack-on-stdin`, and the MCP `bus_wait` tool (configured with
+`"background": "always"` in Antigravity's `mcp_config.json`, alongside
+`bus_status`, `bus_agents`, `bus_register`, `bus_inbox`, `bus_ack`, `bus_send`,
+`bus_reply`, `bus_leave`, and `bus_retire`) delivers unread mail at-least-once
+without losing mail on cancellation. Text output from `com8 bus inbox` and
+`com8 bus wait` frames peer bodies safely using `com8_text.shown` and a
+broker-attested provenance banner.
 
 For a self-hosted or existing remote hub, the owner creates a scoped invitation
 for the intended account and bus, and gives it privately to the joining user.

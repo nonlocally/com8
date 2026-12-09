@@ -80,7 +80,8 @@ const assert = (ok, message) => { if (!ok) throw new Error(message); };
 const EXPECT = ["agents_list", "whereis", "route", "send", "codex_queue", "codex_ask", "status", "ask", "card_set",
   "bus_register", "bus_list", "bus_agents", "bus_leave", "bus_send", "bus_receipt", "bus_status", "bus_dashboard", "bus_create", "bus_device", "bus_reply",
   "com8_status", "com8_start", "com8_agents", "com8_claim", "com8_release", "com8_send", "com8_ask", "com8_reply", "com8_inbox", "com8_wait",
-  "com8_spawn", "com8_restart", "com8_seats", "com8_seat_spawn", "com8_seat_send", "com8_seat_read", "com8_seat_state", "com8_seat_bind", "com8_seat_interrupt", "com8_seat_kill", "com8_model_list", "com8_model_doctor"];
+  "com8_spawn", "com8_restart", "com8_seats", "com8_seat_spawn", "com8_seat_send", "com8_seat_read", "com8_seat_state", "com8_seat_bind", "com8_seat_interrupt", "com8_seat_kill", "com8_model_list", "com8_model_doctor",
+  "bus_inbox", "bus_ack", "bus_wait", "bus_retire"];
 let failed = false;
 try {
   const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "smoke", version: "0" } });
@@ -189,8 +190,25 @@ try {
   await call("bus_leave", { target: recipient.id, bus: "photonics", hub });
   const after = await jsonCall("bus_agents", { bus: "photonics" });
   assert(!JSON.stringify(after).includes(recipient.id), "leave did not remove membership");
+  // First-class bus mailbox adapter (Antigravity / headless): register, deliver, peek, wait, reply, ack, retire.
+  const mbox = await jsonCall("bus_register", { bus: "photonics", kind: "antigravity", name: "agy-smoke", description: "Antigravity mailbox smoke", hub });
+  assert(mbox.id && mbox.kind === "mailbox" && mbox.status === "queueable", "antigravity alias did not normalize to mailbox");
+  const toMbox = await jsonCall("bus_send", { target: mbox.id, from: sender.id, bus: "photonics", message: "hello mailbox", hub });
+  const waited = await jsonCall("bus_wait", { target: mbox.id, hub, timeout: 15 });
+  assert(waited.ok === true && waited.messages.length === 1 && waited.messages[0].message === "hello mailbox",
+    `bus_wait did not deliver mailbox message: ${JSON.stringify(waited)}`);
+  const peekAfterWait = await jsonCall("bus_inbox", { target: mbox.id, hub });
+  assert(peekAfterWait.unread_count === 0 && peekAfterWait.messages.length === 0, "bus_wait did not ack after delivery");
+  const peekAll = await jsonCall("bus_inbox", { target: mbox.id, hub, all: true });
+  assert(peekAll.messages.length === 1 && peekAll.messages[0].msg_id === toMbox.id, "bus_inbox --all missing delivered mail");
+  const mboxReply = await jsonCall("bus_reply", { id: toMbox.id, from: "agy-smoke", message: "mailbox acked", hub });
+  assert(mboxReply.ok === true, "bus_reply from mailbox name failed");
+  const ackRes = await jsonCall("bus_ack", { target: "agy-smoke", hub, all: true });
+  assert(ackRes.ok === true && ackRes.unread_count === 0, "bus_ack failed");
+  const retired = await jsonCall("bus_retire", { target: "agy-smoke", hub });
+  assert(retired.ok === true && retired.retired === true, "bus_retire failed");
   await call("bus_status");
-  console.log(`PASS: mcp-smoke — ${EXPECT.length} tools, current-session registration, scope, literal send/queue, receipt, dashboard, leave`);
+  console.log(`PASS: mcp-smoke — ${EXPECT.length} tools, current-session registration, scope, literal send/queue, mailbox wait/ack/retire, receipt, dashboard, leave`);
 } catch (e) {
   failed = true; console.error("FAIL: " + e.message);
 } finally {
