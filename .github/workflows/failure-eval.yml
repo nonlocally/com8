@@ -1,0 +1,62 @@
+name: COM8 failure eval
+# Daily: evaluate redacted failure events (issue #87) and keep one rolling issue labelled
+# `failure-eval`, with one comment per day. Without the export secret (forks, or before it
+# is configured) it runs on the synthetic fixture as a dry run and only writes the job summary.
+on:
+  schedule:
+    - cron: "17 11 * * *"   # daily, 11:17 UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report only; do not touch the rolling issue
+        type: boolean
+        default: true
+      days:
+        description: Window in days
+        type: string
+        default: "7"
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: failure-eval
+  cancel-in-progress: false
+
+jobs:
+  eval:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Self-test
+        run: python3 scripts/test-bus-failure-eval.py
+      - name: Evaluate and report
+        env:
+          # Hub origin (repository variable) and an administrator token (secret) for `failure_export`.
+          # Both are empty in forks, so the job falls back to the fixture and never posts.
+          COM8_FAILURE_HUB_URL: ${{ vars.COM8_FAILURE_HUB_URL }}
+          COM8_FAILURE_EXPORT_TOKEN: ${{ secrets.COM8_FAILURE_EXPORT_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          DAYS: ${{ inputs.days || '7' }}
+          CANONICAL: ${{ github.repository == 'nonlocally/com8' }}
+        run: |
+          set -euo pipefail
+          args=(--days "$DAYS" --summary-file "$GITHUB_STEP_SUMMARY")
+          if [ -n "$COM8_FAILURE_HUB_URL" ] && [ -n "$COM8_FAILURE_EXPORT_TOKEN" ]; then
+            args+=(--hub "$COM8_FAILURE_HUB_URL" --source-label "hub export")
+            if [ "$DRY_RUN" != "true" ] && [ "$CANONICAL" = "true" ]; then
+              args+=(--post)
+            fi
+          else
+            echo "No hub export configured: dry run on the synthetic fixture." >> "$GITHUB_STEP_SUMMARY"
+            args+=(scripts/fixtures/failure-eval/events.jsonl --now 1796774400 --source-label "synthetic fixture")
+          fi
+          python3 scripts/bus-failure-eval.py "${args[@]}" > /dev/null
