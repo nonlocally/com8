@@ -2674,7 +2674,6 @@ def mailbox_wait(args):
     if info.get("retired") or _mailbox_is_retired(hub, agent_id, mdir=mdir_existing):
         raise BusError("mailbox %s is retired; re-register before waiting" % agent_id, "retired")
     mdir = mailbox_dir(hub, agent_id, create=True)
-    wait_fd = _acquire_wait_lock(mdir, hub, agent_id, takeover=takeover)
     stopped = False
     is_main = threading.current_thread() is threading.main_thread()
     prev_term = None
@@ -2689,7 +2688,9 @@ def mailbox_wait(args):
         prev_int = signal.getsignal(signal.SIGINT)
         signal.signal(signal.SIGTERM, _on_stop)
         signal.signal(signal.SIGINT, _on_stop)
+    wait_fd = None
     try:
+        wait_fd = _acquire_wait_lock(mdir, hub, agent_id, takeover=takeover)
         deadline = time.monotonic() + float(timeout)
         last_stamp = None
         batch = None
@@ -2822,11 +2823,12 @@ def mailbox_wait(args):
         if is_main:
             signal.signal(signal.SIGTERM, prev_term)
             signal.signal(signal.SIGINT, prev_int)
-        try:
-            fcntl.flock(wait_fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(wait_fd)
+        if wait_fd is not None:
+            try:
+                fcntl.flock(wait_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(wait_fd)
 
 
 def worker_process_metadata(root):

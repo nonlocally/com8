@@ -578,11 +578,14 @@ class MailboxAdapterTest(unittest.TestCase):
         wlock = bus.mailbox_dir(hub, aid) / "wait.lock"
         proc4 = self._spawn_bus_cli(["wait", "agy-ackstdin", "--hub", hub, "--timeout", "30", "--ack-on-stdin", "--json"])
         try:
-            deadline = time.monotonic() + 3.0
+            deadline = time.monotonic() + 10.0
+            locked = False
             while time.monotonic() < deadline:
                 if wlock.exists() and str(proc4.pid) in wlock.read_text():
+                    locked = True
                     break
                 time.sleep(0.02)
+            self.assertTrue(locked, "waiter did not record its pid in wait.lock before SIGTERM")
             proc4.terminate()
             proc4.wait(timeout=5)
         finally:
