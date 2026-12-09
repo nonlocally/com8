@@ -829,6 +829,23 @@ read `health` and `reasons` before deciding that anything is broken.
 `degraded` means the condition can heal by itself, so trying again later is
 reasonable; `failed` needs a person or a new enrolment. The file's contents are
 never shown. Existing fields keep their meaning.
+
+### Waiting out a restore or a short outage
+
+A caller that checks once reads a restore in progress as a lost seat. With `--no-start`:
+
+```
+com8 bus status --no-start --json --wait 600 --interval 2 --max-interval 30 --exit-code
+```
+
+`--wait SECONDS` repeats the check until `health` is `ok` or the budget is spent,
+sleeping a jittered exponential delay between attempts (uniform between 0 and
+`min(max-interval, interval * 2^attempt)`, never beyond the budget). It stops at once on
+`hub_rejected`, since asking again will not change the hub's answer. The result is the
+last observation plus `attempts`, `waited_seconds` and `history` (health and reasons per
+attempt). `--exit-code` exits 0 for `ok`, 3 for `degraded`, 4 for `failed`, and still
+prints the JSON. Without `--wait` there is exactly one observation, as before. Both
+flags apply only with `--no-start`.
 `bus list` and `bus agents` start the worker again when it is gone, this device
 has an active registration on a connected hub, and no `bus stop` was asked for;
 a line on stderr says so and gives the last heartbeat. A stop made in the same
