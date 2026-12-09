@@ -72,10 +72,14 @@ wait --ack-on-stdin` uses the same 8-second `ok` handshake as `com8 wait
 --unread --ack-on-stdin`, and the MCP `bus_wait` tool (configured with
 `"background": "always"` in Antigravity's `mcp_config.json`, alongside
 `bus_status`, `bus_agents`, `bus_register`, `bus_inbox`, `bus_ack`, `bus_send`,
-`bus_reply`, `bus_leave`, and `bus_retire`) delivers unread mail at-least-once
-without losing mail on cancellation. Text output from `com8 bus inbox` and
-`com8 bus wait` frames peer bodies safely using `com8_text.shown` and a
-broker-attested provenance banner.
+`bus_reply`, `bus_leave`, and `bus_retire`) restricts acking waits, `bus_ack`,
+and `takeover: true` to mailboxes registered in that MCP session and requires
+explicit `through` or `all: true` on `bus_ack`. Because a late cancel right
+after stdout reaches the MCP server can still acknowledge that batch, check
+`bus_inbox` once after a cancelled wait or use strict two-phase ack
+(`no_ack: true` followed by `bus_ack` with `through`). Text output from
+`com8 bus inbox` and `com8 bus wait` frames peer bodies safely using
+`com8_text.shown` and a broker-attested provenance banner.
 
 For a self-hosted or existing remote hub, the owner creates a scoped invitation
 for the intended account and bus, and gives it privately to the joining user.

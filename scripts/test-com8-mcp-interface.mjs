@@ -319,6 +319,44 @@ try {
     assert.equal(peekedWait.messages[0].message, "after cancelled bus_wait");
     const stillUnread = JSON.parse(await call("bus_inbox", { target: "mcp-mbox-b", hub: busHub }));
     assert.equal(stillUnread.unread_count, 1, "no_ack bus_wait must not advance cursor");
+    // B1 ownership guard: a second MCP server that did NOT register mcp-mbox-b cannot ack/takeover/consume it,
+    // while read-only bus_inbox and bus_wait(no_ack: true) remain allowed.
+    const busGuard = open();
+    try {
+      await busGuard.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "bus-guard", version: "1" } });
+      busGuard.notify("notifications/initialized");
+      for (const [tool, args] of [
+        ["bus_wait", { target: "mcp-mbox-b", hub: busHub, timeout: 5 }],
+        ["bus_wait", { target: "mcp-mbox-b", hub: busHub, timeout: 5, no_ack: true, takeover: true }],
+        ["bus_wait", { hub: busHub, timeout: 5 }],
+        ["bus_ack", { target: "mcp-mbox-b", hub: busHub, all: true }],
+      ]) {
+        const denied = (await busGuard.rpc("tools/call", { name: tool, arguments: args })).result;
+        assert(denied.isError && /bus_register/.test(denied.content[0].text), `${tool} must enforce claimedBus: ${denied.content[0].text}`);
+      }
+      assert.equal(JSON.parse(await call("bus_inbox", { target: "mcp-mbox-b", hub: busHub }, { server: busGuard })).unread_count, 1);
+      assert.equal(JSON.parse(await call("bus_wait", { target: "mcp-mbox-b", hub: busHub, timeout: 5, no_ack: true }, { server: busGuard })).messages.length, 1);
+    } finally {
+      busGuard.child.stdin.end();
+      busGuard.child.kill();
+      for (const { timer } of busGuard.pending.values()) clearTimeout(timer);
+    }
+    // Should-Fix #4: bus_ack requires explicit through or all: true (empty ack refused).
+    const emptyAck = (await rpc("tools/call", { name: "bus_ack", arguments: { target: "mcp-mbox-b", hub: busHub } })).result;
+    assert(emptyAck.isError && /through|all/.test(emptyAck.content[0].text), `empty bus_ack must be refused: ${emptyAck.content[0].text}`);
+    // Should-Fix #3: option-like positional targets rejected; option-like --flag=value args work literally.
+    for (const [tool, args] of [
+      ["bus_inbox", { target: "--all", hub: busHub }],
+      ["bus_wait", { target: "--takeover", hub: busHub, no_ack: true }],
+      ["bus_ack", { target: "--all", hub: busHub, all: true }],
+      ["bus_send", { target: "--bus", hub: busHub, message: "nope" }],
+    ]) {
+      const rejected = await rpc("tools/call", { name: tool, arguments: args });
+      assert(rejected.error || rejected.result?.isError, `${tool} must reject option-like target ${args.target}`);
+    }
+    const dashName = JSON.parse(await call("bus_register", { kind: "mailbox", name: "-dashbox", description: "--help", bus: "general", hub: busHub }));
+    assert.equal(dashName.name, "-dashbox");
+    await call("bus_retire", { target: dashName.id, hub: busHub });
     // Real consuming bus_wait hands over the mail and advances cursor via --ack-on-stdin.
     const consumedWait = JSON.parse(await call("bus_wait", { target: "mcp-mbox-b", hub: busHub, timeout: 15 }));
     assert.equal(consumedWait.messages.length, 1);

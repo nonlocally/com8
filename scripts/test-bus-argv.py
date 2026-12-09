@@ -110,6 +110,12 @@ class BusArgvTest(unittest.TestCase):
             self.assertEqual(after.hub, "https://hub.example")
             self.assertEqual(before.target, "agy-1")
             self.assertEqual(after.target, "agy-1")
+        # Option-like values passed via --flag=value never inject flags.
+        parsed_dash = self.parse(["register", "--kind=mailbox", "--name=-dash", "--description=--help", "--", "self"])
+        self.assertEqual((parsed_dash.kind, parsed_dash.name, parsed_dash.description, parsed_dash.target),
+                         ("mailbox", "-dash", "--help", "self"))
+        parsed_send = self.parse(["send", "--bus=general", "--from=-weird", "a_12345678", "--", "--help"])
+        self.assertEqual((parsed_send.sender, parsed_send.target, parsed_send.message), ("-weird", "a_12345678", ["--help"]))
 
 
 if __name__ == "__main__":

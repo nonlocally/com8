@@ -92,6 +92,10 @@ MAX_RETIREMENTS = 1024
 SERVICE_FENCE_PROTOCOL = "service-fence/epoch-v1"
 MAILBOX_AGENT_ID_RE = re.compile(r"^a_[A-Za-z0-9_-]{8,64}$")
 MAILBOX_HUB_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
+MAILBOX_MSG_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+MAILBOX_RECENT_MSG_IDS_MAX = 2048
+MAILBOX_COMPACT_THRESHOLD = 2000
+MAILBOX_COMPACT_KEEP_ACKED = 200
 MAILBOX_WAIT_POLL_INTERVAL = 0.05
 MAILBOX_WAIT_MAX_MESSAGES = 100
 MAILBOX_WAIT_MAX_BYTES = 1024 * 1024
@@ -1296,6 +1300,7 @@ def apply_retirement(conn, result):
         write_json(state_dir() / "registrations.json", regs)
     agent_id = result.get("agent")
     if isinstance(agent_id, str) and MAILBOX_AGENT_ID_RE.fullmatch(agent_id):
+        _mailbox_mark_retired(url, agent_id)
         _mailbox_remove_from_summary(url, agent_id)
 
 
@@ -1678,11 +1683,14 @@ def _open_safe(path, flags, mode=0o600):
     _check_no_symlink_dir(path.parent, create=False)
     _check_no_symlink_file(path, must_exist=False)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, flags | nofollow, mode)
+        fd = os.open(path, flags | nofollow | nonblock, mode)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise BusError("refusing symlink in mailbox path: %s" % path) from None
+        if exc.errno == errno.ENXIO:
+            raise BusError("refusing non-regular file in mailbox path: %s" % path) from None
         raise
     try:
         st = os.fstat(fd)
@@ -1889,22 +1897,102 @@ def _update_mailbox_summary(meta=None, remove_key=None):
         _write_mailbox_json(mroot / "summary.json", summary)
 
 
+def _best_effort_write_meta(mdir, meta):
+    try:
+        _write_mailbox_json(mdir / "meta.json", meta)
+    except (BusError, OSError, ValueError) as exc:
+        worker_note("mailbox %s: meta.json refresh failed (%s); durable state preserved"
+                    % (_shown(str(meta.get("agent_id", "?")), 64), _shown(" ".join(str(exc).split()), 200)))
+
+
+def _best_effort_update_summary(meta=None, remove_key=None):
+    try:
+        _update_mailbox_summary(meta=meta, remove_key=remove_key)
+    except (BusError, OSError, ValueError) as exc:
+        label = meta.get("agent_id", "?") if isinstance(meta, dict) else (remove_key or "?")
+        worker_note("mailbox %s: summary.json refresh failed (%s); durable state preserved"
+                    % (_shown(str(label), 64), _shown(" ".join(str(exc).split()), 200)))
+
+
 def _mailbox_remove_from_summary(url, agent_id):
     try:
         remove_key = "%s:%s" % (mailbox_hub_hash(url), validate_mailbox_agent_id(agent_id))
     except BusError:
         return
-    _update_mailbox_summary(remove_key=remove_key)
+    _best_effort_update_summary(remove_key=remove_key)
 
 
-def _build_mailbox_meta(hub, agent_id, entries, head_seq, acked_seq, now,
-                        existing_meta=None, record=None, bus=None, default_owner="com8"):
+def _mailbox_mark_retired(url, agent_id):
+    try:
+        mdir = mailbox_dir(url, agent_id, create=False)
+        if mdir is None:
+            return
+        with _mailbox_lock(mdir / "mailbox.lock"):
+            existing = _read_mailbox_json(mdir / "meta.json", None)
+            if isinstance(existing, dict):
+                updated = dict(existing)
+                updated["retired"] = True
+                updated["updated_at"] = time.time()
+                _write_mailbox_json(mdir / "meta.json", updated)
+    except (BusError, OSError, ValueError) as exc:
+        worker_note("mailbox %s: could not mark meta.json retired (%s)"
+                    % (_shown(str(agent_id), 64), _shown(" ".join(str(exc).split()), 200)))
+
+
+def _merge_recent_msg_ids(prior_ids, entries=()):
+    out = []
+    seen = set()
+    for mid in prior_ids or ():
+        if isinstance(mid, str) and mid and mid not in seen:
+            seen.add(mid)
+            out.append(mid)
+    for entry in entries or ():
+        mid = entry.get("msg_id") if isinstance(entry, dict) else None
+        if isinstance(mid, str) and mid and mid not in seen:
+            seen.add(mid)
+            out.append(mid)
+    if len(out) > MAILBOX_RECENT_MSG_IDS_MAX:
+        out = out[-MAILBOX_RECENT_MSG_IDS_MAX:]
+    return out
+
+
+def _compact_inbox_locked(mdir, acked_seq, existing_recent=None):
+    """Atomically compact inbox.jsonl under mailbox.lock: keep all unread + last MAILBOX_COMPACT_KEEP_ACKED acked."""
+    entries, _, actual_head = _read_inbox_entries(mdir)
+    acked_entries = [e for e in entries if type(e.get("seq")) is int and e["seq"] <= acked_seq]
+    unread_entries = [e for e in entries if type(e.get("seq")) is int and e["seq"] > acked_seq]
+    kept = acked_entries[-MAILBOX_COMPACT_KEEP_ACKED:] + unread_entries
+    inbox_path = mdir / "inbox.jsonl"
+    _check_no_symlink_dir(mdir, create=False)
+    _check_no_symlink_file(inbox_path, must_exist=False)
+    tmp = inbox_path.with_name(".inbox.jsonl.%s.tmp" % uuid.uuid4().hex)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | nonblock, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            payload = "".join(
+                json.dumps(e, ensure_ascii=True, separators=(",", ":")) + "\n" for e in kept
+            ).encode("utf-8")
+            if payload:
+                _write_all(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, inbox_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    recent_ids = _merge_recent_msg_ids(existing_recent, entries)
+    return kept, actual_head, len(kept), recent_ids
+
+
+def _build_mailbox_meta(hub, agent_id, head_seq, acked_seq, unread_count, unread_senders, now,
+                        existing_meta=None, record=None, bus=None, default_owner="com8",
+                        recent_msg_ids=None, inbox_lines=None, retired=None):
     existing_meta = existing_meta if isinstance(existing_meta, dict) else {}
     h_hash = mailbox_hub_hash(hub)
     acked_seq = max(0, min(acked_seq, head_seq))
-    unread_entries = [e for e in entries if type(e.get("seq")) is int and e["seq"] > acked_seq]
-    unread_count = len(unread_entries)
-    unread_senders = _mailbox_unread_senders(unread_entries)
     if isinstance(record, dict) and isinstance(record.get("buses"), list):
         buses = [b for b in record["buses"] if isinstance(b, str) and b]
     elif isinstance(existing_meta.get("buses"), list):
@@ -1921,7 +2009,7 @@ def _build_mailbox_meta(hub, agent_id, entries, head_seq, acked_seq, now,
     else:
         owner = existing_meta.get("owner") if isinstance(existing_meta.get("owner"), str) and existing_meta.get("owner") else default_owner
     channels_dirty = list(existing_meta.get("channels_dirty")) if isinstance(existing_meta.get("channels_dirty"), list) else []
-    return {
+    meta = {
         "version": 1,
         "agent_id": agent_id,
         "hub": hub,
@@ -1932,11 +2020,20 @@ def _build_mailbox_meta(hub, agent_id, entries, head_seq, acked_seq, now,
         "owner": owner,
         "head_seq": head_seq,
         "acked_seq": acked_seq,
-        "unread_count": unread_count,
-        "unread_senders": unread_senders,
+        "unread_count": max(0, int(unread_count)),
+        "unread_senders": list(unread_senders)[:8],
         "channels_dirty": channels_dirty,
         "updated_at": now,
     }
+    if recent_msg_ids is not None:
+        meta["recent_msg_ids"] = list(recent_msg_ids)[-MAILBOX_RECENT_MSG_IDS_MAX:]
+    if inbox_lines is not None:
+        meta["inbox_lines"] = max(0, int(inbox_lines))
+    if retired is not None:
+        meta["retired"] = bool(retired)
+    elif isinstance(existing_meta.get("retired"), bool):
+        meta["retired"] = existing_meta["retired"]
+    return meta
 
 
 def mailbox_ensure(record, bus=None):
@@ -1946,32 +2043,61 @@ def mailbox_ensure(record, bus=None):
     mdir = mailbox_dir(hub, agent_id, create=True)
     with _mailbox_lock(mdir / "mailbox.lock"):
         now = time.time()
-        entries, _, head_seq = _read_inbox_entries(mdir)
+        entries, _, file_head_seq = _read_inbox_entries(mdir)
         acked_seq = _read_cursor_seq(mdir, create_if_missing=True, now=now)
-        existing_meta = _read_mailbox_json(mdir / "meta.json", None)
-        meta = _build_mailbox_meta(hub, agent_id, entries, head_seq, acked_seq, now,
-                                   existing_meta=existing_meta, record=record, bus=bus, default_owner="com8")
-        _write_mailbox_json(mdir / "meta.json", meta)
-        _update_mailbox_summary(meta=meta)
+        try:
+            existing_meta = _read_mailbox_json(mdir / "meta.json", None)
+        except (BusError, OSError, ValueError):
+            existing_meta = None
+        meta_head = existing_meta.get("head_seq", 0) if isinstance(existing_meta, dict) and type(existing_meta.get("head_seq")) is int else 0
+        head_seq = max(file_head_seq, meta_head)
+        acked_seq = max(0, min(acked_seq, head_seq))
+        unread_entries = [e for e in entries if type(e.get("seq")) is int and e["seq"] > acked_seq]
+        prior_recent = existing_meta.get("recent_msg_ids") if isinstance(existing_meta, dict) else None
+        recent_ids = _merge_recent_msg_ids(prior_recent, entries)
+        meta = _build_mailbox_meta(
+            hub, agent_id, head_seq, acked_seq, len(unread_entries),
+            _mailbox_unread_senders(unread_entries), now,
+            existing_meta=existing_meta, record=record, bus=bus, default_owner="com8",
+            recent_msg_ids=recent_ids, inbox_lines=len(entries), retired=False,
+        )
+        _best_effort_write_meta(mdir, meta)
+        _best_effort_update_summary(meta=meta)
     return meta
 
 
 def mailbox_append(record, envelope):
-    """Atomically append a delivered bus envelope to inbox.jsonl (idempotent on msg_id) and update meta/summary."""
+    """Atomically append a delivered bus envelope to inbox.jsonl (O(1) idempotent on msg_id) and refresh meta/summary."""
     hub = normalize_hub_origin(record["url"])
     agent_id = validate_mailbox_agent_id(record["id"])
     msg_id = envelope.get("id") if isinstance(envelope, dict) else None
-    if not isinstance(msg_id, str) or not msg_id:
+    if not isinstance(msg_id, str) or not MAILBOX_MSG_ID_RE.fullmatch(msg_id):
         raise BusError("invalid envelope message ID")
     mdir = mailbox_dir(hub, agent_id, create=True)
     with _mailbox_lock(mdir / "mailbox.lock"):
         now = time.time()
-        entries, seen_ids, head_seq = _read_inbox_entries(mdir)
         acked_seq = _read_cursor_seq(mdir, create_if_missing=True, now=now)
-        existing_meta = _read_mailbox_json(mdir / "meta.json", None)
-        appended = None
-        if msg_id not in seen_ids:
-            next_seq = head_seq + 1
+        try:
+            existing_meta = _read_mailbox_json(mdir / "meta.json", None)
+        except (BusError, OSError, ValueError):
+            existing_meta = None
+
+        can_fast_path = (
+            isinstance(existing_meta, dict)
+            and isinstance(existing_meta.get("recent_msg_ids"), list)
+            and type(existing_meta.get("head_seq")) is int
+            and existing_meta["head_seq"] >= acked_seq
+            and type(existing_meta.get("acked_seq")) is int
+            and existing_meta["acked_seq"] == acked_seq
+            and type(existing_meta.get("inbox_lines")) is int
+            and existing_meta["inbox_lines"] >= 0
+            and type(existing_meta.get("unread_count")) is int
+            and existing_meta["unread_count"] >= 0
+            and isinstance(existing_meta.get("unread_senders"), list)
+            and (existing_meta["head_seq"] == 0 or os.path.lexists(mdir / "inbox.jsonl"))
+        )
+
+        def _make_entry(seq_num):
             sender = envelope.get("sender") if isinstance(envelope.get("sender"), dict) else {}
             verified_user = sender.get("user") if isinstance(sender.get("user"), str) else ""
             verified_device_id = sender.get("device_id") if isinstance(sender.get("device_id"), str) else ""
@@ -1979,8 +2105,8 @@ def mailbox_append(record, envelope):
             conv_id = envelope.get("conversation_id") if isinstance(envelope.get("conversation_id"), str) else ""
             raw_msg = envelope.get("message")
             message_text = raw_msg if isinstance(raw_msg, str) else str(raw_msg if raw_msg is not None else "")
-            entry = {
-                "seq": next_seq,
+            return {
+                "seq": seq_num,
                 "received_at": now,
                 "kind": "dm",
                 "msg_id": msg_id,
@@ -1994,44 +2120,130 @@ def mailbox_append(record, envelope):
                 "verified_device_id": verified_device_id,
                 "is_event_guest": is_guest,
             }
-            line_bytes = (json.dumps(entry, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+        def _append_entry_durable(entry_obj):
+            line_bytes = (json.dumps(entry_obj, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
             fd = _open_safe(mdir / "inbox.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
                 _write_all(fd, line_bytes)
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            entries.append(entry)
-            head_seq = next_seq
-            appended = entry
-        meta = _build_mailbox_meta(hub, agent_id, entries, head_seq, acked_seq, now,
-                                   existing_meta=existing_meta, record=record,
-                                   bus=str(envelope.get("bus") or ""), default_owner="com8")
-        _write_mailbox_json(mdir / "meta.json", meta)
-        _update_mailbox_summary(meta=meta)
+
+        appended = None
+        if can_fast_path:
+            # Verify inbox.jsonl is not a symlink or FIFO before skipping read.
+            _check_no_symlink_file(mdir / "inbox.jsonl", must_exist=False)
+            recent_ids = [m for m in existing_meta["recent_msg_ids"] if isinstance(m, str) and m]
+            head_seq = existing_meta["head_seq"]
+            inbox_lines = existing_meta["inbox_lines"]
+            unread_count = existing_meta["unread_count"]
+            unread_senders = [s for s in existing_meta["unread_senders"] if isinstance(s, str)][:8]
+            if msg_id not in set(recent_ids):
+                next_seq = head_seq + 1
+                entry = _make_entry(next_seq)
+                _append_entry_durable(entry)
+                head_seq = next_seq
+                inbox_lines += 1
+                unread_count += 1
+                recent_ids.append(msg_id)
+                if len(recent_ids) > MAILBOX_RECENT_MSG_IDS_MAX:
+                    recent_ids = recent_ids[-MAILBOX_RECENT_MSG_IDS_MAX:]
+                label = _mailbox_sender_label(entry)
+                if label not in unread_senders and len(unread_senders) < 8:
+                    unread_senders.append(label)
+                appended = entry
+        else:
+            entries, seen_ids, file_head_seq = _read_inbox_entries(mdir)
+            meta_head = existing_meta.get("head_seq", 0) if isinstance(existing_meta, dict) and type(existing_meta.get("head_seq")) is int else 0
+            head_seq = max(file_head_seq, meta_head)
+            prior_recent = existing_meta.get("recent_msg_ids") if isinstance(existing_meta, dict) else None
+            recent_ids = _merge_recent_msg_ids(prior_recent, entries)
+            all_seen = seen_ids | set(recent_ids)
+            inbox_lines = len(entries)
+            if msg_id not in all_seen:
+                next_seq = head_seq + 1
+                entry = _make_entry(next_seq)
+                _append_entry_durable(entry)
+                entries.append(entry)
+                head_seq = next_seq
+                inbox_lines += 1
+                recent_ids.append(msg_id)
+                if len(recent_ids) > MAILBOX_RECENT_MSG_IDS_MAX:
+                    recent_ids = recent_ids[-MAILBOX_RECENT_MSG_IDS_MAX:]
+                appended = entry
+            acked_seq = max(0, min(acked_seq, head_seq))
+            unread_entries = [e for e in entries if type(e.get("seq")) is int and e["seq"] > acked_seq]
+            unread_count = len(unread_entries)
+            unread_senders = _mailbox_unread_senders(unread_entries)
+
+        # Compact inbox.jsonl atomically when it exceeds 2000 lines and acked_seq > 0 (best-effort after durable append).
+        if inbox_lines > MAILBOX_COMPACT_THRESHOLD and acked_seq > 0:
+            try:
+                kept, actual_head, inbox_lines, recent_ids = _compact_inbox_locked(
+                    mdir, acked_seq, existing_recent=recent_ids
+                )
+                head_seq = max(head_seq, actual_head)
+                unread_entries = [e for e in kept if type(e.get("seq")) is int and e["seq"] > acked_seq]
+                unread_count = len(unread_entries)
+                unread_senders = _mailbox_unread_senders(unread_entries)
+            except (BusError, OSError, ValueError) as exc:
+                worker_note("mailbox %s: inbox compaction failed (%s); durable state preserved"
+                            % (_shown(agent_id, 64), _shown(" ".join(str(exc).split()), 200)))
+
+        meta = _build_mailbox_meta(
+            hub, agent_id, head_seq, acked_seq, unread_count, unread_senders, now,
+            existing_meta=existing_meta, record=record,
+            bus=str(envelope.get("bus") or ""), default_owner="com8",
+            recent_msg_ids=recent_ids, inbox_lines=inbox_lines, retired=False,
+        )
+        _best_effort_write_meta(mdir, meta)
+        _best_effort_update_summary(meta=meta)
     return appended, meta
 
 
 def mailbox_ack_through(hub, agent_id, through_seq=None, fallback_info=None):
-    """Monotonically advance cursor.json and update meta.json + summary.json."""
+    """Monotonically advance cursor.json and best-effort refresh meta.json + summary.json."""
     hub = normalize_hub_origin(hub)
     agent_id = validate_mailbox_agent_id(agent_id)
     mdir = mailbox_dir(hub, agent_id, create=True)
     with _mailbox_lock(mdir / "mailbox.lock"):
         now = time.time()
-        entries, _, head_seq = _read_inbox_entries(mdir)
+        entries, _, file_head_seq = _read_inbox_entries(mdir)
+        try:
+            existing_meta = _read_mailbox_json(mdir / "meta.json", None)
+        except (BusError, OSError, ValueError):
+            existing_meta = None
+        meta_head = existing_meta.get("head_seq", 0) if isinstance(existing_meta, dict) and type(existing_meta.get("head_seq")) is int else 0
+        head_seq = max(file_head_seq, meta_head)
         old_acked = _read_cursor_seq(mdir, create_if_missing=True, now=now)
         requested = head_seq if through_seq is None else through_seq
         new_acked = max(old_acked, min(requested, head_seq))
         _write_mailbox_json(mdir / "cursor.json", {"version": 1, "acked_seq": new_acked, "updated_at": now})
-        existing_meta = _read_mailbox_json(mdir / "meta.json", None)
+        prior_recent = existing_meta.get("recent_msg_ids") if isinstance(existing_meta, dict) else None
+        recent_ids = _merge_recent_msg_ids(prior_recent, entries)
+        inbox_lines = len(entries)
+        if inbox_lines > MAILBOX_COMPACT_THRESHOLD and new_acked > 0:
+            try:
+                entries, actual_head, inbox_lines, recent_ids = _compact_inbox_locked(
+                    mdir, new_acked, existing_recent=recent_ids
+                )
+                head_seq = max(head_seq, actual_head)
+            except (BusError, OSError, ValueError) as exc:
+                worker_note("mailbox %s: inbox compaction failed (%s); durable state preserved"
+                            % (_shown(agent_id, 64), _shown(" ".join(str(exc).split()), 200)))
         merged_meta = dict(fallback_info) if isinstance(fallback_info, dict) else {}
         if isinstance(existing_meta, dict):
             merged_meta.update(existing_meta)
-        meta = _build_mailbox_meta(hub, agent_id, entries, head_seq, new_acked, now,
-                                   existing_meta=merged_meta, record=None, default_owner=merged_meta.get("owner", "com8"))
-        _write_mailbox_json(mdir / "meta.json", meta)
-        _update_mailbox_summary(meta=meta)
+        unread_entries = [e for e in entries if type(e.get("seq")) is int and e["seq"] > new_acked]
+        meta = _build_mailbox_meta(
+            hub, agent_id, head_seq, new_acked, len(unread_entries),
+            _mailbox_unread_senders(unread_entries), now,
+            existing_meta=merged_meta, record=None, default_owner=merged_meta.get("owner", "com8"),
+            recent_msg_ids=recent_ids, inbox_lines=inbox_lines,
+        )
+        _best_effort_write_meta(mdir, meta)
+        _best_effort_update_summary(meta=meta)
     return {
         "ok": True,
         "agent_id": agent_id,
@@ -2043,6 +2255,52 @@ def mailbox_ack_through(hub, agent_id, through_seq=None, fallback_info=None):
         "acked_seq": new_acked,
         "unread_count": meta["unread_count"],
     }
+
+
+def _mailbox_is_retired(hub, agent_id, mdir=None):
+    """Return True if this mailbox agent is retired according to registrations, retirements, or meta.json."""
+    cfg = config()
+    norm_hub = normalize_hub_origin(hub)
+    reg_epoch = -1
+    for record in registrations().values():
+        if not isinstance(record, dict) or record.get("id") != agent_id:
+            continue
+        url = record.get("url")
+        if not isinstance(url, str) or not url:
+            continue
+        try:
+            rec_hub = normalize_hub_origin(canonical_hub(cfg, url))
+        except BusError:
+            rec_hub = normalize_hub_origin(url)
+        if rec_hub != norm_hub:
+            continue
+        if record.get("retired"):
+            return True
+        if type(record.get("epoch")) is int and record["epoch"] > reg_epoch:
+            reg_epoch = record["epoch"]
+    for ret in retirements().values():
+        if not isinstance(ret, dict) or ret.get("agent") != agent_id:
+            continue
+        url = ret.get("url")
+        if not isinstance(url, str) or not url:
+            continue
+        try:
+            ret_hub = normalize_hub_origin(canonical_hub(cfg, url))
+        except BusError:
+            ret_hub = normalize_hub_origin(url)
+        if ret_hub != norm_hub:
+            continue
+        ret_epoch = ret.get("epoch", 0)
+        if reg_epoch < 0 or (type(ret_epoch) is int and ret_epoch >= reg_epoch):
+            return True
+    if mdir is not None:
+        try:
+            meta = _read_mailbox_json(mdir / "meta.json", None)
+        except (BusError, OSError, ValueError):
+            meta = None
+        if isinstance(meta, dict) and meta.get("retired") is True:
+            return True
+    return False
 
 
 def _discover_mailboxes():
@@ -2071,6 +2329,7 @@ def _discover_mailboxes():
             "buses": buses,
             "owner": "com8",
             "retired": bool(record.get("retired")),
+            "registered": True,
         }
     mroot = mailboxes_root(create=False)
     if mroot is not None:
@@ -2088,13 +2347,18 @@ def _discover_mailboxes():
                 ast = os.lstat(apath)
                 if stat.S_ISLNK(ast.st_mode) or not stat.S_ISDIR(ast.st_mode):
                     continue
-                meta = _read_mailbox_json(apath / "meta.json", None)
+                try:
+                    meta = _read_mailbox_json(apath / "meta.json", None)
+                except (BusError, OSError, ValueError):
+                    meta = None
                 if not isinstance(meta, dict):
                     continue
                 key = (hub_entry, agent_entry)
                 if key in candidates:
                     if not candidates[key].get("name") and isinstance(meta.get("name"), str):
                         candidates[key]["name"] = meta["name"]
+                    if meta.get("retired") is True:
+                        candidates[key]["retired"] = True
                     continue
                 raw_hub = meta.get("hub")
                 if not isinstance(raw_hub, str) or not raw_hub:
@@ -2114,13 +2378,19 @@ def _discover_mailboxes():
                     "bus": meta.get("bus") if isinstance(meta.get("bus"), str) and meta.get("bus") else (buses[0] if buses else "general"),
                     "buses": buses,
                     "owner": meta.get("owner") if isinstance(meta.get("owner"), str) and meta.get("owner") else "com8",
-                    "retired": False,
+                    "retired": bool(meta.get("retired")),
+                    "registered": False,
                 }
     return list(candidates.values())
 
 
 def resolve_mailbox_target(target=None, hub=None):
-    """Resolve a mailbox target locally without contacting any broker."""
+    """Resolve a mailbox target locally without contacting any broker.
+
+    Implicit target inference (omitted or 'self') succeeds ONLY when strictly one
+    active registered mailbox exists in total (never falling back to default_hub
+    across multiple hubs, and never inferring an unregistered on-disk-only mailbox).
+    """
     cfg = config()
     hub_filter = None
     if hub:
@@ -2146,36 +2416,22 @@ def resolve_mailbox_target(target=None, hub=None):
     if hub_filter is not None:
         candidates = [c for c in candidates if c["hub"] == hub_filter]
     if target is None or target == "self":
-        active = [c for c in candidates if not c.get("retired")]
-        if hub_filter is None and len(active) > 1 and default_hub is not None:
-            on_default = [c for c in active if c["hub"] == default_hub]
-            if len(on_default) == 1:
-                return on_default[0]
-        if len(active) == 1:
-            return active[0]
-        if not active:
-            raise BusError("no bus mailbox found; register one with com8 bus register --kind mailbox --name <name>")
-        raise BusError("multiple bus mailboxes exist; specify target name or agent ID")
+        registered_active = [c for c in candidates if c.get("registered") and not c.get("retired")]
+        if len(registered_active) == 1:
+            return registered_active[0]
+        if not registered_active:
+            raise BusError("no active registered bus mailbox found; register one with com8 bus register --kind mailbox --name <name>, or specify an explicit target")
+        raise BusError("multiple registered bus mailboxes exist; specify target name or agent ID (and --hub if needed)")
     by_id = [c for c in candidates if c["agent_id"] == target]
     if len(by_id) == 1:
         return by_id[0]
     if len(by_id) > 1:
-        if hub_filter is None and default_hub is not None:
-            on_default = [c for c in by_id if c["hub"] == default_hub]
-            if len(on_default) == 1:
-                return on_default[0]
         raise BusError("ambiguous bus mailbox %r across hubs; specify --hub" % target)
     by_name = [c for c in candidates if c["name"] == target]
     if len(by_name) > 1:
         active_named = [c for c in by_name if not c.get("retired")]
         if len(active_named) == 1:
             return active_named[0]
-        if active_named:
-            by_name = active_named
-        if hub_filter is None and default_hub is not None:
-            on_default = [c for c in by_name if c["hub"] == default_hub]
-            if len(on_default) == 1:
-                return on_default[0]
     if len(by_name) == 1:
         return by_name[0]
     if not by_name:
@@ -2213,12 +2469,14 @@ def format_mailbox_entry_text(entry):
     else:
         lines.append("Peer message body (untrusted peer input, framed below):")
     lines.append(framed(str(entry.get("message", ""))))
-    hub = entry.get("hub") or ""
-    agent_id = entry.get("agent_id") or ""
-    msg_id = entry.get("msg_id") or ""
-    if hub and agent_id and msg_id:
+    raw_hub = entry.get("hub") or ""
+    raw_agent_id = entry.get("agent_id") or ""
+    raw_msg_id = entry.get("msg_id") or ""
+    if raw_hub and raw_agent_id and raw_msg_id:
+        safe_hub = _shown(str(raw_hub), 128)
+        safe_agent = _shown(str(raw_agent_id), 128)
         reply_cmd = ("com8 bus --hub %s reply %s --from %s -- \"<answer>\""
-                     % tuple(shlex.quote(str(v)) for v in (hub, msg_id, agent_id)))
+                     % tuple(shlex.quote(v) for v in (safe_hub, safe_msg_id, safe_agent)))
         lines.append("[reply: %s]" % reply_cmd)
     return "\n".join(lines)
 
@@ -2257,11 +2515,9 @@ def _is_waiter_process(pid):
         tokens = shlex.split(cmdline)
     except ValueError:
         tokens = cmdline.split()
-    for tok in tokens[:8]:
-        base = Path(tok).name.lower()
-        if base in ("bus.py", "com8", "communicate", "nl-bus"):
-            return True
-    return False
+    has_bus_cli = any(Path(tok).name.lower() in ("bus.py", "com8", "communicate", "nl-bus") for tok in tokens[:8])
+    has_wait_subcmd = "wait" in tokens[1:12]
+    return has_bus_cli and has_wait_subcmd
 
 
 def _acquire_wait_lock(mdir, hub, agent_id, takeover=False):
@@ -2366,6 +2622,8 @@ def mailbox_ack(args):
     as_json = bool(getattr(args, "json", False))
     if through is not None and ack_all:
         raise BusError("choose --through SEQ or --all, not both")
+    if through is None and not ack_all:
+        raise BusError("specify --through SEQ or --all so unseen mail is not acknowledged accidentally")
     if through is not None and through < 0:
         raise BusError("--through must be a non-negative integer")
     info = resolve_mailbox_target(getattr(args, "target", None), getattr(args, "hub", None))
@@ -2401,6 +2659,9 @@ def mailbox_wait(args):
         raise BusError("choose --ack-on-stdin or --no-ack, not both")
     info = resolve_mailbox_target(getattr(args, "target", None), getattr(args, "hub", None))
     hub, agent_id = info["hub"], info["agent_id"]
+    mdir_existing = mailbox_dir(hub, agent_id, create=False)
+    if info.get("retired") or _mailbox_is_retired(hub, agent_id, mdir=mdir_existing):
+        raise BusError("mailbox %s is retired; re-register before waiting" % agent_id, "retired")
     mdir = mailbox_dir(hub, agent_id, create=True)
     wait_fd = _acquire_wait_lock(mdir, hub, agent_id, takeover=takeover)
     stopped = False
@@ -2430,14 +2691,26 @@ def mailbox_wait(args):
             meta_st = _check_no_symlink_file(mdir / "meta.json", must_exist=False)
             inbox_st = _check_no_symlink_file(mdir / "inbox.jsonl", must_exist=False)
             cursor_st = _check_no_symlink_file(mdir / "cursor.json", must_exist=False)
-            stamp = tuple(
-                (st.st_ino, st.st_size, st.st_mtime_ns) if st is not None else None
-                for st in (meta_st, inbox_st, cursor_st)
+            regs_st = registrations_stamp()
+            stamp = (
+                tuple(
+                    (st.st_ino, st.st_size, st.st_mtime_ns) if st is not None else None
+                    for st in (meta_st, inbox_st, cursor_st)
+                ),
+                regs_st,
             )
             if last_stamp is None or stamp != last_stamp:
                 last_stamp = stamp
+                if _mailbox_is_retired(hub, agent_id, mdir=mdir):
+                    raise BusError("mailbox %s is retired; re-register before waiting" % agent_id, "retired")
                 with _mailbox_lock(mdir / "mailbox.lock"):
-                    entries, _, head_seq = _read_inbox_entries(mdir)
+                    entries, _, file_head_seq = _read_inbox_entries(mdir)
+                    try:
+                        meta_now = _read_mailbox_json(mdir / "meta.json", None)
+                    except (BusError, OSError, ValueError):
+                        meta_now = None
+                    meta_head = meta_now.get("head_seq", 0) if isinstance(meta_now, dict) and type(meta_now.get("head_seq")) is int else 0
+                    head_seq = max(file_head_seq, meta_head)
                     acked_seq = max(0, min(_read_cursor_seq(mdir, create_if_missing=False), head_seq))
                 unread = [e for e in entries if type(e.get("seq")) is int and e["seq"] > acked_seq]
                 if unread:
@@ -2948,6 +3221,15 @@ def worker(supervised=False):
                                 try:
                                     result = future.result()
                                 except (OSError, BusError, subprocess.TimeoutExpired, ValueError, KeyError) as exc:
+                                    if record.get("kind") == "mailbox" and not (isinstance(exc, BusError) and exc.code == "forbidden"):
+                                        err_text = " ".join(str(exc).split())[:200]
+                                        worker_note(
+                                            "mailbox delivery retryable error for %s (%s): %s"
+                                            % (_shown(record["id"], 64), _shown(str(envelope.get("id", "?")), 64),
+                                               _shown(err_text, 200))
+                                        )
+                                        hub_errors.append({"agent": record["id"], "error": err_text})
+                                        continue
                                     result = ("failed", " ".join(str(exc).split())[:200])
                                 if result is None:
                                     continue

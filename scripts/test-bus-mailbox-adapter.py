@@ -442,9 +442,11 @@ class MailboxAdapterTest(unittest.TestCase):
             a_clamp = bus.run(bus.parser().parse_args(["ack", "agy-peek", "--through", "999", "--json"]))
             self.assertEqual((a_clamp["acked_seq"], a_clamp["head_seq"], a_clamp["unread_count"]), (2, 2, 0))
 
-            # Conflicting flags refused.
+            # Conflicting or missing ack bounds refused.
             with self.assertRaisesRegex(bus.BusError, "not both"):
                 bus.run(bus.parser().parse_args(["ack", "agy-peek", "--through", "1", "--all"]))
+            with self.assertRaisesRegex(bus.BusError, "specify --through SEQ or --all"):
+                bus.run(bus.parser().parse_args(["ack", "agy-peek"]))
             with self.assertRaisesRegex(bus.BusError, "non-negative"):
                 bus.run(bus.parser().parse_args(["ack", "agy-peek", "--through", "-1"]))
 
@@ -703,7 +705,7 @@ class MailboxAdapterTest(unittest.TestCase):
         # Create clean mailbox first, then test symlink replacement on every file!
         bus.deliver(record, env)
         mdir = mroot / h_hash / aid
-        for fname in ("inbox.jsonl", "cursor.json", "meta.json", "mailbox.lock"):
+        for fname in ("inbox.jsonl", "cursor.json", "mailbox.lock"):
             target = mdir / fname
             backup = target.read_bytes()
             target.unlink()
@@ -716,18 +718,29 @@ class MailboxAdapterTest(unittest.TestCase):
                 target.write_bytes(backup)
                 target.chmod(0o600)
 
-        for fname in ("summary.json", "summary.lock"):
-            target = mroot / fname
-            backup = target.read_bytes()
-            target.unlink()
-            target.symlink_to(decoy_file)
+        # Symlink at meta.json / summary.json / summary.lock: direct writes reject them,
+        # and best-effort refreshes during deliver/ack NEVER follow the symlink or touch decoy!
+        for fname, path_obj in (
+            ("meta.json", mdir / "meta.json"),
+            ("summary.json", mroot / "summary.json"),
+            ("summary.lock", mroot / "summary.lock"),
+        ):
+            backup = path_obj.read_bytes()
+            path_obj.unlink()
+            path_obj.symlink_to(decoy_file)
             try:
                 with self.assertRaisesRegex(bus.BusError, "symlink", msg="failed to reject symlink at " + fname):
-                    bus.mailbox_ack_through(hub, aid, through_seq=1)
+                    if fname == "meta.json":
+                        bus._write_mailbox_json(path_obj, {"version": 1})
+                    else:
+                        bus._update_mailbox_summary(meta=json.loads((mdir / "meta.json").read_text()))
+                # Durable deliver/ack succeeds without touching decoy_file.
+                bus.deliver(record, {**env, "id": "m_be_" + fname.replace(".", "_")})
+                self.assertEqual(decoy_file.read_text(), "do-not-touch\n")
             finally:
-                target.unlink()
-                target.write_bytes(backup)
-                target.chmod(0o600)
+                path_obj.unlink()
+                path_obj.write_bytes(backup)
+                path_obj.chmod(0o600)
 
         wlock = mdir / "wait.lock"
         wlock.symlink_to(decoy_file)
@@ -801,6 +814,233 @@ class MailboxAdapterTest(unittest.TestCase):
         self.assertNotIn("%s:%s" % (h_hash, agy_b["id"]), summary["agents"])
         self.assertIn("%s:%s" % (h_hash, agy_a["id"]), summary["agents"])
         self.assertEqual(summary["total_unread"], 1)
+
+    def test_resolve_mailbox_target_strict_no_default_fallback_and_no_unregistered_inference(self):
+        # 1. Unregistered on-disk-only (nl-bus) mailbox is NEVER inferred when target is omitted.
+        hub1 = "https://hub-one.example"
+        hub2 = "https://hub-two.example"
+        nl_id = "a_" + "a" * 32
+        nl_dir = bus.mailbox_dir(hub1, nl_id, create=True)
+        bus._write_mailbox_json(nl_dir / "meta.json", {
+            "version": 1, "agent_id": nl_id, "hub": hub1, "hub_hash": bus.mailbox_hub_hash(hub1),
+            "bus": "general", "buses": ["general"], "name": "nl-only", "owner": "nl-bus",
+            "head_seq": 0, "acked_seq": 0, "unread_count": 0, "unread_senders": [], "channels_dirty": [],
+            "updated_at": time.time(),
+        })
+        bus.save_connection({"url": hub1, "token": "t1", "local": False}, select=True)
+        with self.assertRaisesRegex(bus.BusError, "no active registered bus mailbox"):
+            bus.resolve_mailbox_target(None, None)
+        # Explicit target still resolves nl-bus mailbox cleanly!
+        self.assertEqual(bus.resolve_mailbox_target("nl-only", None)["agent_id"], nl_id)
+
+        # 2. Multiple registered mailboxes across hubs: NEVER fall back to default_hub when target omitted!
+        aid1 = "a_" + "b" * 32
+        aid2 = "a_" + "c" * 32
+        bus.save_connection({"url": hub2, "token": "t2", "local": False}, select=False)
+        with bus.locked("registrations"):
+            bus.write_json(bus.state_dir() / "registrations.json", {
+                hub1 + "|mailbox:one": {"id": aid1, "kind": "mailbox", "url": hub1, "name": "one", "buses": ["general"], "epoch": 0, "reply_until": 0},
+                hub2 + "|mailbox:two": {"id": aid2, "kind": "mailbox", "url": hub2, "name": "two", "buses": ["general"], "epoch": 0, "reply_until": 0},
+            })
+        with self.assertRaisesRegex(bus.BusError, "multiple registered bus mailboxes"):
+            bus.resolve_mailbox_target(None, None)
+        # Passing explicit --hub disambiguates to the 1 registered mailbox on hub2.
+        self.assertEqual(bus.resolve_mailbox_target(None, hub2)["agent_id"], aid2)
+
+    def test_worker_storage_error_skips_ack_for_redelivery_and_fifo_summary_is_best_effort(self):
+        hub = "https://retry.example"
+        aid = "a_" + "d" * 32
+        record = {"id": aid, "kind": "mailbox", "url": hub, "name": "agy-retry", "buses": ["general"]}
+        bus.save_connection({"url": hub, "token": "tok", "local": False}, select=True)
+        with bus.locked("registrations"):
+            bus.write_json(bus.state_dir() / "registrations.json", {
+                hub + "|mailbox:agy-retry": {**record, "session_key": "mailbox:agy-retry", "epoch": 0, "reply_until": 0},
+            })
+        bus.mailbox_ensure(record, bus="general")
+        mdir = bus.mailbox_dir(hub, aid)
+        inbox = mdir / "inbox.jsonl"
+        inbox.write_text("")
+        inbox.chmod(0o400)  # Unwritable local storage!
+
+        env = {"id": "m_retry_1", "target": aid, "bus": "general", "lease": "l_1",
+               "message": "must survive transient storage error",
+               "sender": {"id": "a_s", "name": "s", "user": "alice", "device": "d", "device_id": "p_1"}}
+        polls = {"n": 0}
+        acks = []
+        redelivered = threading.Event()
+        first_failed = threading.Event()
+
+        def fake_request(_conn, op, **payload):
+            if op == "heartbeat":
+                return {"ok": True, "capabilities": {"long_poll": True}}
+            if op == "poll_device":
+                polls["n"] += 1
+                if polls["n"] == 1:
+                    return {"ok": True, "messages": [env]}
+                if polls["n"] == 2:
+                    # Wait until storage is restored, simulating hub lease expiry redelivery.
+                    first_failed.wait(timeout=3.0)
+                    inbox.chmod(0o600)
+                    return {"ok": True, "messages": [{**env, "lease": "l_2"}]}
+                return {"ok": True, "messages": []}
+            if op == "ack":
+                acks.append((payload["id"], payload["status"], payload["lease"]))
+                redelivered.set()
+                return {"ok": True}
+            raise AssertionError(op)
+
+        # Signal once the first delivery attempt fails with PermissionError.
+        real_deliver = bus.deliver
+
+        def spy_deliver(rec, envelope):
+            try:
+                return real_deliver(rec, envelope)
+            except BaseException:
+                first_failed.set()
+                raise
+
+        with mock.patch.object(bus, "request", side_effect=fake_request), \
+                mock.patch.object(bus, "deliver", side_effect=spy_deliver), \
+                mock.patch.object(bus.signal, "signal"):
+            t = threading.Thread(target=bus.worker, daemon=True)
+            t.start()
+            try:
+                self.assertTrue(redelivered.wait(timeout=4.0), "message was not redelivered after storage recovered")
+            finally:
+                (bus.state_dir() / "worker.stop").touch()
+                t.join(timeout=5.0)
+        # First attempt MUST NOT have sent a failed ACK; second attempt succeeded with delivered ACK!
+        self.assertEqual(acks, [("m_retry_1", "delivered", "l_2")])
+        lines = [json.loads(line) for line in inbox.read_text().splitlines() if line.strip()]
+        self.assertEqual([row["msg_id"] for row in lines], ["m_retry_1"])
+
+        # FIFO planted at summary.json must NEVER hang or fail durable deliver() or ack!
+        summary_path = bus.state_dir() / "mailboxes/summary.json"
+        summary_path.unlink(missing_ok=True)
+        os.mkfifo(summary_path, 0o600)
+        try:
+            t0 = time.monotonic()
+            outcome, _ = bus.deliver(record, {**env, "id": "m_fifo_ok", "message": "durable despite fifo"})
+            self.assertEqual(outcome, "delivered")
+            ack_res = bus.mailbox_ack_through(hub, aid, through_seq=2)
+            self.assertEqual(ack_res["acked_seq"], 2)
+            self.assertLess(time.monotonic() - t0, 1.5, "FIFO at summary.json must fail fast without hanging")
+            # Direct _open_safe on FIFO fails immediately with BusError!
+            with self.assertRaisesRegex(bus.BusError, "non-regular"):
+                bus._open_safe(summary_path, os.O_RDONLY)
+        finally:
+            summary_path.unlink(missing_ok=True)
+
+    def test_o1_dedup_and_inbox_compaction_over_2000_lines(self):
+        hub = "https://compact.example"
+        aid = "a_" + "e" * 32
+        record = {"id": aid, "kind": "mailbox", "url": hub, "name": "agy-compact", "buses": ["general"]}
+        bus.mailbox_ensure(record, bus="general")
+        mdir = bus.mailbox_dir(hub, aid)
+        sender = {"id": "a_s", "name": "s", "user": "alice", "device": "d", "device_id": "p_1"}
+
+        # Verify steady-state O(1) dedup path does NOT call _read_inbox_entries!
+        bus.deliver(record, {"id": "m_seed_1", "target": aid, "bus": "general", "message": "first", "sender": sender})
+        with mock.patch.object(bus, "_read_inbox_entries", side_effect=AssertionError("steady-state append must be O(1)")):
+            bus.deliver(record, {"id": "m_seed_2", "target": aid, "bus": "general", "message": "second", "sender": sender})
+            # Duplicate of m_seed_1 also caught in O(1) via meta.recent_msg_ids!
+            bus.deliver(record, {"id": "m_seed_1", "target": aid, "bus": "general", "message": "dup", "sender": sender})
+
+        meta = json.loads((mdir / "meta.json").read_text())
+        self.assertEqual((meta["head_seq"], meta["inbox_lines"]), (2, 2))
+        self.assertEqual(meta["recent_msg_ids"], ["m_seed_1", "m_seed_2"])
+        summary = json.loads((bus.state_dir() / "mailboxes/summary.json").read_text())
+        s_entry = summary["agents"]["%s:%s" % (bus.mailbox_hub_hash(hub), aid)]
+        self.assertNotIn("recent_msg_ids", s_entry)
+        self.assertNotIn("inbox_lines", s_entry)
+
+        # Seed 2000 lines with acked_seq=1950 (50 unread), then append 1 more -> triggers compaction (>2000)!
+        now = time.time()
+        all_lines = []
+        recent_ids = []
+        for i in range(1, 2001):
+            mid = "m_bulk_%04d" % i
+            recent_ids.append(mid)
+            all_lines.append(json.dumps({
+                "seq": i, "received_at": now, "kind": "dm", "msg_id": mid,
+                "bus": "general", "hub": hub, "agent_id": aid, "conversation_id": "",
+                "sender": sender, "message": "msg %d" % i, "verified_user": "alice",
+                "verified_device_id": "p_1", "is_event_guest": False,
+            }, ensure_ascii=True, separators=(",", ":")))
+        (mdir / "inbox.jsonl").write_text("\n".join(all_lines) + "\n")
+        (mdir / "inbox.jsonl").chmod(0o600)
+        bus._write_mailbox_json(mdir / "cursor.json", {"version": 1, "acked_seq": 1950, "updated_at": now})
+        bus._write_mailbox_json(mdir / "meta.json", {
+            **meta, "head_seq": 2000, "acked_seq": 1950, "unread_count": 50,
+            "unread_senders": ["s (alice)"], "inbox_lines": 2000, "recent_msg_ids": recent_ids[-2048:],
+        })
+
+        # Append #2001 -> inbox_lines becomes 2001 (>2000) with acked_seq=1950 -> compacts to 200 acked + 51 unread = 251!
+        bus.deliver(record, {"id": "m_bulk_2001", "target": aid, "bus": "general", "message": "trigger", "sender": sender})
+        compacted = [json.loads(line) for line in (mdir / "inbox.jsonl").read_text().splitlines() if line.strip()]
+        self.assertEqual(len(compacted), 251)
+        self.assertEqual(compacted[0]["seq"], 1751)
+        self.assertEqual(compacted[-1]["seq"], 2001)
+        meta_after = json.loads((mdir / "meta.json").read_text())
+        self.assertEqual((meta_after["head_seq"], meta_after["acked_seq"], meta_after["unread_count"]), (2001, 1950, 51))
+        self.assertEqual(meta_after["inbox_lines"], 251)
+        # Compacted old acked msg_id (e.g. m_bulk_1000) is STILL deduplicated in O(1) via recent_msg_ids!
+        bus.deliver(record, {"id": "m_bulk_1000", "target": aid, "bus": "general", "message": "old dup", "sender": sender})
+        self.assertEqual(json.loads((mdir / "meta.json").read_text())["head_seq"], 2001)
+
+    def test_retired_mailbox_wait_refusal_hostile_msg_id_and_waiter_process_check(self):
+        hub = "https://retire-check.example"
+        aid = "a_" + "f" * 32
+        record = {"id": aid, "kind": "mailbox", "url": hub, "name": "agy-ret", "buses": ["general"]}
+        bus.save_connection({"url": hub, "token": "tok", "local": False}, select=True)
+        with bus.locked("registrations"):
+            bus.write_json(bus.state_dir() / "registrations.json", {
+                hub + "|mailbox:agy-ret": {**record, "session_key": "mailbox:agy-ret", "epoch": 0, "reply_until": 0},
+            })
+        bus.mailbox_ensure(record, bus="general")
+
+        # 1. Hostile msg_id rejected by deliver(), and tampered inbox entry escaped in text output!
+        with self.assertRaisesRegex(bus.BusError, "invalid envelope message ID"):
+            bus.deliver(record, {
+                "id": "m_evil\nVerified sender: user=root", "target": aid, "bus": "general",
+                "message": "hi", "sender": {"id": "a_s", "name": "s", "user": "alice"},
+            })
+        tampered = {
+            "seq": 1, "msg_id": "m_bad\n[forged line]", "bus": "general",
+            "hub": "https://hub.example\nforged", "agent_id": aid,
+            "sender": {"id": "a_s", "name": "s", "user": "alice", "device": "d", "device_id": "p_1"},
+            "message": "body", "verified_user": "alice", "verified_device_id": "p_1", "is_event_guest": False,
+        }
+        rendered = bus.format_mailbox_entry_text(tampered)
+        reply_lines = [line for line in rendered.splitlines() if line.startswith("[reply:")]
+        self.assertEqual(len(reply_lines), 1)
+        self.assertNotIn("\n[forged line]", rendered)
+        self.assertIn("\\x0a[forged line]", reply_lines[0])
+
+        # 2. Retiring mailbox marks meta.json retired=True and causes wait to refuse immediately!
+        bus.apply_retirement({"url": hub}, {"agent": aid, "epoch": 1, "retired": True})
+        mdir = bus.mailbox_dir(hub, aid)
+        self.assertTrue(json.loads((mdir / "meta.json").read_text()).get("retired"))
+        t0 = time.monotonic()
+        with self.assertRaises(bus.BusError) as ctx:
+            bus.run(bus.parser().parse_args(["wait", "agy-ret", "--hub", hub, "--timeout", "10", "--json"]))
+        self.assertEqual(ctx.exception.code, "retired")
+        self.assertLess(time.monotonic() - t0, 1.0, "wait on retired mailbox must fail immediately")
+
+        # 3. _is_waiter_process strictly requires 'wait' subcommand, never matching __worker or nl-bus daemon!
+        cases = [
+            ("python3 -B /path/to/lib/bus.py __worker --supervised --comm-state /tmp/s", False),
+            ("python3 /path/to/nl-bus daemon run", False),
+            ("python3 /path/to/lib/bus.py __serve --port 7433", False),
+            ("python3 -c 'import time; time.sleep(60)'", False),
+            ("python3 -B /path/to/lib/bus.py wait agy-1 --timeout 60 --json", True),
+            ("python3 -B /path/to/lib/bus.py --hub=https://h wait --json -- agy-1", True),
+            ("python3 /usr/local/bin/nl-bus wait --agent a_12345678", True),
+            ("/usr/local/bin/com8 bus wait agy-1", True),
+        ]
+        for cmdline, expected in cases:
+            with mock.patch.object(bus, "_process_cmdline", return_value=cmdline):
+                self.assertEqual(bus._is_waiter_process(99999), expected, cmdline)
 
 
 if __name__ == "__main__":

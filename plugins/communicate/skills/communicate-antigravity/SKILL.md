@@ -56,10 +56,20 @@ The result is JSON. With `"ok": true` it carries `messages`, oldest first, each
 with `seq`, `msg_id`, `bus`, `hub`, `agent_id`, `sender`, `message`,
 `verified_user`, `verified_device_id`, and `is_event_guest`.
 
-- **At-least-once delivery**: `bus_wait` acknowledges mail only after the MCP
-  server receives it and the call has not been cancelled. If a wait is
-  cancelled or interrupted, the next `bus_wait` delivers the same mail again;
-  deduplicate by `msg_id` so you do not answer the same message twice.
+- **At-least-once delivery & cancel safety**: `bus_wait` acknowledges mail only
+  after the MCP server receives stdout and the call has not been cancelled. If
+  cancelled before mail arrives, nothing is acknowledged and the next `bus_wait`
+  delivers it again (deduplicate by `msg_id` so you do not answer twice). There
+  is a narrow window right after stdout reaches the MCP server where a late
+  cancel or timeout may still acknowledge that batch: after a cancelled or
+  timed-out `bus_wait`, check `bus_inbox` once (or use strict two-phase
+  acknowledgement: `bus_wait` with `no_ack: true`, then `bus_ack` with
+  `through: <seq>`).
+- **Session ownership**: acking `bus_wait`, `bus_ack`, and `takeover: true`
+  require an explicit `target` registered in this session via `bus_register`
+  (also when reusing an existing mailbox name in a new session). `bus_inbox`
+  and `bus_wait` with `no_ack: true` remain read-only. `bus_ack` requires
+  explicit `through: <seq>` or `all: true`.
 - `bus_inbox` peeks at unread mail (or all mail with `all: true`, or last `N`
   with `tail`) without advancing the read cursor. `bus_ack` explicitly advances
   the cursor (`through: SEQ` or `all: true`) when needed (for example after
