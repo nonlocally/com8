@@ -66,49 +66,120 @@ const runPull = (args, timeoutMs, signal, { ackOnStdin = true } = {}) => new Pro
 // The names claimed through this server. A pull is only for those: a model must not be able to take another
 // identity's mail by naming it.
 const claimedHere = new Set();
-// Bus mailboxes registered through this MCP server (agent IDs and names). Acking wait,
-// bus_ack, and takeover are restricted to mailboxes registered in this session so a model
-// cannot consume or acknowledge another agent's bus mailbox.
-const claimedBus = new Set();
+// Bus mailboxes registered through this MCP server, scoped strictly by canonical
+// (normalized_hub, agent_id). Acking wait, bus_ack, and takeover are restricted to
+// mailboxes registered on that exact hub in this session, and always forward the
+// canonical resolved agent_id and --hub=<claimed_hub> to the CLI.
+const claimedBusByKey = new Map();     // `${hub}\0${id}` -> { hub, id, names: Set<string> }
+const claimedBusByHubName = new Map(); // `${hub}\0${name}` -> id
+let claimedLocalHub = null;
+const normalizeBusHub = (value) => {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const trimmed = value.trim();
+  if (trimmed === "local") return "local";
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return trimmed.replace(/\/+$/, "").toLowerCase();
+    return `${u.protocol}//${u.host}`.toLowerCase();
+  } catch {
+    return trimmed.replace(/\/+$/, "").toLowerCase();
+  }
+};
 const recordClaimedBus = (out, a) => {
   try {
     const parsed = JSON.parse(out);
     if (parsed?.ok && (parsed.kind === "mailbox" || a.kind === "mailbox" || a.kind === "antigravity")) {
-      if (typeof parsed.id === "string" && parsed.id) claimedBus.add(parsed.id);
-      if (typeof parsed.name === "string" && parsed.name) claimedBus.add(parsed.name);
-      if (typeof a.name === "string" && a.name) claimedBus.add(a.name);
+      const hub = normalizeBusHub(parsed.hub) || normalizeBusHub(a.hub);
+      const id = typeof parsed.id === "string" && parsed.id ? parsed.id : null;
+      if (hub && hub !== "local" && id) {
+        if (a.hub === "local" || /^http:\/\/(?:127\.0\.0\.1|\[::1\]):/.test(hub)) claimedLocalHub = hub;
+        const key = `${hub}\0${id}`;
+        const entry = claimedBusByKey.get(key) ?? { hub, id, names: new Set() };
+        for (const candidate of [parsed.name, a.name]) {
+          if (typeof candidate === "string" && candidate) {
+            const nameKey = `${hub}\0${candidate}`;
+            const prevId = claimedBusByHubName.get(nameKey);
+            if (prevId && prevId !== id) claimedBusByKey.get(`${hub}\0${prevId}`)?.names.delete(candidate);
+            entry.names.add(candidate);
+            claimedBusByHubName.set(nameKey, id);
+          }
+        }
+        claimedBusByKey.set(key, entry);
+      }
     }
   } catch { /* non-JSON output */ }
   return out;
 };
 const releaseClaimedBus = (out, a) => {
+  let retiredId = null;
   try {
     const parsed = JSON.parse(out);
-    if (typeof parsed?.agent === "string") claimedBus.delete(parsed.agent);
+    if (typeof parsed?.agent === "string" && parsed.agent) retiredId = parsed.agent;
   } catch { /* ignore */ }
-  if (typeof a.target === "string") claimedBus.delete(a.target);
+  const normHub = normalizeBusHub(a.hub);
+  const reqHub = normHub === "local" ? claimedLocalHub : normHub;
+  for (const [key, entry] of [...claimedBusByKey.entries()]) {
+    if (reqHub && entry.hub !== reqHub) continue;
+    const matches = retiredId
+      ? entry.id === retiredId
+      : (typeof a.target === "string" && (entry.id === a.target || entry.names.has(a.target)));
+    if (!matches) continue;
+    claimedBusByKey.delete(key);
+    for (const name of entry.names) {
+      if (claimedBusByHubName.get(`${entry.hub}\0${name}`) === entry.id) {
+        claimedBusByHubName.delete(`${entry.hub}\0${name}`);
+      }
+    }
+  }
   return out;
+};
+const resolveClaimedBus = (a) => {
+  if (!a.target) return { entry: null, reason: "missing_target" };
+  const normHub = normalizeBusHub(a.hub);
+  if (normHub !== null) {
+    const reqHub = normHub === "local" ? claimedLocalHub : normHub;
+    if (!reqHub) return { entry: null, reason: "hub_mismatch" };
+    const direct = claimedBusByKey.get(`${reqHub}\0${a.target}`);
+    if (direct) return { entry: direct, reason: null };
+    const byNameId = claimedBusByHubName.get(`${reqHub}\0${a.target}`);
+    if (byNameId) {
+      const entry = claimedBusByKey.get(`${reqHub}\0${byNameId}`);
+      if (entry) return { entry, reason: null };
+    }
+    return { entry: null, reason: "hub_mismatch" };
+  }
+  const matches = [];
+  for (const entry of claimedBusByKey.values()) {
+    if (entry.id === a.target || entry.names.has(a.target)) matches.push(entry);
+  }
+  if (matches.length === 1) return { entry: matches[0], reason: null };
+  if (matches.length > 1) return { entry: null, reason: "ambiguous_hub" };
+  return { entry: null, reason: "not_claimed" };
 };
 const busWaitRefusal = (a) => {
   const needsOwnership = a.no_ack !== true || a.takeover === true;
   if (!needsOwnership) return null;
-  if (!a.target) {
+  const { entry, reason } = resolveClaimedBus(a);
+  if (entry) return null;
+  if (reason === "missing_target") {
     return "bus_wait (with acking or takeover) requires an explicit target registered by this session via bus_register (kind: mailbox or antigravity). Use bus_inbox or bus_wait with no_ack: true to inspect read-only.";
   }
-  if (!claimedBus.has(a.target)) {
-    return `bus_wait with acking or takeover is only allowed for a mailbox this session registered with bus_register (kind: mailbox or antigravity). If ${a.target} is your own mailbox, call bus_register for it first; use bus_inbox or bus_wait with no_ack: true to inspect read-only.`;
+  if (reason === "ambiguous_hub") {
+    return `mailbox ${a.target} was registered on multiple hubs in this session; specify hub explicitly for bus_wait.`;
   }
-  return null;
+  return `bus_wait with acking or takeover is only allowed for a mailbox this session registered on ${a.hub ? `hub ${a.hub}` : "that hub"} with bus_register (kind: mailbox or antigravity). If ${a.target} is your own mailbox on that hub, call bus_register for it first; use bus_inbox or bus_wait with no_ack: true to inspect read-only.`;
 };
 const busAckRefusal = (a) => {
   if (a.through !== undefined && a.all) return "choose through or all, not both";
   if (a.through === undefined && a.all !== true) {
     return "bus_ack requires explicit through (sequence number) or all: true so unseen mail is never acknowledged accidentally.";
   }
-  if (!a.target || !claimedBus.has(a.target)) {
-    return `bus_ack is only allowed for a mailbox this session registered with bus_register (kind: mailbox or antigravity). Call bus_register for ${a.target || "your mailbox"} first.`;
+  const { entry, reason } = resolveClaimedBus(a);
+  if (entry) return null;
+  if (reason === "ambiguous_hub") {
+    return `mailbox ${a.target} was registered on multiple hubs in this session; specify hub explicitly for bus_ack.`;
   }
-  return null;
+  return `bus_ack is only allowed for a mailbox this session registered on ${a.hub ? `hub ${a.hub}` : "that hub"} with bus_register (kind: mailbox or antigravity). Call bus_register for ${a.target || "your mailbox"} on that hub first.`;
 };
 // com8_claim is a claim by the session that runs this server, for itself: the CLI is told this server's parent, checks
 // that it is one of its own parents, and the daemon binds the name to it only when it is a live Claude Code session.
@@ -212,8 +283,8 @@ export const TOOLS = [
 
   // Bus mailbox & retirement tools (appended to preserve tools/list contract order).
   { name: "bus_inbox", desc: "Read messages from a local bus mailbox without consuming or acknowledging them. Defaults to unread messages; set all: true for full history or tail for the last N matching messages. Zero network calls.", schema: { target: busTarget.optional().describe("registered mailbox name or agent ID (optional only when strictly one registered mailbox exists)"), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only"), all: z.boolean().optional().describe("include already-acknowledged messages"), tail: z.number().int().min(1).max(1000).optional().describe("return only the last N matching messages") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "inbox", ...(a.all ? ["--all"] : []), ...(a.tail !== undefined ? [`--tail=${a.tail}`] : []), "--json", ...(a.target ? ["--", a.target] : [])] },
-  { name: "bus_ack", desc: "Explicitly acknowledge unread messages in a local bus mailbox registered by this session, advancing cursor.json monotonically and updating unread summary counts. Requires explicit target and either through (sequence number) or all: true. Zero network calls.", schema: { target: busTarget.describe("registered mailbox name or agent ID owned by this session via bus_register"), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only"), through: z.number().int().min(0).optional().describe("acknowledge messages up through this sequence number"), all: z.boolean().optional().describe("acknowledge all currently stored messages") }, refusal: busAckRefusal, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "ack", ...(a.through !== undefined ? [`--through=${a.through}`] : []), ...(a.all ? ["--all"] : []), "--json", "--", a.target] },
-  { name: "bus_wait", desc: "Wait for unread messages in a local bus mailbox (for Antigravity and headless sessions without a native socket push). Returns unread mail immediately or blocks locally with zero network calls while the bus worker polls the hub. Acking waits and takeover require an explicit target registered by this session via bus_register (kind: mailbox or antigravity). Mail is acknowledged only after this server receives stdout and the call has not been cancelled; if cancelled before arrival, nothing is acknowledged and the next wait delivers it again (deduplicate by msg_id). Because a late cancel/timeout right after stdout reaches this server can still acknowledge that batch, check bus_inbox once after a cancelled or timed-out wait, or use strict two-phase acknowledgement (no_ack: true followed by bus_ack with through: SEQ).", schema: { target: busTarget.optional().describe("registered mailbox name or agent ID (required for acking wait or takeover; must be registered by this session via bus_register)"), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only"), timeout: busWaitSeconds.optional().describe("seconds to wait, 0 to 86400 (default 60)"), no_ack: z.boolean().optional().describe("return unread messages without advancing the read cursor"), takeover: z.boolean().optional().describe("replace an existing waiter holding wait.lock (requires target owned by this session)") }, refusal: busWaitRefusal, pull: () => true, ackOnStdin: (a) => a.no_ack !== true, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "wait", `--timeout=${a.timeout ?? 60}`, ...(a.no_ack ? ["--no-ack"] : []), ...(a.takeover ? ["--takeover"] : []), "--json", ...(a.target ? ["--", a.target] : [])], timeoutMs: (a) => ((a.timeout ?? 60) + 30) * 1000 },
+  { name: "bus_ack", desc: "Explicitly acknowledge unread messages in a local bus mailbox registered by this session, advancing cursor.json monotonically and updating unread summary counts. Requires explicit target and either through (sequence number) or all: true. Zero network calls.", schema: { target: busTarget.describe("registered mailbox name or agent ID owned by this session via bus_register"), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only"), through: z.number().int().min(0).optional().describe("acknowledge messages up through this sequence number"), all: z.boolean().optional().describe("acknowledge all currently stored messages") }, refusal: busAckRefusal, argv: (a) => { const resolved = resolveClaimedBus(a).entry; const hub = resolved ? resolved.hub : a.hub; const target = resolved ? resolved.id : a.target; return ["bus", ...(hub ? [`--hub=${hub}`] : []), "ack", ...(a.through !== undefined ? [`--through=${a.through}`] : []), ...(a.all ? ["--all"] : []), "--json", "--", target]; } },
+  { name: "bus_wait", desc: "Wait for unread messages in a local bus mailbox (for Antigravity and headless sessions without a native socket push). Returns unread mail immediately or blocks locally with zero network calls while the bus worker polls the hub. Acking waits and takeover require an explicit target registered by this session via bus_register (kind: mailbox or antigravity). Mail is acknowledged only after this server receives stdout and the call has not been cancelled; if cancelled before arrival, nothing is acknowledged and the next wait delivers it again (deduplicate by msg_id). Because a late cancel/timeout right after stdout reaches this server can still acknowledge that batch, check bus_inbox once after a cancelled or timed-out wait, or use strict two-phase acknowledgement (no_ack: true followed by bus_ack with through: SEQ).", schema: { target: busTarget.optional().describe("registered mailbox name or agent ID (required for acking wait or takeover; must be registered by this session via bus_register)"), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only"), timeout: busWaitSeconds.optional().describe("seconds to wait, 0 to 86400 (default 60)"), no_ack: z.boolean().optional().describe("return unread messages without advancing the read cursor"), takeover: z.boolean().optional().describe("replace an existing waiter holding wait.lock (requires target owned by this session)") }, refusal: busWaitRefusal, pull: () => true, ackOnStdin: (a) => a.no_ack !== true, argv: (a) => { const needsOwnership = a.no_ack !== true || a.takeover === true; const resolved = needsOwnership ? resolveClaimedBus(a).entry : null; const hub = resolved ? resolved.hub : a.hub; const target = resolved ? resolved.id : a.target; return ["bus", ...(hub ? [`--hub=${hub}`] : []), "wait", `--timeout=${a.timeout ?? 60}`, ...(a.no_ack ? ["--no-ack"] : []), ...(a.takeover ? ["--takeover"] : []), "--json", ...(target ? ["--", target] : [])]; }, timeoutMs: (a) => ((a.timeout ?? 60) + 30) * 1000 },
   { name: "bus_retire", desc: "Retire a bus agent owned by this device, leaving every bus, stopping worker heartbeats/polling, removing its unread summary entry, and releasing registration quota. History is kept and the same session can register again.", schema: { target: busTarget.optional().describe("self (default), registered mailbox/agent name, or agent ID"), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "retire", "--", a.target ?? "self"], result: releaseClaimedBus },
 
 ];

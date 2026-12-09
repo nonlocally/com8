@@ -341,6 +341,17 @@ try {
       busGuard.child.kill();
       for (const { timer } of busGuard.pending.values()) clearTimeout(timer);
     }
+    // N2: claimedBus is strictly hub-scoped — registering mcp-mbox-b on busHub MUST NOT grant
+    // acking wait, takeover, or bus_ack for the same name on a different hub!
+    for (const [tool, args] of [
+      ["bus_wait", { target: "mcp-mbox-b", hub: "https://other-hub.invalid", timeout: 5 }],
+      ["bus_wait", { target: "mcp-mbox-b", hub: "https://other-hub.invalid", timeout: 5, no_ack: true, takeover: true }],
+      ["bus_ack", { target: "mcp-mbox-b", hub: "https://other-hub.invalid", all: true }],
+    ]) {
+      const crossHub = (await rpc("tools/call", { name: tool, arguments: args })).result;
+      assert(crossHub.isError && /bus_register/.test(crossHub.content[0].text), `${tool} must refuse cross-hub access: ${crossHub.content[0].text}`);
+    }
+    assert.equal(JSON.parse(await call("bus_inbox", { target: "mcp-mbox-b", hub: busHub })).unread_count, 1, "cross-hub refusals leave mail untouched");
     // Should-Fix #4: bus_ack requires explicit through or all: true (empty ack refused).
     const emptyAck = (await rpc("tools/call", { name: "bus_ack", arguments: { target: "mcp-mbox-b", hub: busHub } })).result;
     assert(emptyAck.isError && /through|all/.test(emptyAck.content[0].text), `empty bus_ack must be refused: ${emptyAck.content[0].text}`);
@@ -357,13 +368,22 @@ try {
     const dashName = JSON.parse(await call("bus_register", { kind: "mailbox", name: "-dashbox", description: "--help", bus: "general", hub: busHub }));
     assert.equal(dashName.name, "-dashbox");
     await call("bus_retire", { target: dashName.id, hub: busHub });
-    // Real consuming bus_wait hands over the mail and advances cursor via --ack-on-stdin.
-    const consumedWait = JSON.parse(await call("bus_wait", { target: "mcp-mbox-b", hub: busHub, timeout: 15 }));
+    // Real consuming bus_wait with hub omitted forwards canonical claimed (hub, agent_id) and advances cursor via --ack-on-stdin.
+    const consumedWait = JSON.parse(await call("bus_wait", { target: "mcp-mbox-b", timeout: 15 }));
     assert.equal(consumedWait.messages.length, 1);
     assert.equal(consumedWait.messages[0].msg_id, busSent.id);
     assert.equal(JSON.parse(await call("bus_inbox", { target: "mcp-mbox-b", hub: busHub })).unread_count, 0);
+    // Verify bus_ack with hub: "local" also matches claimedLocalHub and clears unread mail.
+    await call("bus_send", { target: mboxB.id, from: "mcp-mbox-a", bus: "general", hub: busHub, message: "second for local ack" });
+    const waitSecond = JSON.parse(await call("bus_wait", { target: "mcp-mbox-b", hub: "local", timeout: 15, no_ack: true }));
+    assert.equal(waitSecond.messages.length, 1);
+    const ackLocal = JSON.parse(await call("bus_ack", { target: "mcp-mbox-b", hub: "local", through: waitSecond.messages[0].seq }));
+    assert.equal(ackLocal.unread_count, 0);
     await call("bus_retire", { target: "mcp-mbox-a", hub: busHub });
     await call("bus_retire", { target: "mcp-mbox-b", hub: busHub });
+    // After bus_retire, mcp-mbox-b is removed from claimedBus and subsequent bus_ack is refused.
+    const retiredAck = (await rpc("tools/call", { name: "bus_ack", arguments: { target: "mcp-mbox-b", hub: busHub, all: true } })).result;
+    assert(retiredAck.isError && /bus_register/.test(retiredAck.content[0].text), `retired mailbox must be removed from claimedBus: ${retiredAck.content[0].text}`);
     spawnSync(cli, ["bus", "stop"], { env, encoding: "utf8", timeout: 15000 });
   } finally {
     staleDaemon.close();

@@ -948,11 +948,13 @@ class MailboxAdapterTest(unittest.TestCase):
 
         meta = json.loads((mdir / "meta.json").read_text())
         self.assertEqual((meta["head_seq"], meta["inbox_lines"]), (2, 2))
+        self.assertEqual(meta["inbox_bytes"], (mdir / "inbox.jsonl").stat().st_size)
         self.assertEqual(meta["recent_msg_ids"], ["m_seed_1", "m_seed_2"])
         summary = json.loads((bus.state_dir() / "mailboxes/summary.json").read_text())
         s_entry = summary["agents"]["%s:%s" % (bus.mailbox_hub_hash(hub), aid)]
         self.assertNotIn("recent_msg_ids", s_entry)
         self.assertNotIn("inbox_lines", s_entry)
+        self.assertNotIn("inbox_bytes", s_entry)
 
         # Seed 2000 lines with acked_seq=1950 (50 unread), then append 1 more -> triggers compaction (>2000)!
         now = time.time()
@@ -972,7 +974,9 @@ class MailboxAdapterTest(unittest.TestCase):
         bus._write_mailbox_json(mdir / "cursor.json", {"version": 1, "acked_seq": 1950, "updated_at": now})
         bus._write_mailbox_json(mdir / "meta.json", {
             **meta, "head_seq": 2000, "acked_seq": 1950, "unread_count": 50,
-            "unread_senders": ["s (alice)"], "inbox_lines": 2000, "recent_msg_ids": recent_ids[-2048:],
+            "unread_senders": ["s (alice)"], "inbox_lines": 2000,
+            "inbox_bytes": (mdir / "inbox.jsonl").stat().st_size,
+            "recent_msg_ids": recent_ids[-2048:],
         })
 
         # Append #2001 -> inbox_lines becomes 2001 (>2000) with acked_seq=1950 -> compacts to 200 acked + 51 unread = 251!
@@ -984,9 +988,63 @@ class MailboxAdapterTest(unittest.TestCase):
         meta_after = json.loads((mdir / "meta.json").read_text())
         self.assertEqual((meta_after["head_seq"], meta_after["acked_seq"], meta_after["unread_count"]), (2001, 1950, 51))
         self.assertEqual(meta_after["inbox_lines"], 251)
+        self.assertEqual(meta_after["inbox_bytes"], (mdir / "inbox.jsonl").stat().st_size)
         # Compacted old acked msg_id (e.g. m_bulk_1000) is STILL deduplicated in O(1) via recent_msg_ids!
         bus.deliver(record, {"id": "m_bulk_1000", "target": aid, "bus": "general", "message": "old dup", "sender": sender})
         self.assertEqual(json.loads((mdir / "meta.json").read_text())["head_seq"], 2001)
+
+    def test_inbox_bytes_detects_stale_meta_after_failed_meta_write(self):
+        hub = "https://stale-meta.example"
+        aid = "a_" + "9" * 32
+        record = {"id": aid, "kind": "mailbox", "url": hub, "name": "agy-stale", "buses": ["general"]}
+        bus.mailbox_ensure(record, bus="general")
+        mdir = bus.mailbox_dir(hub, aid)
+        sender = {"id": "a_s", "name": "s", "user": "alice", "device": "d", "device_id": "p_1"}
+
+        bus.deliver(record, {"id": "m_sm_1", "target": aid, "bus": "general", "message": "one", "sender": sender})
+        meta1 = json.loads((mdir / "meta.json").read_text())
+        self.assertEqual(meta1["head_seq"], 1)
+        self.assertEqual(meta1["inbox_bytes"], (mdir / "inbox.jsonl").stat().st_size)
+
+        real_write_json = bus._write_mailbox_json
+
+        def fail_meta_write(path, value):
+            if Path(path).name == "meta.json":
+                raise OSError("simulated ENOSPC on meta.json")
+            return real_write_json(path, value)
+
+        # Case 1: meta.json write fails after durable append of m_sm_2; redelivery of m_sm_2
+        # MUST detect inbox_bytes mismatch, rescan inbox.jsonl, deduplicate m_sm_2, and repair meta.json!
+        with mock.patch.object(bus, "_write_mailbox_json", side_effect=fail_meta_write):
+            outcome, _ = bus.deliver(record, {"id": "m_sm_2", "target": aid, "bus": "general", "message": "two", "sender": sender})
+        self.assertEqual(outcome, "delivered")
+        stale_meta = json.loads((mdir / "meta.json").read_text())
+        self.assertEqual(stale_meta["head_seq"], 1)
+        self.assertLess(stale_meta["inbox_bytes"], (mdir / "inbox.jsonl").stat().st_size)
+
+        bus.deliver(record, {"id": "m_sm_2", "target": aid, "bus": "general", "message": "two redelivery", "sender": sender})
+        rows = [json.loads(line) for line in (mdir / "inbox.jsonl").read_text().splitlines() if line.strip()]
+        self.assertEqual([(r["seq"], r["msg_id"]) for r in rows], [(1, "m_sm_1"), (2, "m_sm_2")])
+        repaired = json.loads((mdir / "meta.json").read_text())
+        self.assertEqual(repaired["head_seq"], 2)
+        self.assertEqual(repaired["inbox_bytes"], (mdir / "inbox.jsonl").stat().st_size)
+        self.assertIn("m_sm_2", repaired["recent_msg_ids"])
+
+        # Case 2: meta.json write fails after durable append of m_sm_3; subsequent brand-new m_sm_4
+        # MUST detect inbox_bytes mismatch and assign seq=4 (never colliding with seq=3)!
+        with mock.patch.object(bus, "_write_mailbox_json", side_effect=fail_meta_write):
+            bus.deliver(record, {"id": "m_sm_3", "target": aid, "bus": "general", "message": "three", "sender": sender})
+        self.assertEqual(json.loads((mdir / "meta.json").read_text())["head_seq"], 2)
+
+        bus.deliver(record, {"id": "m_sm_4", "target": aid, "bus": "general", "message": "four", "sender": sender})
+        rows = [json.loads(line) for line in (mdir / "inbox.jsonl").read_text().splitlines() if line.strip()]
+        self.assertEqual(
+            [(r["seq"], r["msg_id"]) for r in rows],
+            [(1, "m_sm_1"), (2, "m_sm_2"), (3, "m_sm_3"), (4, "m_sm_4")],
+        )
+        repaired2 = json.loads((mdir / "meta.json").read_text())
+        self.assertEqual((repaired2["head_seq"], repaired2["inbox_lines"]), (4, 4))
+        self.assertEqual(repaired2["inbox_bytes"], (mdir / "inbox.jsonl").stat().st_size)
 
     def test_retired_mailbox_wait_refusal_hostile_msg_id_and_waiter_process_check(self):
         hub = "https://retire-check.example"

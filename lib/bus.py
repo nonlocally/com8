@@ -1987,9 +1987,14 @@ def _compact_inbox_locked(mdir, acked_seq, existing_recent=None):
     return kept, actual_head, len(kept), recent_ids
 
 
+def _inbox_file_bytes(mdir):
+    st = _check_no_symlink_file(mdir / "inbox.jsonl", must_exist=False)
+    return st.st_size if st is not None else 0
+
+
 def _build_mailbox_meta(hub, agent_id, head_seq, acked_seq, unread_count, unread_senders, now,
                         existing_meta=None, record=None, bus=None, default_owner="com8",
-                        recent_msg_ids=None, inbox_lines=None, retired=None):
+                        recent_msg_ids=None, inbox_lines=None, inbox_bytes=None, retired=None):
     existing_meta = existing_meta if isinstance(existing_meta, dict) else {}
     h_hash = mailbox_hub_hash(hub)
     acked_seq = max(0, min(acked_seq, head_seq))
@@ -2029,6 +2034,8 @@ def _build_mailbox_meta(hub, agent_id, head_seq, acked_seq, unread_count, unread
         meta["recent_msg_ids"] = list(recent_msg_ids)[-MAILBOX_RECENT_MSG_IDS_MAX:]
     if inbox_lines is not None:
         meta["inbox_lines"] = max(0, int(inbox_lines))
+    if inbox_bytes is not None:
+        meta["inbox_bytes"] = max(0, int(inbox_bytes))
     if retired is not None:
         meta["retired"] = bool(retired)
     elif isinstance(existing_meta.get("retired"), bool):
@@ -2059,7 +2066,7 @@ def mailbox_ensure(record, bus=None):
             hub, agent_id, head_seq, acked_seq, len(unread_entries),
             _mailbox_unread_senders(unread_entries), now,
             existing_meta=existing_meta, record=record, bus=bus, default_owner="com8",
-            recent_msg_ids=recent_ids, inbox_lines=len(entries), retired=False,
+            recent_msg_ids=recent_ids, inbox_lines=len(entries), inbox_bytes=_inbox_file_bytes(mdir), retired=False,
         )
         _best_effort_write_meta(mdir, meta)
         _best_effort_update_summary(meta=meta)
@@ -2081,6 +2088,7 @@ def mailbox_append(record, envelope):
             existing_meta = _read_mailbox_json(mdir / "meta.json", None)
         except (BusError, OSError, ValueError):
             existing_meta = None
+        current_inbox_bytes = _inbox_file_bytes(mdir)
 
         can_fast_path = (
             isinstance(existing_meta, dict)
@@ -2091,6 +2099,8 @@ def mailbox_append(record, envelope):
             and existing_meta["acked_seq"] == acked_seq
             and type(existing_meta.get("inbox_lines")) is int
             and existing_meta["inbox_lines"] >= 0
+            and type(existing_meta.get("inbox_bytes")) is int
+            and existing_meta["inbox_bytes"] == current_inbox_bytes
             and type(existing_meta.get("unread_count")) is int
             and existing_meta["unread_count"] >= 0
             and isinstance(existing_meta.get("unread_senders"), list)
@@ -2127,13 +2137,13 @@ def mailbox_append(record, envelope):
             try:
                 _write_all(fd, line_bytes)
                 os.fsync(fd)
+                return os.fstat(fd).st_size
             finally:
                 os.close(fd)
 
         appended = None
+        inbox_bytes = current_inbox_bytes
         if can_fast_path:
-            # Verify inbox.jsonl is not a symlink or FIFO before skipping read.
-            _check_no_symlink_file(mdir / "inbox.jsonl", must_exist=False)
             recent_ids = [m for m in existing_meta["recent_msg_ids"] if isinstance(m, str) and m]
             head_seq = existing_meta["head_seq"]
             inbox_lines = existing_meta["inbox_lines"]
@@ -2142,7 +2152,7 @@ def mailbox_append(record, envelope):
             if msg_id not in set(recent_ids):
                 next_seq = head_seq + 1
                 entry = _make_entry(next_seq)
-                _append_entry_durable(entry)
+                inbox_bytes = _append_entry_durable(entry)
                 head_seq = next_seq
                 inbox_lines += 1
                 unread_count += 1
@@ -2164,7 +2174,7 @@ def mailbox_append(record, envelope):
             if msg_id not in all_seen:
                 next_seq = head_seq + 1
                 entry = _make_entry(next_seq)
-                _append_entry_durable(entry)
+                inbox_bytes = _append_entry_durable(entry)
                 entries.append(entry)
                 head_seq = next_seq
                 inbox_lines += 1
@@ -2183,6 +2193,7 @@ def mailbox_append(record, envelope):
                 kept, actual_head, inbox_lines, recent_ids = _compact_inbox_locked(
                     mdir, acked_seq, existing_recent=recent_ids
                 )
+                inbox_bytes = _inbox_file_bytes(mdir)
                 head_seq = max(head_seq, actual_head)
                 unread_entries = [e for e in kept if type(e.get("seq")) is int and e["seq"] > acked_seq]
                 unread_count = len(unread_entries)
@@ -2195,7 +2206,7 @@ def mailbox_append(record, envelope):
             hub, agent_id, head_seq, acked_seq, unread_count, unread_senders, now,
             existing_meta=existing_meta, record=record,
             bus=str(envelope.get("bus") or ""), default_owner="com8",
-            recent_msg_ids=recent_ids, inbox_lines=inbox_lines, retired=False,
+            recent_msg_ids=recent_ids, inbox_lines=inbox_lines, inbox_bytes=inbox_bytes, retired=False,
         )
         _best_effort_write_meta(mdir, meta)
         _best_effort_update_summary(meta=meta)
@@ -2240,7 +2251,7 @@ def mailbox_ack_through(hub, agent_id, through_seq=None, fallback_info=None):
             hub, agent_id, head_seq, new_acked, len(unread_entries),
             _mailbox_unread_senders(unread_entries), now,
             existing_meta=merged_meta, record=None, default_owner=merged_meta.get("owner", "com8"),
-            recent_msg_ids=recent_ids, inbox_lines=inbox_lines,
+            recent_msg_ids=recent_ids, inbox_lines=inbox_lines, inbox_bytes=_inbox_file_bytes(mdir),
         )
         _best_effort_write_meta(mdir, meta)
         _best_effort_update_summary(meta=meta)

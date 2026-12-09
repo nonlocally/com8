@@ -66,6 +66,10 @@ canonical shared local mailbox store under `<state_dir>/mailboxes/` (mode
   fast-path aggregate unread summary across all local bus mailboxes (preserving
   other tools' entries such as `nl-bus`, and removing retired agents cleanly).
 
+If a transient local mailbox storage error prevents appending an envelope, the
+worker skips the hub ACK so the broker redelivers it after its lease expires
+(up to the 60-second lease TTL) without affecting healthy sibling mailboxes.
+
 `com8 bus inbox`, `com8 bus ack`, and `com8 bus wait` perform zero network
 calls: the supervised `com8 bus worker` maintains hub connectivity. `com8 bus
 wait --ack-on-stdin` uses the same 8-second `ok` handshake as `com8 wait
