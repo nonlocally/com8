@@ -40,15 +40,21 @@ class AntigravityPluginTest(unittest.TestCase):
     def test_a_wait_runs_in_the_background_and_is_not_cut_short(self):
         server = load("mcp_config.json")["mcpServers"]["communicate"]
         self.assertEqual(server["tools"]["com8_wait"]["background"], "always")
+        self.assertEqual(server["tools"]["bus_wait"]["background"], "always")
+        self.assertIs(server["tools"]["bus_wait"]["eager"], True)
         # A negative value turns the client's own limit on a tool call off; the server bounds each call itself.
         self.assertLess(server["timeoutSeconds"], 0)
 
     def test_the_tools_the_mailbox_skill_names_are_offered_without_a_search(self):
         tools = load("mcp_config.json")["mcpServers"]["communicate"]["tools"]
         skill = (PLUGIN / "skills/communicate-antigravity/SKILL.md").read_text()
-        named = sorted(set(re.findall(r"`(com8_[a-z_]+)`", skill)))
+        named = sorted(set(re.findall(r"`((?:com8|bus)_[a-z_]+)`", skill)))
         self.assertIn("com8_wait", named)
         self.assertIn("com8_reply", named)
+        self.assertIn("bus_wait", named)
+        self.assertIn("bus_register", named)
+        self.assertIn("bus_inbox", named)
+        self.assertIn("bus_ack", named)
         for tool in named:
             with self.subTest(tool=tool):
                 self.assertIs(tools.get(tool, {}).get("eager"), True)

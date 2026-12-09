@@ -17,9 +17,13 @@ const run = async (args, timeoutMs = 120000) => (await exec(communicateCli, args
 const pulls = new Set(); // how to end each pull that is running
 const endPulls = (why) => { for (const end of pulls) end(why); };
 process.on("exit", () => endPulls("this server is exiting"));
-const runPull = (args, timeoutMs, signal) => new Promise((resolve, reject) => {
+const withAckOnStdin = (args) => {
+  const cut = args.indexOf("--");
+  return cut === -1 ? [...args, "--ack-on-stdin"] : [...args.slice(0, cut), "--ack-on-stdin", ...args.slice(cut)];
+};
+const runPull = (args, timeoutMs, signal, { ackOnStdin = true } = {}) => new Promise((resolve, reject) => {
   if (signal?.aborted) { reject(new Error("the call was cancelled")); return; }
-  const child = spawn(communicateCli, [...args, "--ack-on-stdin"], { detached: true, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(communicateCli, ackOnStdin ? withAckOnStdin(args) : args, { detached: true, stdio: ["pipe", "pipe", "pipe"] });
   const out = [], err = [];
   let ended = null, answered = false;
   // An ended pull acknowledges nothing: its command is told nothing more, and is stopped with whatever it started.
@@ -40,9 +44,10 @@ const runPull = (args, timeoutMs, signal) => new Promise((resolve, reject) => {
   pulls.add(end);
   signal?.addEventListener("abort", cancelled, { once: true });
   child.stdin.on("error", () => {}); // the command may be gone before it is answered
+  if (!ackOnStdin) child.stdin.end();
   child.stdout.setEncoding("utf8").on("data", (part) => {
     out.push(part);
-    if (answered || !part.includes("\n")) return;
+    if (!ackOnStdin || answered || !part.includes("\n")) return;
     answered = true;
     // The whole answer is here. Say that it is being passed on, unless nobody is waiting for it any more.
     child.stdin.end(ended || signal?.aborted ? undefined : "ok\n");
@@ -55,12 +60,127 @@ const runPull = (args, timeoutMs, signal) => new Promise((resolve, reject) => {
     else if (code === 0) resolve(stdout);
     // Printed and not acknowledged: the next pull hands it over again, so it is not passed on from here as well.
     else if (code === 3) reject(new Error("the mail could not be acknowledged; pull again and it is handed over again"));
-    else reject(Object.assign(new Error(`com8 wait ended with status ${code}`), { stdout, stderr }));
+    else reject(Object.assign(new Error(`${args[0] === "bus" ? "bus" : "com8"} wait ended with status ${code}`), { stdout, stderr }));
   }));
 });
 // The names claimed through this server. A pull is only for those: a model must not be able to take another
 // identity's mail by naming it.
 const claimedHere = new Set();
+// Bus mailboxes registered through this MCP server, scoped strictly by canonical
+// (normalized_hub, agent_id). Acking wait, bus_ack, and takeover are restricted to
+// mailboxes registered on that exact hub in this session, and always forward the
+// canonical resolved agent_id and --hub=<claimed_hub> to the CLI.
+const claimedBusByKey = new Map();     // `${hub}\0${id}` -> { hub, id, names: Set<string> }
+const claimedBusByHubName = new Map(); // `${hub}\0${name}` -> id
+let claimedLocalHub = null;
+const normalizeBusHub = (value) => {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const trimmed = value.trim();
+  if (trimmed === "local") return "local";
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return trimmed.replace(/\/+$/, "").toLowerCase();
+    return `${u.protocol}//${u.host}`.toLowerCase();
+  } catch {
+    return trimmed.replace(/\/+$/, "").toLowerCase();
+  }
+};
+const recordClaimedBus = (out, a) => {
+  try {
+    const parsed = JSON.parse(out);
+    if (parsed?.ok && (parsed.kind === "mailbox" || a.kind === "mailbox" || a.kind === "antigravity")) {
+      const hub = normalizeBusHub(parsed.hub) || normalizeBusHub(a.hub);
+      const id = typeof parsed.id === "string" && parsed.id ? parsed.id : null;
+      if (hub && hub !== "local" && id) {
+        if (a.hub === "local" || /^http:\/\/(?:127\.0\.0\.1|\[::1\]):/.test(hub)) claimedLocalHub = hub;
+        const key = `${hub}\0${id}`;
+        const entry = claimedBusByKey.get(key) ?? { hub, id, names: new Set() };
+        for (const candidate of [parsed.name, a.name]) {
+          if (typeof candidate === "string" && candidate) {
+            const nameKey = `${hub}\0${candidate}`;
+            const prevId = claimedBusByHubName.get(nameKey);
+            if (prevId && prevId !== id) claimedBusByKey.get(`${hub}\0${prevId}`)?.names.delete(candidate);
+            entry.names.add(candidate);
+            claimedBusByHubName.set(nameKey, id);
+          }
+        }
+        claimedBusByKey.set(key, entry);
+      }
+    }
+  } catch { /* non-JSON output */ }
+  return out;
+};
+const releaseClaimedBus = (out, a) => {
+  let retiredId = null;
+  try {
+    const parsed = JSON.parse(out);
+    if (typeof parsed?.agent === "string" && parsed.agent) retiredId = parsed.agent;
+  } catch { /* ignore */ }
+  const normHub = normalizeBusHub(a.hub);
+  const reqHub = normHub === "local" ? claimedLocalHub : normHub;
+  for (const [key, entry] of [...claimedBusByKey.entries()]) {
+    if (reqHub && entry.hub !== reqHub) continue;
+    const matches = retiredId
+      ? entry.id === retiredId
+      : (typeof a.target === "string" && (entry.id === a.target || entry.names.has(a.target)));
+    if (!matches) continue;
+    claimedBusByKey.delete(key);
+    for (const name of entry.names) {
+      if (claimedBusByHubName.get(`${entry.hub}\0${name}`) === entry.id) {
+        claimedBusByHubName.delete(`${entry.hub}\0${name}`);
+      }
+    }
+  }
+  return out;
+};
+const resolveClaimedBus = (a) => {
+  if (!a.target) return { entry: null, reason: "missing_target" };
+  const normHub = normalizeBusHub(a.hub);
+  if (normHub !== null) {
+    const reqHub = normHub === "local" ? claimedLocalHub : normHub;
+    if (!reqHub) return { entry: null, reason: "hub_mismatch" };
+    const direct = claimedBusByKey.get(`${reqHub}\0${a.target}`);
+    if (direct) return { entry: direct, reason: null };
+    const byNameId = claimedBusByHubName.get(`${reqHub}\0${a.target}`);
+    if (byNameId) {
+      const entry = claimedBusByKey.get(`${reqHub}\0${byNameId}`);
+      if (entry) return { entry, reason: null };
+    }
+    return { entry: null, reason: "hub_mismatch" };
+  }
+  const matches = [];
+  for (const entry of claimedBusByKey.values()) {
+    if (entry.id === a.target || entry.names.has(a.target)) matches.push(entry);
+  }
+  if (matches.length === 1) return { entry: matches[0], reason: null };
+  if (matches.length > 1) return { entry: null, reason: "ambiguous_hub" };
+  return { entry: null, reason: "not_claimed" };
+};
+const busWaitRefusal = (a) => {
+  const needsOwnership = a.no_ack !== true || a.takeover === true;
+  if (!needsOwnership) return null;
+  const { entry, reason } = resolveClaimedBus(a);
+  if (entry) return null;
+  if (reason === "missing_target") {
+    return "bus_wait (with acking or takeover) requires an explicit target registered by this session via bus_register (kind: mailbox or antigravity). Use bus_inbox or bus_wait with no_ack: true to inspect read-only.";
+  }
+  if (reason === "ambiguous_hub") {
+    return `mailbox ${a.target} was registered on multiple hubs in this session; specify hub explicitly for bus_wait.`;
+  }
+  return `bus_wait with acking or takeover is only allowed for a mailbox this session registered on ${a.hub ? `hub ${a.hub}` : "that hub"} with bus_register (kind: mailbox or antigravity). If ${a.target} is your own mailbox on that hub, call bus_register for it first; use bus_inbox or bus_wait with no_ack: true to inspect read-only.`;
+};
+const busAckRefusal = (a) => {
+  if (a.through !== undefined && a.all) return "choose through or all, not both";
+  if (a.through === undefined && a.all !== true) {
+    return "bus_ack requires explicit through (sequence number) or all: true so unseen mail is never acknowledged accidentally.";
+  }
+  const { entry, reason } = resolveClaimedBus(a);
+  if (entry) return null;
+  if (reason === "ambiguous_hub") {
+    return `mailbox ${a.target} was registered on multiple hubs in this session; specify hub explicitly for bus_ack.`;
+  }
+  return `bus_ack is only allowed for a mailbox this session registered on ${a.hub ? `hub ${a.hub}` : "that hub"} with bus_register (kind: mailbox or antigravity). Call bus_register for ${a.target || "your mailbox"} on that hub first.`;
+};
 // com8_claim is a claim by the session that runs this server, for itself: the CLI is told this server's parent, checks
 // that it is one of its own parents, and the daemon binds the name to it only when it is a live Claude Code session.
 // No other tool, and no claim typed in a shell, says this.
@@ -83,10 +203,13 @@ const fail = (e) => ({ content: [{ type: "text", text: String(e.stdout || e.stde
 // Client activation is verified separately; a handshake is not a system prompt.
 const INSTRUCTIONS = `COM8 lets agents create workers, exchange messages and return actual results. Perform the tool calls for the user's request; do not hand them a list of commands. Keep address spaces distinct: com8_* tools address persistent identities and terminal seats; bus_* tools address exact registrations on a selected hub; agents_list/route/send/ask and codex_* tools use native sessions. A matching name in another space is not a substitute.
 When asked to register yourself on the bus, discover bus agents or open its dashboard, inspect bus_status first; it never starts services. Use the configured hub unless the user selected another. COM8's hosted hub at https://bus.nonlocally.org is an option alongside local and self-hosted operation. An explicit request for that hub requires enrollment there: inspect bus_status with its hub URL and use that same hub for registration/discovery/sends. If unconfigured, redeem the user-supplied personal invitation or shared event code through CLI connect --invite-stdin, or request one if absent; then register this exact session on the granted bus. Event codes intentionally support sharing with participants; keep the returned device credential private. Never silently substitute a local broker. Installation, provider login, browser sign-in and Tailscale reachability do not enroll a device. For unspecified scope without a configured hub, follow the user's stated local/shared intent or clarify it. Existing CLI connect/use commands handle enrollment and selection; see communicate-bus.
-Register the exact existing Claude socket or CODEX_THREAD_ID. If MCP lacks that context, run the equivalent CLI in this session's shell; never guess the newest session or create a replacement. General permits an unpublished exact local sender on an enrolled device to initiate to a published recipient. Private buses require explicit membership; joining one does not also join general. Preserve the originating hub, recipient ID and reply command; bus_reply keeps the original participants and fixed 24-hour window. Names, email addresses and device labels do not establish account ownership. Keep invitations, credentials and dashboard fragment tokens private.
+Register the exact existing Claude socket or CODEX_THREAD_ID, or for Antigravity / headless sessions without a native socket, register with kind: "mailbox" (or "antigravity") and an explicit name or session and receive mail via bus_wait / bus_inbox / bus_ack. If MCP lacks native session context, run the equivalent CLI in this session's shell; never guess the newest session or create a replacement. General permits an unpublished exact local sender on an enrolled device to initiate to a published recipient. Private buses require explicit membership; joining one does not also join general. Preserve the originating hub, recipient ID and reply command; bus_reply keeps the original participants and fixed 24-hour window. Names, email addresses and device labels do not establish account ownership. Keep invitations, credentials and dashboard fragment tokens private.
 For a new worker, inspect com8_status and com8_agents; start the local daemon when needed, then com8_spawn in the intended project. When the user selects GLM or another configured model, inspect com8_model_list and pass the exact connection as model_connection; this powers the coding client itself and does not change its ordinary subscription defaults. com8_model_doctor checks catalog access, not successful inference. Never fall back to another model or ask for API keys in messages; private connection setup uses the CLI's hidden prompt, key file or stdin. Its seat driver creates the configured tmux session (default server com8, session com8-seats). Verify Claude adoption and a live, unambiguous native route. A spawned Codex durable name is not automatically a queue binding: establish its exact thread before using the native/bus queue. Missing tools, login or routing are blockers, not successful execution. Use com8_ask with a claimed task sender and the supplied reply token for a verified durable recipient. Return its actual answer; follow com8-core for details.
 A stored message, queue receipt and model reply are different results. Queueing does not prove consumption or desktop wake. Report held, refused, unavailable or timed-out delivery without blind retries. A process restart does not prove restored conversation state; legacy natural-reply fallback is not explicit correlation. Terminal input is separate permission to execute commands; remote seat control and keyboard relay require their existing grants. Claim release, process termination and deletion of saved data remain distinct. Terminal/mesh profiles are optional; the bus dashboard, graph and human inbox remain available.`;
 const identityName = z.string().regex(/^[a-z0-9][a-z0-9._-]*$/);
+// Bus positional targets/IDs cannot start with '-' or contain control characters, preventing option injection.
+const busTarget = z.string().min(1).max(256).regex(/^[^-\x00-\x1f\x7f][^\x00-\x1f\x7f]*$/,
+  "must not start with '-' or contain control characters");
 // A codex thread names a file in the codex state folder; lib/codex.sh refuses
 // anything else too, wherever it is called from. This makes the error early.
 const codexThread = z.string().regex(/^[A-Za-z0-9._-]+$/, "a codex thread name uses letters, digits and . _ - only");
@@ -99,6 +222,7 @@ const seconds = z.number().min(0.1).max(600);
 // A pull of unread mail may last a day: it is ended with its call, and takes no mail that was not passed on.
 // A plain wait keeps the bound of the other blocking tools; waitRefusal says so.
 const waitSeconds = z.number().min(0.1).max(86400);
+const busWaitSeconds = z.number().min(0).max(86400);
 // The CLI prints the dashboard link with this device's bus credential in its
 // fragment. That link belongs in the person's own browser, never in a transcript.
 const dashboardResult = (out, a) => {
@@ -120,17 +244,17 @@ export const TOOLS = [
   { name: "status", desc: "Active bridges, codex peers, and wakes started by communicate on this machine.", schema: {}, argv: () => ["status"] },
   { name: "ask", desc: "Ask any agent by name and WAIT for the reply. Works on Claude sessions/peers and on local Codex sessions (by native thread name). The delivered question carries an in-band [reply-to ...] block teaching the receiver exactly how to answer, so nothing needs to be installed on their side.", schema: { name: z.string(), message: z.string(), timeout: z.number().optional().describe("seconds to wait (default 90)") }, argv: (a) => ["ask", a.name, "--timeout", String(a.timeout ?? 90), "--", a.message], timeoutMs: (a) => ((a.timeout ?? 90) + 30) * 1000 },
   { name: "card_set", desc: "Set a legacy socket-roster card (Claude sidecar identity). Cards beat chat titles in that roster and survive resumes. For explicit bus registrations, use bus_register with description instead.", schema: { name: z.string().describe("agent name, or 'self'"), what: z.string().optional(), ask_me_for: z.string().optional() }, argv: (a) => ["card", "set", a.name, ...(a.what ? ["--what", a.what] : []), ...(a.ask_me_for ? ["--ask-me-for", a.ask_me_for] : [])] },
-  { name: "bus_register", desc: "Inspect bus_status first, then publish this existing agent on general for discovery and incoming requests, or explicitly join a private named bus. Defaults to self/general; a named bus joins only that bus. Resolves the current Claude socket or CODEX_THREAD_ID, never creates a replacement agent. Sessions with auto-accept (crossSessionInbound: \"accept\", including COM8-spawned Claude workers) or permission-bypass flags are refused on general or event-code buses unless restricted with allow_from (non-wildcard) or explicitly overridden with allow_untrusted. If identity is unavailable through MCP, run the equivalent CLI inside the session shell.", schema: { hub: z.string().optional().describe("connected broker origin, or local; selects this operation only"), target: z.string().optional().describe("self (default), or exact local agent name"), bus: z.string().optional(), name: z.string().optional().describe("bus display alias"), session: z.string().optional().describe("verified existing session ID; never guess"), kind: z.enum(["codex", "claude"]).optional(), description: z.string().optional(), allow_from: z.array(z.string()).optional().describe("restrict local inbound delivery to broker-attested sender users or glob patterns; satisfies the auto-accept guard on shared or event-code buses when non-wildcard"), allow_untrusted: z.boolean().optional().describe("explicitly allow publishing an auto-accept or permission-bypass session on general or event-code buses") }, argv: (a) => ["bus", ...(a.hub ? ["--hub", a.hub] : []), "register", a.target ?? "self", "--bus", a.bus ?? "general", ...(a.name ? ["--name", a.name] : []), ...(a.session ? ["--session", a.session] : []), ...(a.kind ? ["--kind", a.kind] : []), ...(a.description ? ["--description", a.description] : []), ...(a.allow_from?.length ? a.allow_from.flatMap((p) => ["--allow-from", p]) : []), ...(a.allow_untrusted ? ["--allow-untrusted"] : [])] },
-  { name: "bus_list", desc: "Inspect bus_status first, then list buses visible to this device on the selected broker. General is local to that broker, not an internet-wide directory.", schema: { hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? ["--hub", a.hub] : []), "list", "--json"] },
-  { name: "bus_agents", desc: "Inspect bus_status first, then list registered agents and their membership/status on the selected bus broker. Codex queueable means an exact existing thread can receive queued turns; it does not prove an active agent.", schema: { bus: z.string().optional(), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? ["--hub", a.hub] : []), "agents", ...(a.bus ? ["--bus", a.bus] : []), "--json"] },
-  { name: "bus_leave", desc: "Remove this session's membership in one bus.", schema: { target: z.string().optional().describe("self (default), or registered agent ID"), bus: z.string().optional(), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? ["--hub", a.hub] : []), "leave", a.target ?? "self", "--bus", a.bus ?? "general"] },
-  { name: "bus_send", desc: "Initiate a conversation with a published recipient. General permits any exact local agent on an enrolled device without publishing the sender; private buses require both agents to join. Use bus_reply for answers. Returns a receipt, not an agent answer.", schema: { target: z.string(), message: z.string(), bus: z.string().optional(), from: z.string().optional().describe("self (default), or sender registration ID owned by this device"), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? ["--hub", a.hub] : []), "send", a.target, "--bus", a.bus ?? "general", "--from", a.from ?? "self", "--", a.message] },
-  { name: "bus_receipt", desc: "Inspect delivery status for a bus message receipt. Distinguishes gateway acceptance from endpoint delivery or Codex queueing; does not assert an answer.", schema: { id: z.string(), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? ["--hub", a.hub] : []), "receipt", a.id] },
-  { name: "bus_status", desc: "Inspect this device's selected broker and worker without starting services. configured:false means this selection has no saved connection; it does not imply that another configured hub is absent.", schema: { hub: z.string().optional().describe("broker origin to inspect, or local; an unconnected origin reports configured:false without starting services") }, argv: (a) => ["bus", ...(a.hub ? ["--hub", a.hub] : []), "status", "--json", "--no-start"] },
-  { name: "bus_dashboard", desc: "Inspect bus_status first, then open the selected bus interface in this computer's browser (open: true) or report its address. Its authenticated link carries this device's bus credential and is never returned.", schema: { hub: z.string().optional().describe("connected broker origin, or local; selects this operation only"), open: z.boolean().optional().describe("open the authenticated dashboard in this computer's default browser") }, argv: (a) => ["bus", ...(a.hub ? ["--hub", a.hub] : []), "dashboard", ...(a.open ? ["--open"] : [])], result: dashboardResult },
-  { name: "bus_create", desc: "Inspect bus_status first, then create a named bus using broker-administrator credentials, including the local owner. Ordinary enrolled device tokens cannot create buses. Admitted hosted users create their own project buses in the signed-in dashboard, then enroll devices and register agents there; see communicate-bus.", schema: { name: z.string(), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? ["--hub", a.hub] : []), "create", a.name] },
-  { name: "bus_device", desc: "Refresh this installation's device metadata or display name on the selected broker. Stable device identity and administrator-assigned account ownership do not change. Only this machine's hostname, platform, and optional Tailscale Self names are collected.", schema: { name: z.string().optional().describe("new display label for this device"), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? ["--hub", a.hub] : []), "device", ...(a.name ? ["--name", a.name] : [])] },
-  { name: "bus_reply", desc: "Reply to a message received by this exact agent, within its original participants and bus. The conversation expires 24 hours after initiation; replies do not extend it. This permits replies to unpublished general senders without publishing them.", schema: { id: z.string().describe("received message ID"), message: z.string(), from: z.string().optional().describe("self (default), or original recipient registration ID owned by this device"), hub: z.string().optional().describe("originating connected broker; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? ["--hub", a.hub] : []), "reply", a.id, "--from", a.from ?? "self", "--", a.message] },
+  { name: "bus_register", desc: "Inspect bus_status first, then publish this existing agent on general for discovery and incoming requests, or explicitly join a private named bus. Defaults to self/general; a named bus joins only that bus. Resolves the current Claude socket or CODEX_THREAD_ID, or registers a durable local mailbox adapter with kind: \"mailbox\" (or \"antigravity\" alias) and an explicit name or session for Antigravity / headless sessions; never creates a replacement native agent. Sessions with auto-accept (crossSessionInbound: \"accept\", including COM8-spawned Claude workers) or permission-bypass flags are refused on general or event-code buses unless restricted with allow_from (non-wildcard) or explicitly overridden with allow_untrusted. If identity is unavailable through MCP, run the equivalent CLI inside the session shell.", schema: { hub: z.string().optional().describe("connected broker origin, or local; selects this operation only"), target: busTarget.optional().describe("self (default), or exact local agent name"), bus: z.string().optional(), name: z.string().optional().describe("bus display alias (required with kind: mailbox/antigravity unless session is given)"), session: z.string().optional().describe("verified existing session ID or explicit mailbox session key; never guess"), kind: z.enum(["claude", "codex", "mailbox", "antigravity"]).optional().describe("claude, codex, mailbox, or antigravity (alias for mailbox)"), description: z.string().optional(), allow_from: z.array(z.string()).optional().describe("restrict local inbound delivery to broker-attested sender users or glob patterns; satisfies the auto-accept guard on shared or event-code buses when non-wildcard"), allow_untrusted: z.boolean().optional().describe("explicitly allow publishing an auto-accept or permission-bypass session on general or event-code buses") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "register", `--bus=${a.bus ?? "general"}`, ...(a.name ? [`--name=${a.name}`] : []), ...(a.session ? [`--session=${a.session}`] : []), ...(a.kind ? [`--kind=${a.kind}`] : []), ...(a.description ? [`--description=${a.description}`] : []), ...(a.allow_from?.length ? a.allow_from.map((p) => `--allow-from=${p}`) : []), ...(a.allow_untrusted ? ["--allow-untrusted"] : []), "--", a.target ?? "self"], result: recordClaimedBus },
+  { name: "bus_list", desc: "Inspect bus_status first, then list buses visible to this device on the selected broker. General is local to that broker, not an internet-wide directory.", schema: { hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "list", "--json"] },
+  { name: "bus_agents", desc: "Inspect bus_status first, then list registered agents and their membership/status on the selected bus broker. Codex queueable means an exact existing thread can receive queued turns; it does not prove an active agent.", schema: { bus: z.string().optional(), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "agents", ...(a.bus ? [`--bus=${a.bus}`] : []), "--json"] },
+  { name: "bus_leave", desc: "Remove this session's membership in one bus.", schema: { target: busTarget.optional().describe("self (default), or registered agent ID"), bus: z.string().optional(), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "leave", `--bus=${a.bus ?? "general"}`, "--", a.target ?? "self"] },
+  { name: "bus_send", desc: "Initiate a conversation with a published recipient. General permits any exact local agent on an enrolled device without publishing the sender; private buses require both agents to join. Use bus_reply for answers. Returns a receipt, not an agent answer.", schema: { target: busTarget, message: z.string(), bus: z.string().optional(), from: z.string().optional().describe("self (default), or sender registration ID owned by this device"), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "send", `--bus=${a.bus ?? "general"}`, `--from=${a.from ?? "self"}`, a.target, "--", a.message] },
+  { name: "bus_receipt", desc: "Inspect delivery status for a bus message receipt. Distinguishes gateway acceptance from endpoint delivery or Codex queueing; does not assert an answer.", schema: { id: busTarget, hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "receipt", "--", a.id] },
+  { name: "bus_status", desc: "Inspect this device's selected broker and worker without starting services. configured:false means this selection has no saved connection; it does not imply that another configured hub is absent.", schema: { hub: z.string().optional().describe("broker origin to inspect, or local; an unconnected origin reports configured:false without starting services") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "status", "--json", "--no-start"] },
+  { name: "bus_dashboard", desc: "Inspect bus_status first, then open the selected bus interface in this computer's browser (open: true) or report its address. Its authenticated link carries this device's bus credential and is never returned.", schema: { hub: z.string().optional().describe("connected broker origin, or local; selects this operation only"), open: z.boolean().optional().describe("open the authenticated dashboard in this computer's default browser") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "dashboard", ...(a.open ? ["--open"] : [])], result: dashboardResult },
+  { name: "bus_create", desc: "Inspect bus_status first, then create a named bus using broker-administrator credentials, including the local owner. Ordinary enrolled device tokens cannot create buses. Admitted hosted users create their own project buses in the signed-in dashboard, then enroll devices and register agents there; see communicate-bus.", schema: { name: busTarget, hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "create", "--", a.name] },
+  { name: "bus_device", desc: "Refresh this installation's device metadata or display name on the selected broker. Stable device identity and administrator-assigned account ownership do not change. Only this machine's hostname, platform, and optional Tailscale Self names are collected.", schema: { name: z.string().optional().describe("new display label for this device"), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "device", ...(a.name ? [`--name=${a.name}`] : [])] },
+  { name: "bus_reply", desc: "Reply to a message received by this exact agent, within its original participants and bus. The conversation expires 24 hours after initiation; replies do not extend it. This permits replies to unpublished general senders without publishing them.", schema: { id: busTarget.describe("received message ID"), message: z.string(), from: z.string().optional().describe("self (default), or original recipient registration ID owned by this device"), hub: z.string().optional().describe("originating connected broker; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "reply", `--from=${a.from ?? "self"}`, a.id, "--", a.message] },
 
   // Durable COM8 tools append to the original native/bus list. Every operation
   // delegates to the existing CLI and daemon; no second message store or resolver.
@@ -157,6 +281,12 @@ export const TOOLS = [
   { name: "com8_model_list", desc: "List locally configured model connections without credentials or network calls. Use the exact connection name with com8_spawn model_connection when the user selects a model such as GLM.", schema: {}, argv: () => ["com8", "model", "list", "--json"] },
   { name: "com8_model_doctor", desc: "Check a configured model's authenticated catalog access and model ID. This sends a discovery request to its configured endpoint; it does not perform inference or prove a coding client works.", schema: { name: identityName }, argv: (a) => ["com8", "model", "doctor", a.name, "--json"] },
 
+  // Bus mailbox & retirement tools (appended to preserve tools/list contract order).
+  { name: "bus_inbox", desc: "Read messages from a local bus mailbox without consuming or acknowledging them. Defaults to unread messages; set all: true for full history or tail for the last N matching messages. Zero network calls.", schema: { target: busTarget.optional().describe("registered mailbox name or agent ID (optional only when strictly one registered mailbox exists)"), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only"), all: z.boolean().optional().describe("include already-acknowledged messages"), tail: z.number().int().min(1).max(1000).optional().describe("return only the last N matching messages") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "inbox", ...(a.all ? ["--all"] : []), ...(a.tail !== undefined ? [`--tail=${a.tail}`] : []), "--json", ...(a.target ? ["--", a.target] : [])] },
+  { name: "bus_ack", desc: "Explicitly acknowledge unread messages in a local bus mailbox registered by this session, advancing cursor.json monotonically and updating unread summary counts. Requires explicit target and either through (sequence number) or all: true. Zero network calls.", schema: { target: busTarget.describe("registered mailbox name or agent ID owned by this session via bus_register"), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only"), through: z.number().int().min(0).optional().describe("acknowledge messages up through this sequence number"), all: z.boolean().optional().describe("acknowledge all currently stored messages") }, refusal: busAckRefusal, argv: (a) => { const resolved = resolveClaimedBus(a).entry; const hub = resolved ? resolved.hub : a.hub; const target = resolved ? resolved.id : a.target; return ["bus", ...(hub ? [`--hub=${hub}`] : []), "ack", ...(a.through !== undefined ? [`--through=${a.through}`] : []), ...(a.all ? ["--all"] : []), "--json", "--", target]; } },
+  { name: "bus_wait", desc: "Wait for unread messages in a local bus mailbox (for Antigravity and headless sessions without a native socket push). Returns unread mail immediately or blocks locally with zero network calls while the bus worker polls the hub. Acking waits and takeover require an explicit target registered by this session via bus_register (kind: mailbox or antigravity). Mail is acknowledged only after this server receives stdout and the call has not been cancelled; if cancelled before arrival, nothing is acknowledged and the next wait delivers it again (deduplicate by msg_id). Because a late cancel/timeout right after stdout reaches this server can still acknowledge that batch, check bus_inbox once after a cancelled or timed-out wait, or use strict two-phase acknowledgement (no_ack: true followed by bus_ack with through: SEQ).", schema: { target: busTarget.optional().describe("registered mailbox name or agent ID (required for acking wait or takeover; must be registered by this session via bus_register)"), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only"), timeout: busWaitSeconds.optional().describe("seconds to wait, 0 to 86400 (default 60)"), no_ack: z.boolean().optional().describe("return unread messages without advancing the read cursor"), takeover: z.boolean().optional().describe("replace an existing waiter holding wait.lock (requires target owned by this session)") }, refusal: busWaitRefusal, pull: () => true, ackOnStdin: (a) => a.no_ack !== true, argv: (a) => { const needsOwnership = a.no_ack !== true || a.takeover === true; const resolved = needsOwnership ? resolveClaimedBus(a).entry : null; const hub = resolved ? resolved.hub : a.hub; const target = resolved ? resolved.id : a.target; return ["bus", ...(hub ? [`--hub=${hub}`] : []), "wait", `--timeout=${a.timeout ?? 60}`, ...(a.no_ack ? ["--no-ack"] : []), ...(a.takeover ? ["--takeover"] : []), "--json", ...(target ? ["--", target] : [])]; }, timeoutMs: (a) => ((a.timeout ?? 60) + 30) * 1000 },
+  { name: "bus_retire", desc: "Retire a bus agent owned by this device, leaving every bus, stopping worker heartbeats/polling, removing its unread summary entry, and releasing registration quota. History is kept and the same session can register again.", schema: { target: busTarget.optional().describe("self (default), registered mailbox/agent name, or agent ID"), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "retire", "--", a.target ?? "self"], result: releaseClaimedBus },
+
 ];
 
 export async function runServe(argv = []) {
@@ -173,7 +303,7 @@ export async function runServe(argv = []) {
         const refusal = t.refusal?.(a);
         if (refusal) return fail(new Error(refusal));
         const timeoutMs = t.timeoutMs ? t.timeoutMs(a) : undefined;
-        const out = t.pull?.(a) ? await runPull(t.argv(a), timeoutMs, extra?.signal) : await run(t.argv(a), timeoutMs);
+        const out = t.pull?.(a) ? await runPull(t.argv(a), timeoutMs, extra?.signal, { ackOnStdin: t.ackOnStdin ? t.ackOnStdin(a) : true }) : await run(t.argv(a), timeoutMs);
         return text(t.result ? t.result(out, a) : out);
       } catch (e) { t.failure?.(e, a); return fail(e); }
     });

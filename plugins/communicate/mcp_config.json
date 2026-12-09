@@ -38,6 +38,37 @@
         },
         "com8_inbox": {
           "eager": true
+        },
+        "bus_status": {
+          "eager": true
+        },
+        "bus_agents": {
+          "eager": true
+        },
+        "bus_register": {
+          "eager": true
+        },
+        "bus_inbox": {
+          "eager": true
+        },
+        "bus_wait": {
+          "eager": true,
+          "background": "always"
+        },
+        "bus_ack": {
+          "eager": true
+        },
+        "bus_send": {
+          "eager": true
+        },
+        "bus_reply": {
+          "eager": true
+        },
+        "bus_leave": {
+          "eager": true
+        },
+        "bus_retire": {
+          "eager": true
         }
       }
     }

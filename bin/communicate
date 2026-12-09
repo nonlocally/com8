@@ -205,7 +205,7 @@ main() {
     *) if native_wants_help "$@"; then usage; printf 'Nothing was run.\n'; return 0; fi ;;
   esac
   case "$cmd" in
-    bus)     COMM_STATE="$COMM_STATE" python3 "$COMM_HOME/lib/bus.py" "$@";;
+    bus)     COMM_STATE="$COMM_STATE" exec python3 "$COMM_HOME/lib/bus.py" "$@";;
     link)    cmd_link "$@";;
     ls|list) cmd_ls "$@";;
     status)  cmd_status;;
