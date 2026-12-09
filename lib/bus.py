@@ -676,6 +676,40 @@ def with_health(result, reasons):
     return result
 
 
+def failure_log():
+    """The client's private failure log (lib/bus_failures.py) in the bus state directory."""
+    from bus_failures import FailureLog
+    return FailureLog(state_dir(), "client")
+
+
+def log_failure(component, exc=None, reason=None, command=None, dedupe=True, **fields):
+    """Record a failure event; never raises (a log must not break what it observes)."""
+    try:
+        from bus_failures import reason_for_error
+        reason = reason or reason_for_error(exc, command)
+        if exc is not None and isinstance(getattr(exc, "http_status", None), int):
+            fields.setdefault("http_status", exc.http_status)
+        failure_log().failure(component, reason, dedupe=dedupe, **fields)
+    except Exception:
+        pass
+
+
+def log_recovered(component, keep=()):
+    try:
+        failure_log().recovered(component, keep=keep)
+    except Exception:
+        pass
+
+
+def log_status(result):
+    """One event per reason of a status that is not ok; recovery events for reasons that cleared."""
+    reasons = result.get("reasons") or []
+    for reason in reasons:
+        log_failure("status", reason=reason, dedupe=False, health=result.get("health"),
+                    attempts=result.get("attempts", 1), reasons=reasons)
+    log_recovered("status", keep=tuple(reasons))
+
+
 def config():
     return read_json(state_dir() / "client.json", {"connections": {}, "default": None})
 
@@ -3139,8 +3173,10 @@ def worker(supervised=False):
                             # Whatever one hub's call raised is that hub's
                             # failure; the ticker goes on.
                             failed(url, exc)
+                            log_failure("worker_heartbeat", exc)
                             continue
                         errors.pop(url, None)
+                        log_recovered("worker_heartbeat")
                         if sent is not None:
                             success_at = time.time()
                             if began == stamp:
@@ -3257,6 +3293,7 @@ def worker(supervised=False):
                                 if use_long_poll and len(ids) <= 128:
                                     selectors["wait_ms"] = hub_wait_ms(url)
                                 resp = request(conn, "poll_device", agents=list(requested), **selectors)
+                                log_recovered("worker_poll")
                                 _record_hub_capabilities(url, resp)
                                 use_long_poll = hub_supports_long_poll(url)
                                 messages = resp.get("messages", [])
@@ -3264,6 +3301,7 @@ def worker(supervised=False):
                                 if stopping() or hub_stop.is_set():
                                     break
                                 poll_failed = True
+                                log_failure("worker_poll", exc)
                                 last_retry_after = getattr(exc, "retry_after", None)
                                 hub_errors.append({"hub": url, "error": " ".join(str(exc).split())[:200]})
                                 break
@@ -3314,8 +3352,10 @@ def worker(supervised=False):
                                                _shown(err_text, 200))
                                         )
                                         hub_errors.append({"agent": record["id"], "error": err_text})
+                                        log_failure("delivery", reason="delivery_failed", agent=record["id"])
                                         continue
                                     result = ("failed", " ".join(str(exc).split())[:200])
+                                    log_failure("delivery", reason="delivery_failed", agent=record["id"])
                                 if result is None:
                                     continue
                                 if record.get("kind") == "service" and result[0] == "queued":
@@ -3919,6 +3959,9 @@ def parser():
                              help="exit %d for ok, %d for degraded, %d for failed (output is still printed); "
                                   "with --track, 0 until the alert fires"
                                   % (STATUS_EXIT["ok"], STATUS_EXIT["degraded"], STATUS_EXIT["failed"]))
+    failures = commands.add_parser("failures", help="print this device's redacted failure events (JSON lines, oldest first)")
+    failures.add_argument("--since", type=float, help="only events at or after this Unix time")
+    failures.add_argument("--summary", action="store_true", help="print counts by component and reason instead")
     create = commands.add_parser("create")
     create.add_argument("bus")
     leave = commands.add_parser("leave")
@@ -4100,6 +4143,7 @@ def run(args):
         if not args.no_start:
             raise BusError("--wait, --exit-code and --track apply only with --no-start")
         result = status_with_wait(args)
+        log_status(result)
         code = STATUS_EXIT[result["health"]]
         if args.track:
             result["tracking"] = track_status(result, args.failure_threshold, args.success_threshold)
@@ -4110,7 +4154,10 @@ def run(args):
             sys.stdout.flush()
             return _CommandResult(code, result)
         return result
-    return run_observed(args)
+    result = run_observed(args)
+    if args.command == "status" and isinstance(result, dict) and "health" in result:
+        log_status(result)
+    return result
 
 
 def run_observed(args):
@@ -4359,6 +4406,18 @@ def run_command(args):
                 result.update(reachable=False, error=str(exc))
                 result["reasons"].append(hub_error_reason(exc))
         return result
+    if cmd == "failures":
+        events = failure_log().events(since=args.since)
+        if args.summary:
+            counts = {}
+            for event in events:
+                key = "%s/%s/%s" % (event["component"], event["reason"], event["event"])
+                counts[key] = counts.get(key, 0) + 1
+            return {"ok": True, "events": len(events), "counts": counts}
+        for event in events:
+            sys.stdout.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+        return _CommandResult(0, events)
     if cmd == "inbox":
         return mailbox_inbox(args)
     if cmd == "ack":
@@ -4512,7 +4571,14 @@ def main():
     try:
         # send and reply take the message after "--" verbatim (see _Parser).
         args = parser().parse_args(sys.argv[1:])
-        result = run(args)
+        try:
+            result = run(args)
+        except (BusError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            if args.command not in ("failures",) and not args.command.startswith("__"):
+                log_failure("cli", exc, command=args.command, op=args.command.replace("-", "_"))
+            raise
+        if args.command not in ("status", "failures") and not args.command.startswith("__"):
+            log_recovered("cli")
         if isinstance(result, _CommandResult):
             return result.exit_code
         if result is not None:
