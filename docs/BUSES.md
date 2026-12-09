@@ -952,3 +952,23 @@ URL or error message cannot be written, because there is no field that accepts o
 
 `com8 bus failures` prints the events (`--since UNIX_TIME`, or `--summary` for counts).
 Logging never makes a command fail.
+
+### Hub failure log, uploads and export
+
+The broker keeps the same redacted events with `source: hub` under `failures/` in its
+state directory: authentication rejections (`hub_auth`/`auth_rejected`), registration
+errors (`hub_register`/`registration_rejected`), delivery refusals
+(`hub_delivery`/`delivery_rejected`), heartbeat refusals and heartbeat gaps
+(`hub_heartbeat`/`heartbeat_refused`, `heartbeat_gap`), and other refused requests
+(`hub_request`/`request_rejected`). A heartbeat gap is written when an agent's
+heartbeat arrives more than the live TTL after its previous one: a failure at the last
+heartbeat and a recovery now, with the gap as `duration_s`. Only the operation and
+error code are recorded, never the request's content or the token.
+
+Uploading is opt-in. `com8 bus failures upload` sends this device's events that the hub
+has not had yet (batches of 500); the hub redacts them again on intake and attributes them
+to the hashed sending device, ignoring any `device` or `source` the client claims.
+`com8 bus failures export [--since T]` (bus administrators only) prints the hub's and the
+uploaded events as JSON lines for the eval job (`scripts/bus-failure-eval.py`). Retention
+is `BUS_FAILURE_RETENTION_DAYS` (default 30), applied on export, and files rotate at
+4 MiB with five backups.
