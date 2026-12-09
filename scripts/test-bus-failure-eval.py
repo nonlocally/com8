@@ -86,14 +86,14 @@ class Loading(unittest.TestCase):
             path.write_text("\n".join([
                 json.dumps({"event": "failure", "ts": NOW - 5, "source": "client", "component": "status",
                             "reason": "hub_unreachable", "streak": 1, "hub": "laptop-7.tail1234.ts.net",
-                            "error": "connect 100.101.102.103 failed", "device": "p_raw_device"}),
+                            "error": "connect 198.51.100.23 failed", "device": "p_raw_device"}),
                 json.dumps({"event": "failure", "ts": NOW - 5, "source": "client", "component": "status",
                             "reason": "laptop-7.tail1234.ts.net"}),
                 "not json", ""]))
             events = ev.load_events([path, path])
             self.assertEqual(len(events), 1)
             report = ev.render(ev.evaluate(events, NOW), [], "2026-12-09", "test")
-            for bad in ("tail1234", "100.101", "p_raw_device", "laptop"):
+            for bad in ("tail1234", "198.51.100", "p_raw_device", "laptop"):
                 self.assertNotIn(bad, json.dumps(events) + report)
 
     def test_fetch_hub_uses_the_export_operation(self):
