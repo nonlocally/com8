@@ -844,8 +844,27 @@ sleeping a jittered exponential delay between attempts (uniform between 0 and
 `hub_rejected`, since asking again will not change the hub's answer. The result is the
 last observation plus `attempts`, `waited_seconds` and `history` (health and reasons per
 attempt). `--exit-code` exits 0 for `ok`, 3 for `degraded`, 4 for `failed`, and still
-prints the JSON. Without `--wait` there is exactly one observation, as before. Both
-flags apply only with `--no-start`.
+prints the JSON. Without `--wait` there is exactly one observation, as before. The flags
+apply only with `--no-start`.
+
+### Debouncing alerts across runs
+
+A watchdog that runs every few minutes should not alert on one bad run. `--track` keeps
+counters in `health-track.json` in the bus state directory (private, mode 0600, no
+credential data):
+
+```
+com8 bus status --no-start --json --wait 60 --track --failure-threshold 3 --success-threshold 1 --exit-code
+```
+
+The result gains `tracking`: `consecutive_failures`, `consecutive_successes`, `alert`,
+`transition`, `since` and the thresholds. A run that is not `ok` counts as a failure;
+`alert` becomes true once `--failure-threshold` (default 3) failing runs happen in a row
+and clears after `--success-threshold` (default 1) ok runs in a row, so a flapping
+check does not toggle it. `transition` is `fired` or `resolved` on exactly the run that
+changes `alert`, so a caller notifies once per change. With `--exit-code`, the exit
+status is 0 until the alert fires and never 0 while it is latched. A corrupt tracking
+file is treated as empty. Counters are per state directory, so each agent keeps its own.
 `bus list` and `bus agents` start the worker again when it is gone, this device
 has an active registration on a connected hub, and no `bus stop` was asked for;
 a line on stderr says so and gives the last heartbeat. A stop made in the same

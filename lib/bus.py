@@ -3908,8 +3908,16 @@ def parser():
                              help="with --wait: first backoff delay (doubles each attempt, default 1)")
             cmd.add_argument("--max-interval", type=float, default=15.0, metavar="SECONDS",
                              help="with --wait: cap on one backoff delay (default 15)")
+            cmd.add_argument("--track", action="store_true",
+                             help="with --no-start: keep consecutive-run counters in the bus state directory and report "
+                                  "tracking.alert, true only after --failure-threshold failing runs in a row")
+            cmd.add_argument("--failure-threshold", type=int, default=3, metavar="N",
+                             help="with --track: consecutive non-ok runs before alerting (default 3)")
+            cmd.add_argument("--success-threshold", type=int, default=1, metavar="N",
+                             help="with --track: consecutive ok runs before an alert clears (default 1)")
             cmd.add_argument("--exit-code", action="store_true",
-                             help="exit %d for ok, %d for degraded, %d for failed (output is still printed)"
+                             help="exit %d for ok, %d for degraded, %d for failed (output is still printed); "
+                                  "with --track, 0 until the alert fires"
                                   % (STATUS_EXIT["ok"], STATUS_EXIT["degraded"], STATUS_EXIT["failed"]))
     create = commands.add_parser("create")
     create.add_argument("bus")
@@ -4044,15 +4052,63 @@ def status_with_wait(args):
     return result
 
 
+def track_status(result, failure_threshold, success_threshold, now=None):
+    """Fold one observation into consecutive counters kept across runs (hysteresis).
+
+    A run that is not ok adds to `consecutive_failures`; `alert` latches true once that reaches
+    failure_threshold and clears only after success_threshold ok runs in a row. `transition` is
+    "fired" or "resolved" on the run that changes `alert`, else None, so a caller notifies once.
+    """
+    if failure_threshold < 1 or success_threshold < 1:
+        raise BusError("--failure-threshold and --success-threshold must be at least 1")
+    now = time.time() if now is None else now
+    with locked("track"):
+        path = state_dir() / "health-track.json"
+        try:
+            prior = read_json(path, {})
+        except (ValueError, OSError):
+            prior = {}
+        if not isinstance(prior, dict):
+            prior = {}
+        def count(key):
+            value = prior.get(key)
+            return value if type(value) is int and value > 0 else 0
+        fails, oks, alert = count("consecutive_failures"), count("consecutive_successes"), prior.get("alert") is True
+        since = prior.get("since")
+        if result["health"] == "ok":
+            fails, oks = 0, oks + 1
+        else:
+            fails, oks = fails + 1, 0
+            if fails == 1:
+                since = now
+        transition = None
+        if not alert and fails >= failure_threshold:
+            alert, transition = True, "fired"
+        elif alert and oks >= success_threshold:
+            alert, transition = False, "resolved"
+        if result["health"] == "ok" and not alert:
+            since = None
+        write_json(path, {"consecutive_failures": fails, "consecutive_successes": oks, "alert": alert,
+                          "since": since, "last_health": result["health"], "last_checked_at": now})
+    return {"consecutive_failures": fails, "consecutive_successes": oks, "alert": alert,
+            "transition": transition, "failure_threshold": failure_threshold,
+            "success_threshold": success_threshold, "since": since}
+
+
 def run(args):
-    if args.command == "status" and (args.wait or args.exit_code):
+    if args.command == "status" and (args.wait or args.exit_code or args.track):
         if not args.no_start:
-            raise BusError("--wait and --exit-code apply only with --no-start")
+            raise BusError("--wait, --exit-code and --track apply only with --no-start")
         result = status_with_wait(args)
+        code = STATUS_EXIT[result["health"]]
+        if args.track:
+            result["tracking"] = track_status(result, args.failure_threshold, args.success_threshold)
+            # Quiet until the alert fires; while it is latched, never report ok.
+            code = (code or STATUS_EXIT["degraded"]) if result["tracking"]["alert"] else 0
         if args.exit_code:
             sys.stdout.write(json.dumps(result, indent=2) + "\n")
             sys.stdout.flush()
-            return _CommandResult(STATUS_EXIT[result["health"]], result)
+            return _CommandResult(code, result)
         return result
     return run_observed(args)
 
