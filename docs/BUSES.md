@@ -923,3 +923,32 @@ operator-signed role check, not a real GitHub OAuth flow. These checks create
 temporary enrolled test devices and revoke them afterward. The deterministic
 suite never invokes these paid live-model checks automatically. Keep operator
 credentials outside the repository.
+
+### Failure log
+
+The CLI and the worker append failure events to `failures.jsonl` in the bus state
+directory (mode 0600; rotated at 1 MiB, three backups kept). Each line is one JSON
+object:
+
+| field | meaning |
+| --- | --- |
+| `event` | `failure`, or `recovery` when an episode ends |
+| `ts`, `since`, `recovered_at`, `duration_s` | Unix times and the episode's length |
+| `source`, `component` | `client` or `hub`; `status`, `worker_heartbeat`, `worker_poll`, `delivery`, `cli`, or a `hub_*` component |
+| `reason`, `reasons` | the reason codes of `bus status`, plus `register_failed`, `delivery_failed`, `hub_rate_limited`, `command_failed` |
+| `streak`, `attempts` | consecutive failures in the episode; status attempts in a `--wait` |
+| `op`, `code`, `http_status`, `health` | the command or operation, broker error code, HTTP status, status health |
+| `device`, `agent` | one-way hashes (`h_` + 16 hex), never raw ids |
+| `version`, `schema` | COM8 version and event schema |
+
+Every failed or degraded status is written. The worker writes the first heartbeat, poll
+or delivery failure of an episode and a recovery event with its duration when the next
+call succeeds, so a hub that is down for an hour costs two lines, not thousands.
+
+Redaction is enforced in `lib/bus_failures.py`, not by convention. Only allow-listed
+fields are kept, string fields must be words from a closed vocabulary, numbers must be
+finite, and ids are hashed. A token, invitation code, credential, hostname, IP address,
+URL or error message cannot be written, because there is no field that accepts one.
+
+`com8 bus failures` prints the events (`--since UNIX_TIME`, or `--summary` for counts).
+Logging never makes a command fail.
