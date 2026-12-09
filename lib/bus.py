@@ -710,6 +710,28 @@ def log_status(result):
     log_recovered("status", keep=tuple(reasons))
 
 
+def failures_upload(args):
+    """Opt-in: send this device's redacted failure events the hub has not had yet, in batches of 500."""
+    conn = connection(start=False, hub=args.hub)
+    marker = state_dir() / "failures-uploaded.json"
+    try:
+        done = read_json(marker, {})
+    except ValueError:
+        done = {}
+    key = hashlib.sha256(conn["url"].encode()).hexdigest()[:16]
+    since = args.since if args.since is not None else done.get(key)
+    events = [e for e in failure_log().events() if since is None or e["ts"] > since]
+    accepted = dropped = 0
+    for offset in range(0, len(events), 500):
+        batch = events[offset:offset + 500]
+        result = request(conn, "failure_report", events=batch)
+        accepted += int(result.get("accepted", 0))
+        dropped += int(result.get("dropped", 0))
+        done[key] = batch[-1]["ts"]
+        write_json(marker, done)
+    return {"ok": True, "sent": len(events), "accepted": accepted, "dropped": dropped}
+
+
 def config():
     return read_json(state_dir() / "client.json", {"connections": {}, "default": None})
 
@@ -3959,7 +3981,9 @@ def parser():
                              help="exit %d for ok, %d for degraded, %d for failed (output is still printed); "
                                   "with --track, 0 until the alert fires"
                                   % (STATUS_EXIT["ok"], STATUS_EXIT["degraded"], STATUS_EXIT["failed"]))
-    failures = commands.add_parser("failures", help="print this device's redacted failure events (JSON lines, oldest first)")
+    failures = commands.add_parser("failures", help="print this device's redacted failure events (JSON lines, oldest first); "
+                                   "upload sends them to the hub (opt-in); export reads the hub's (administrators)")
+    failures.add_argument("action", nargs="?", choices=["list", "upload", "export"], default="list")
     failures.add_argument("--since", type=float, help="only events at or after this Unix time")
     failures.add_argument("--summary", action="store_true", help="print counts by component and reason instead")
     create = commands.add_parser("create")
@@ -4406,6 +4430,17 @@ def run_command(args):
                 result.update(reachable=False, error=str(exc))
                 result["reasons"].append(hub_error_reason(exc))
         return result
+    if cmd == "failures" and args.action == "upload":
+        return failures_upload(args)
+    if cmd == "failures" and args.action == "export":
+        conn = connection(start=False, hub=args.hub)
+        payload = {"since": args.since} if args.since is not None else {}
+        from bus_failures import redact
+        events = [e for e in (redact(e) for e in request(conn, "failure_export", **payload).get("events", [])) if e]
+        for event in events:
+            sys.stdout.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+        return _CommandResult(0, events)
     if cmd == "failures":
         events = failure_log().events(since=args.since)
         if args.summary:

@@ -223,6 +223,15 @@ class Broker:
         self.clock = clock or time.time
         self.lock = threading.RLock()
         self.db_path = self.root / "bus.sqlite3"
+        # Redacted failure events (lib/bus_failures.py): what this broker refused, and what devices uploaded.
+        from bus_failures import FailureLog
+        try:
+            self.failure_retention = float(os.environ.get("BUS_FAILURE_RETENTION_DAYS", "30")) * 86400
+        except ValueError:
+            raise ValueError("BUS_FAILURE_RETENTION_DAYS must be a number") from None
+        self.failures = FailureLog(self.root / "failures", "hub", max_bytes=4 << 20, backups=5, clock=self.clock)
+        self.failure_uploads = FailureLog(self.root / "failure-uploads", "client", max_bytes=4 << 20, backups=5,
+                                          clock=self.clock)
         token_path = self.root / "admin.token"
         # Publish a completely written file atomically: simultaneous cold
         # starts must never observe an empty token or rotate each other's key.
@@ -746,9 +755,54 @@ class Broker:
                 finally:
                     db.close()
         except BusError as exc:
+            self._log_rejection(request, exc.code)
             return {"ok": False, "error": str(exc), "code": exc.code}
         except (TypeError, ValueError, OverflowError, RecursionError):
+            self._log_rejection(request, "invalid_request")
             return {"ok": False, "error": "invalid request", "code": "invalid_request"}
+
+    _DELIVERY_OPS = frozenset(("send", "reply", "chat_send", "receipt", "ack"))
+
+    def _log_rejection(self, request, code):
+        """One redacted event per refused request. Never raises; never records the request's content."""
+        op = request.get("op") if isinstance(request, dict) else None
+        op = op if isinstance(op, str) else None
+        if code == "unauthorized":
+            component, reason = "hub_auth", "auth_rejected"
+        elif op in ("register", "identify", "redeem"):
+            component, reason = "hub_register", "registration_rejected"
+        elif op in self._DELIVERY_OPS:
+            component, reason = "hub_delivery", "delivery_rejected"
+        elif op == "heartbeat":
+            component, reason = "hub_heartbeat", "heartbeat_refused"
+        else:
+            component, reason = "hub_request", "request_rejected"
+        self.failures.event(component, reason, op=op, code=code)
+
+    def _op_failure_report(self, db, p, r, now):
+        """An enrolled device uploads its own redacted failure events (opt-in on the client)."""
+        events = r.get("events")
+        if not isinstance(events, list) or len(events) > 500:
+            raise BusError("events must be a list of at most 500")
+        from bus_failures import hash_id
+        kept = self.failure_uploads.ingest(events, source="client", device=hash_id(p["id"]))
+        return {"accepted": kept, "dropped": len(events) - kept}
+
+    def _op_failure_export(self, db, p, r, now):
+        """Admin-only export of redacted hub and uploaded events, for the eval job."""
+        if not p.get("is_admin"):
+            raise BusError("bus administrator required", "forbidden")
+        since = r.get("since")
+        if since is not None and (type(since) not in (int, float) or since != since):
+            raise BusError("since must be a Unix time")
+        limit = r.get("limit", 10000)
+        if type(limit) is not int or not 1 <= limit <= 50000:
+            raise BusError("limit must be between 1 and 50000")
+        for log in (self.failures, self.failure_uploads):
+            log.prune(self.failure_retention)
+        events = sorted(self.failures.events(since) + self.failure_uploads.events(since), key=lambda e: e["ts"])
+        return {"events": events[-limit:], "truncated": len(events) > limit,
+                "retention_days": self.failure_retention / 86400}
 
     def _op_create(self, db, p, r, now):
         user = self._account_user(p)
@@ -1248,6 +1302,11 @@ class Broker:
                 except BusError:
                     refused.append({"agent": agent["id"], "code": "service_epoch_required" if "epoch" not in entry else "stale_service_epoch"})
                     continue
+            last_seen = agent["last_seen"]
+            if type(last_seen) in (int, float) and now - last_seen > LIVE_TTL and agent["retired_at"] is None:
+                # The agent was offline to everyone between these two heartbeats.
+                self.failures.episode("hub_heartbeat", "heartbeat_gap", last_seen, now, agent=agent["id"],
+                                      device=p["id"])
             # A stale adapter's heartbeat never revives a retired registration.
             db.execute("UPDATE agents SET status=?,last_seen=? WHERE id=? AND retired_at IS NULL",
                        (entry["status"], now, agent["id"]))
@@ -1255,6 +1314,9 @@ class Broker:
         result = {"updated": updated, "ts": now}
         if refused:
             result["refusals"] = refused
+            for refusal in refused:
+                self.failures.event("hub_heartbeat", "heartbeat_refused", op="heartbeat", agent=refusal["agent"],
+                                    device=p["id"])
         return result
 
     def _op_snapshot(self, db, p, r, now):

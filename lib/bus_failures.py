@@ -258,6 +258,75 @@ class FailureLog:
         except Exception:
             return []
 
+    def event(self, component, reason, **fields):
+        """Append one standalone failure event (no episode tracking), as the broker does. Never raises."""
+        try:
+            with self._locked():
+                return self._append({"event": "failure", "ts": self.clock(), "source": self.source,
+                                     "component": component, "reason": reason, "version": VERSION, **fields})
+        except Exception:
+            return None
+
+    def episode(self, component, reason, since, until, **fields):
+        """Append a closed episode: a failure at `since` and its recovery at `until`. Never raises."""
+        try:
+            with self._locked():
+                base = {"source": self.source, "component": component, "reason": reason, "since": since,
+                        "version": VERSION, **fields}
+                self._append({**base, "event": "failure", "ts": since, "streak": 1})
+                return self._append({**base, "event": "recovery", "ts": until, "recovered_at": until,
+                                     "duration_s": max(0.0, until - since), "streak": 1})
+        except Exception:
+            return None
+
+    def ingest(self, events, **override):
+        """Append externally supplied events after redaction (and `override`, e.g. a hashed device). Returns the count kept."""
+        kept = 0
+        try:
+            with self._locked():
+                for raw in events:
+                    if not isinstance(raw, dict):
+                        continue
+                    clean = redact(raw)
+                    if clean is None:
+                        continue
+                    if self._append({**clean, **override}):
+                        kept += 1
+        except Exception:
+            pass
+        return kept
+
+    def prune(self, max_age_s):
+        """Drop events older than max_age_s from every file (retention). Never raises."""
+        try:
+            with self._locked():
+                cutoff = self.clock() - max_age_s
+                files = [self.path] + [self.path.with_name("%s.%d" % (LOG_NAME, n)) for n in range(1, self.backups + 1)]
+                for path in files:
+                    try:
+                        lines = path.read_text().splitlines()
+                    except OSError:
+                        continue
+                    keep = []
+                    for line in lines:
+                        try:
+                            if json.loads(line).get("ts", 0) >= cutoff:
+                                keep.append(line)
+                        except (ValueError, AttributeError):
+                            continue
+                    if len(keep) == len(lines):
+                        continue
+                    if keep:
+                        tmp = path.with_name(path.name + ".tmp")
+                        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                        with os.fdopen(fd, "w") as stream:
+                            stream.write("\n".join(keep) + "\n")
+                        os.replace(tmp, path)
+                    else:
+                        path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
     def events(self, since=None):
         """All events, oldest first, from rotated files and the live file (re-redacted on read)."""
         out = []
