@@ -972,3 +972,21 @@ to the hashed sending device, ignoring any `device` or `source` the client claim
 uploaded events as JSON lines for the eval job (`scripts/bus-failure-eval.py`). Retention
 is `BUS_FAILURE_RETENTION_DAYS` (default 30), applied on export, and files rotate at
 4 MiB with five backups.
+
+### Automated failure evals
+
+`scripts/bus-failure-eval.py` reads redacted events (JSONL files, or the hub export with
+`--hub` and `COM8_FAILURE_EXPORT_TOKEN`), redacts them again, and reports failure rates by
+reason, MTTR and p50/p90 time to recover, the transient/persistent split
+(`--transient-minutes`), alerts and the false-alarm rate (`--alert-minutes`,
+`--alert-streak`; an alert is false when it recovered with no connect/register/rehome/use
+command from the same device), and flapping (`--flap-count` episodes in an hour). It then
+gives rule-based recommendations. Without `--post` it only prints (dry run).
+
+`.github/workflows/failure-eval.yml` runs it daily. With the repository variable
+`COM8_FAILURE_HUB_URL` and the secret `COM8_FAILURE_EXPORT_TOKEN` set, it reads the hub
+export and keeps one open issue labelled `failure-eval`, adding one comment per UTC date and
+editing that comment when re-run. Without them, as in forks, it runs on
+`scripts/fixtures/failure-eval/events.jsonl` (synthetic) and writes only the job summary.
+It never posts outside this repository, and it refuses to post a report that looks like it
+contains an address or credential.
