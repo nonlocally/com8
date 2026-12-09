@@ -21,7 +21,7 @@ from bus_failures import hash_id
 import bus
 
 SECRET_INVITE = "commbus1.eyJ1cmwiOiJodHRwczovL2h1Yi5leGFtcGxlIn0"
-HOSTILE = ["laptop-7.tail1234.ts.net", "100.101.102.103", "https://hub.example.org", SECRET_INVITE]
+HOSTILE = ["laptop-7.tail1234.ts.net", "198.51.100.23", "https://hub.example.org", SECRET_INVITE]
 
 
 class HubFailures(unittest.TestCase):
