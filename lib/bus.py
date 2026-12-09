@@ -3901,6 +3901,16 @@ def parser():
             cmd.add_argument("--bus")
         if name == "status":
             cmd.add_argument("--no-start", action="store_true", help="inspect existing configuration without starting services")
+            cmd.add_argument("--wait", type=float, default=0.0, metavar="SECONDS",
+                             help="with --no-start: keep checking, with jittered exponential backoff, until health is ok "
+                                  "or this many seconds pass; stops early when the hub rejects the credential")
+            cmd.add_argument("--interval", type=float, default=1.0, metavar="SECONDS",
+                             help="with --wait: first backoff delay (doubles each attempt, default 1)")
+            cmd.add_argument("--max-interval", type=float, default=15.0, metavar="SECONDS",
+                             help="with --wait: cap on one backoff delay (default 15)")
+            cmd.add_argument("--exit-code", action="store_true",
+                             help="exit %d for ok, %d for degraded, %d for failed (output is still printed)"
+                                  % (STATUS_EXIT["ok"], STATUS_EXIT["degraded"], STATUS_EXIT["failed"]))
     create = commands.add_parser("create")
     create.add_argument("bus")
     leave = commands.add_parser("leave")
@@ -3994,7 +4004,60 @@ def parser():
     return p
 
 
+STATUS_EXIT = {"ok": 0, "degraded": 3, "failed": 4}
+# A hub that refused the credential will not change its mind because we asked again.
+_TERMINAL_REASONS = frozenset({"hub_rejected"})
+# Test seams: the wait loop sleeps and draws jitter only through these.
+_sleep = time.sleep
+_jitter = random.uniform
+
+
+def status_backoff_delay(attempt, base, cap):
+    """Full jitter (uniform 0..min(cap, base*2^attempt)), floored so a probe is never a busy loop."""
+    ceiling = min(cap, base * (2 ** attempt))
+    return max(0.1, _jitter(0, ceiling))
+
+
+def status_with_wait(args):
+    """Repeat `status --no-start` until health is ok, a terminal reason shows, or --wait runs out.
+
+    Callers that check once read a restore in progress as a lost seat; this gives them a bounded grace window.
+    The result is the last observation plus `attempts`, `waited_seconds` and `history` (one
+    health/reasons pair per attempt; no credential data).
+    """
+    if args.wait < 0 or args.interval <= 0 or args.max_interval <= 0:
+        raise BusError("--wait must not be negative; --interval and --max-interval must be positive")
+    start = time.monotonic()
+    deadline = start + args.wait
+    history = []
+    while True:
+        result = run_observed(args)
+        history.append({"health": result["health"], "reasons": result["reasons"]})
+        remaining = deadline - time.monotonic()
+        if (result["health"] == "ok" or remaining <= 0
+                or any(r in _TERMINAL_REASONS for r in result["reasons"])):
+            break
+        _sleep(min(status_backoff_delay(len(history) - 1, args.interval, args.max_interval), remaining))
+    result["attempts"] = len(history)
+    result["waited_seconds"] = round(time.monotonic() - start, 3)
+    result["history"] = history
+    return result
+
+
 def run(args):
+    if args.command == "status" and (args.wait or args.exit_code):
+        if not args.no_start:
+            raise BusError("--wait and --exit-code apply only with --no-start")
+        result = status_with_wait(args)
+        if args.exit_code:
+            sys.stdout.write(json.dumps(result, indent=2) + "\n")
+            sys.stdout.flush()
+            return _CommandResult(STATUS_EXIT[result["health"]], result)
+        return result
+    return run_observed(args)
+
+
+def run_observed(args):
     result = run_command(args)
     if args.command == "status" and isinstance(result, dict) and "worker" in result:
         # Both status forms pass the worker's own file through.
