@@ -31,6 +31,11 @@ sessions = Path.home() / ".codex" / "sessions"
 sessions.mkdir(parents=True, exist_ok=True)
 (sessions / "rollout-${threadId}.jsonl").touch()
 print('{"type":"thread.started","thread_id":"${threadId}"}')
+if (Path.home() / "wrong-turn").exists():
+    print('{"type":"turn.started","turn_id":"one"}')
+    print('{"type":"item.completed","turn_id":"two","item":{"type":"agent_message","text":"wrong answer"}}')
+    print('{"type":"turn.completed","turn_id":"two"}')
+    sys.exit(0)
 print('{"type":"turn.started"}')
 print('{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"fixture reply"}}')
 print('{"type":"turn.completed"}')
@@ -129,6 +134,29 @@ try {
   assert(!calls[1].argv.includes(task.message));
   assert.equal(calls[1].cwd, temp);
   assert(calls[2].argv.includes("resume") && calls[2].argv.includes(threadId));
+  const refused = async (name, args) => {
+    const response = await invoke(name, args);
+    assert(response.result.isError);
+    const record = JSON.parse(response.result.content[0].text);
+    assert.equal(record.status, "failed");
+    assert.equal(record.request_id, args.request_id);
+    assert.equal(record.ok, false);
+    assert(!("reply" in record) && !("thread_id" in record));
+    return record;
+  };
+  const saved = path.join(env.COMM_STATE, "codex-runs", task.request_id + ".json");
+  const original = JSON.parse(readFileSync(saved, "utf8"));
+  delete original.status;
+  writeFileSync(saved, JSON.stringify(original));
+  await refused("codex_result", { request_id: task.request_id });
+  await refused("codex_run", task);
+  await refused("codex_run", { ...nextTask, request_id: "damaged_resume" });
+  writeFileSync(path.join(temp, "wrong-turn"), "");
+  const mismatch = await refused("codex_run", { ...task, request_id: "mixed_turn" });
+  assert.deepEqual(await refused("codex_result", { request_id: "mixed_turn" }), mismatch);
+  assert.equal(readFileSync(path.join(temp, "calls.jsonl"), "utf8").trim().split("\n").length, 4,
+    "only the new mismatched turn invoked the provider");
+  console.log("PASS: MCP refuses malformed saved state and conflicting turn IDs without returning an answer");
   console.log("PASS: MCP codex_run preserves stdin, rejects ID conflicts, recovers replies and resumes the exact thread");
 } finally {
   child.stdin.end();

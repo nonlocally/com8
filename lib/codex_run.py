@@ -20,10 +20,26 @@ class RunError(Exception):
     pass
 
 
+REQUEST_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+REQUEST_FIELDS = {"request_id", "status", "ok", "fingerprint", "dir", "resume"}
+RESULT_FIELDS = {"running": set(), "failed": {"error"}, "completed": {"thread_id", "reply"}}
+
+
 def request_id(value):
-    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", value):
+    if not REQUEST_ID.fullmatch(value):
         raise argparse.ArgumentTypeError("expected a 1-64 character request ID (letters, digits, _ or -, alphanumeric first)")
     return value
+
+
+def nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def valid_thread(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
 
 
 def directory():
@@ -66,24 +82,36 @@ def load(path, key):
     with os.fdopen(fd, "rb") as f:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise RunError("invalid result file")
-        record = json.load(f)
+        try:
+            record = json.load(f)
+        except (ValueError, RecursionError) as exc:
+            raise RunError("invalid saved request state") from exc
     if not isinstance(record, dict) or record.get("request_id") != key:
         raise RunError("request ID mismatch")
-    if (record.get("status") not in ("running", "completed", "failed")
-            or record.get("ok") is not (record["status"] == "completed")
-            or not isinstance(record.get("fingerprint"), str)):
+    # A partial record must not become a result, a resume target or a retry.
+    status = record.get("status")
+    resume = record.get("resume")
+    if (not isinstance(status, str) or status not in RESULT_FIELDS
+            or record.keys() != REQUEST_FIELDS | RESULT_FIELDS[status]
+            or record["ok"] is not (status == "completed")
+            or not isinstance(record["fingerprint"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", record["fingerprint"])
+            or not isinstance(record["dir"], str) or not os.path.isabs(record["dir"])
+            or "\x00" in record["dir"]
+            or (resume is not None and (not isinstance(resume, str) or not REQUEST_ID.fullmatch(resume)))):
         raise RunError("invalid saved request state")
-    if record["ok"]:
-        thread = record.get("thread_id")
-        if (not isinstance(thread, str) or str(uuid.UUID(thread)) != thread
-                or not isinstance(record.get("reply"), str) or not record["reply"].strip()):
-            raise RunError("invalid saved result")
+    if status == "completed" and (not valid_thread(record["thread_id"]) or not nonempty(record["reply"])):
+        raise RunError("invalid saved result")
+    if status == "failed" and not nonempty(record["error"]):
+        raise RunError("invalid saved failure")
     return record
 
 
 def interrupted(path, record):
     # We acquired the writer lock while its record still says running.
     # The writer disappeared. Never retry an uncertain turn.
+    if record is None:
+        raise RunError("saved request disappeared")
     if record["status"] == "running":
         record.update(ok=False, status="failed", error="runner interrupted; outcome unknown")
         save(path, record)
@@ -103,8 +131,9 @@ def result(root, key):
 
 
 def completed_turn(stream, expected):
-    thread = answer = None
+    thread = turn = answer = None
     started = finished = False
+    unphased = False
     for line in stream:
         if not line.strip():
             continue
@@ -112,11 +141,25 @@ def completed_turn(stream, expected):
         kind = event.get("type") if isinstance(event, dict) else None
         if not isinstance(kind, str) or not kind or finished or kind in ("turn.failed", "error"):
             raise RunError("invalid or failed Codex turn")
-        if "thread_id" in event and kind != "thread.started" and event["thread_id"] != thread:
-            raise RunError("event belongs to a different thread")
+        item = event.get("item")
+        # Some Codex versions omit turn IDs. The first ID supplied by an
+        # event or item pins the turn even when turn.started omitted it.
+        for part in (event, item):
+            if not isinstance(part, dict):
+                continue
+            if "turn_id" in part:
+                value = part["turn_id"]
+                if not nonempty(value) or (turn is not None and value != turn):
+                    raise RunError("invalid or conflicting Codex turn ID")
+                turn = value
+            if "thread_id" in part and not (part is event and kind == "thread.started"):
+                if not thread or part["thread_id"] != thread:
+                    raise RunError("event belongs to a different thread")
+        if unphased and kind.startswith("item."):
+            raise RunError("unphased Codex message followed by more work")
         if kind == "thread.started":
             value = event.get("thread_id")
-            if thread or not isinstance(value, str) or str(uuid.UUID(value)) != value:
+            if thread or not valid_thread(value):
                 raise RunError("expected one exact Codex thread UUID")
             if expected and value != expected:
                 raise RunError("Codex returned a different thread")
@@ -126,18 +169,16 @@ def completed_turn(stream, expected):
                 raise RunError("expected a single Codex turn")
             started = True
         elif kind == "item.completed":
-            item = event.get("item")
             if not started or not isinstance(item, dict):
                 raise RunError("unexpected Codex item")
-            if item.get("thread_id", thread) != thread:
-                raise RunError("item belongs to a different thread")
             if item.get("type") == "agent_message" and item.get("phase") in (None, "final_answer"):
-                if answer is not None:
+                if answer is not None or not nonempty(item.get("text")):
                     raise RunError("ambiguous Codex answer")
-                answer = item.get("text")
+                answer = item["text"]
+                unphased = item.get("phase") is None
         elif kind == "turn.completed":
             finished = True
-    if not finished or not isinstance(answer, str) or not answer.strip():
+    if not finished or answer is None:
         raise RunError("no completed Codex answer")
     return thread, answer
 

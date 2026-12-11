@@ -43,21 +43,41 @@ def send(kind, **fields):
 send("thread.started", thread_id=other if mode == "wrong" else THREAD)
 if mode == "duplicate-thread":
     send("thread.started", thread_id=THREAD)
-send("turn.started")
+turn = {"turn_id": "one"} if mode in ("exact-turn", "mixed-turn", "mixed-item", "mixed-end") else {}
+send("turn.started", **turn)
 if mode == "invalid":
     send(["error"])
 if mode == "foreign":
     send("item.started", thread_id=other)
+if mode == "foreign-item":
+    send("item.started", item={"thread_id": other})
+if mode == "mixed-turn":
+    turn = {"turn_id": "two"}
+if mode == "late-mismatch":
+    send("item.started", turn_id="one")
+    turn = {"turn_id": "two"}
+if mode == "malformed-turn":
+    turn = {"turn_id": False}
 item = dict(type="agent_message", phase="final_answer", text="ok ✓")
+if mode in ("legacy", "progress"):
+    del item["phase"]
+if mode == "mixed-item":
+    item.update(turn_id="two")
+if mode in ("exact-turn", "item-only"):
+    item.update(turn_id="one")
 if mode == "mixed":
     item.update(thread_id=other)
 if mode == "commentary":
     item.update(phase="commentary")
-send("item.completed", item=item)
+send("item.completed", item=item, **turn)
+if mode == "progress":
+    send("item.completed", item={"type": "command_execution"})
 if mode == "ambiguous":
     send("item.completed", item=item)
+if mode == "mixed-end":
+    turn = {"turn_id": "two"}
 if mode != "partial":
-    send("turn.failed" if mode == "failed" else "turn.completed")
+    send("turn.failed" if mode == "failed" else "turn.completed", **turn)
 if mode == "nonzero":
     print("provider-private", file=sys.stderr)
     sys.exit(3)
@@ -118,13 +138,21 @@ class RunTest(unittest.TestCase):
 
     def test_failed_or_ambiguous_is_never_an_answer(self):
         for mode in ("partial", "commentary", "nonzero", "failed", "duplicate-thread",
-                     "ambiguous", "mixed", "foreign", "invalid"):
+                     "ambiguous", "mixed", "foreign", "invalid", "foreign-item", "progress",
+                     "mixed-turn", "mixed-item", "mixed-end", "late-mismatch", "malformed-turn"):
             with self.subTest(mode=mode):
                 failed = self.cli(mode, "check", mode=mode, rc=1)
                 self.assertEqual(failed["status"], "failed")
                 self.assertNotIn("reply", failed)
                 self.assertNotIn("provider-private", str(failed))
                 self.assertEqual(self.cli(mode, rc=1), failed)
+
+    def test_consistent_or_absent_turn_ids(self):
+        for mode in ("exact-turn", "legacy", "item-only"):
+            with self.subTest(mode=mode):
+                result = self.cli(mode, "check", mode=mode)
+                self.assertEqual((result["thread_id"], result["reply"]), (THREAD, "ok ✓"))
+                self.assertEqual(self.cli(mode), result)
 
     def test_no_silent_fallback(self):
         self.cli("seed", "task")
@@ -193,6 +221,34 @@ class RunTest(unittest.TestCase):
         record.update(ok=True, status="completed")
         path.write_text(json.dumps(record))
         self.assertIn("invalid", self.cli("once", rc=1)["error"])
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_malformed_saved_records_cannot_be_replayed_or_resumed(self):
+        self.cli("once", "task")
+        path = self.records / "once.json"
+        valid = json.loads(path.read_text())
+        for changes in ({"status": None}, {"ok": 1}, {"ok": False}, {"status": "unknown"}, {"status": []},
+                        {"thread_id": "invalid"}, {"thread_id": THREAD.upper()}, {"reply": "  "},
+                        {"reply": 3}, {"status": "running", "ok": False},
+                        {"status": "failed", "ok": False, "error": "failed"},
+                        {"error": "stale"}, {"fingerprint": "x"}, {"dir": "relative"},
+                        {"resume": []}, {"thread_id": "not-a-uuid", "reply": ""}):
+            with self.subTest(changes=changes):
+                record = {**valid, **changes}
+                if changes.get("status") is None:
+                    del record["status"]
+                raw = json.dumps(record)
+                path.write_text(raw)
+                for args in (("once",), ("once", "task"), ("next", "more", "--resume", "once")):
+                    failed = self.cli(*args, rc=1)
+                    self.assertEqual(failed["request_id"], args[0])
+                    self.assertEqual(failed["status"], "failed")
+                    self.assertIs(failed["ok"], False)
+                    self.assertIn("invalid", failed["error"])
+                    self.assertNotIn("reply", failed)
+                    self.assertNotIn("thread_id", failed)
+                self.assertEqual(path.read_text(), raw)
+                self.assertFalse((self.records / "next.json").exists())
         self.assertEqual(len(self.calls()), 1)
 
     def test_launcher_timeout_is_terminal(self):

@@ -42,7 +42,16 @@ with `request_id`. This reads saved JSON without starting a worker.
 
 A timeout or interrupted runner can leave the outcome unknown. Check the
 available evidence before retrying under a new ID. Cancelling a client wait
-can leave its bounded worker running.
+can leave its bounded worker running. If the runner itself exits unexpectedly,
+the provider may continue without that runner's timeout or thread lock.
+Check the original session before starting another turn.
+
+When Codex supplies turn IDs, every reported ID must agree across the
+events and their items. A stream without turn IDs can still establish
+one completed turn on one thread. An unlabelled answer followed by more
+work is ambiguous and fails verification. A malformed saved record returns
+a structured failure on lookup, replay or resume. COM8 leaves the record
+intact and starts no provider for that request.
 
 Repeating a request with the same ID, resolved directory, message and resume
 target retrieves its saved state, including failure. Changing the timeout
