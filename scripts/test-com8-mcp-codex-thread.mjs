@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // The MCP codex_ask `thread` names a file in the codex state folder, so the
 // tool refuses anything but letters, digits and . _ - before the CLI runs.
-// A fake codex stands in for the real one; no real codex, ssh or network runs.
+// Exercise codex_run and codex_result through the CLI with the same fake
+// provider. No real codex, ssh or network runs.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,13 +17,24 @@ const bin = path.join(temp, "bin");
 mkdirSync(bin);
 mkdirSync(path.join(temp, "canary"));
 writeFileSync(path.join(temp, "canary", "keep"), "");
-writeFileSync(path.join(bin, "codex"), [
-  "#!/usr/bin/env bash",
-  'if [ "${1:-}" = "--version" ]; then echo "codex-cli 0.0.0-fixture"; exit 0; fi',
-  "cat >/dev/null",
-  `printf '%s\\n' '{"type":"thread.started","thread_id":"FIXTURE"}'`,
-  `printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"fixture reply"}}'`,
-  ""].join("\n"));
+const threadId = "11111111-1111-4111-8111-111111111111";
+writeFileSync(path.join(bin, "codex"), `#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.0.0-fixture")
+    raise SystemExit(0)
+assert sys.argv[1] == "exec"
+with open(os.path.join(os.environ["HOME"], "calls.jsonl"), "a") as stream:
+    print(json.dumps({"argv": sys.argv[1:], "message": sys.stdin.read(), "cwd": os.getcwd()}), file=stream)
+sessions = Path.home() / ".codex" / "sessions"
+sessions.mkdir(parents=True, exist_ok=True)
+(sessions / "rollout-${threadId}.jsonl").touch()
+print('{"type":"thread.started","thread_id":"${threadId}"}')
+print('{"type":"turn.started"}')
+print('{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"fixture reply"}}')
+print('{"type":"turn.completed"}')
+`);
 writeFileSync(path.join(bin, "ssh"), "#!/bin/sh\necho 'fixture: no ssh' >&2\nexit 97\n");
 chmodSync(path.join(bin, "codex"), 0o755);
 chmodSync(path.join(bin, "ssh"), 0o755);
@@ -76,6 +88,48 @@ try {
   assert.equal(tools.find((tool) => tool.name === "codex_ask").inputSchema.properties.thread.pattern,
     "^[A-Za-z0-9._-]+$", "codex_ask publishes its thread rule");
   console.log("PASS: MCP codex_ask refuses a thread that is not a plain name, before anything is written");
+
+  const task = { request_id: "review_1", dir: temp, message: "--resume 'quotes' $(pwd)\nline two Ω\n" };
+  const invoke = (name, args) => rpc("tools/call", { name, arguments: args });
+  const getJSON = async (name, args) => {
+    const { error, result } = await invoke(name, args);
+    assert(!error, JSON.stringify(error));
+    assert(!result.isError, result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  };
+  const runInput = tools.find((tool) => tool.name === "codex_run").inputSchema.properties;
+  assert.equal(runInput.timeout.maximum, 1800);
+  assert.equal(runInput.request_id.pattern, tools.find((tool) => tool.name === "codex_result").inputSchema.properties.request_id.pattern);
+  for (const invalid of [{ request_id: "../file" }, { resume: "--flag" }, { dir: "." }, { timeout: 1.5 }, { timeout: 1801 }]) {
+    const before = listing();
+    const rejected = await invoke("codex_run", { ...task, ...invalid });
+    assert(rejected.error || rejected.result.isError, JSON.stringify(invalid));
+    assert.equal(listing(), before, "invalid task must not change state");
+  }
+  const first = await getJSON("codex_run", task);
+  assert.equal(first.status, "completed");
+  assert.equal(first.request_id, task.request_id);
+  assert.equal(first.thread_id, threadId);
+  assert.equal(first.reply, "fixture reply");
+  const replay = await getJSON("codex_run", task);
+  assert.equal(replay.reply, first.reply);
+  const conflict = await invoke("codex_run", { ...task, message: "different task" });
+  assert(conflict.result.isError);
+  assert.equal(JSON.parse(conflict.result.content[0].text).ok, false);
+  const recovered = await getJSON("codex_result", { request_id: task.request_id });
+  assert.equal(recovered.reply, first.reply);
+  assert.equal(recovered.thread_id, threadId);
+  const nextTask = { ...task, request_id: "review_2", resume: task.request_id, message: "Follow up", timeout: 10 };
+  const nextResult = await getJSON("codex_run", nextTask);
+  assert.equal(nextResult.request_id, nextTask.request_id);
+  assert.equal(nextResult.thread_id, threadId);
+  const calls = readFileSync(path.join(temp, "calls.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.equal(calls.length, 3, "one legacy ask, one run and one follow-up");
+  assert.equal(calls[1].message, task.message);
+  assert(!calls[1].argv.includes(task.message));
+  assert.equal(calls[1].cwd, temp);
+  assert(calls[2].argv.includes("resume") && calls[2].argv.includes(threadId));
+  console.log("PASS: MCP codex_run preserves stdin, rejects ID conflicts, recovers replies and resumes the exact thread");
 } finally {
   child.stdin.end();
   child.kill();

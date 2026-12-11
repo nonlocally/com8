@@ -1,0 +1,105 @@
+# Run a local Codex task and recover its result
+
+Use `com8 native codex run` for a bounded, read-only question. It runs one
+headless Codex turn and waits for the answer. You can retrieve the result
+from a different terminal with the same local COM8 state. This needs a
+signed-in Codex CLI with `exec --json`, `--ignore-user-config` and read-only
+sandbox support. It skips your user configuration. For a named model
+connection or an interactive worker, use [a terminal seat](CLI.md).
+
+## First task
+
+Save a fresh request ID before launch. Use 1–64 ASCII letters, digits,
+underscores or hyphens, starting with a letter or digit. Include the question,
+scope, relevant files and what would count as evidence. Keep credentials
+out of the task and reply.
+
+```sh
+review="review-$(uuidgen)"
+printf '%s\n' "$review"
+com8 native codex run --request-id "$review" --dir "$PWD" --timeout 120 --stdin <<'TASK'
+Read the repository's tests. Which failure in the parser lacks a regression
+test? Cite the parser file and line. Do not edit files or run external tools.
+TASK
+```
+
+The directory must be absolute. The timeout is an integer from 1 to 1800
+seconds and defaults to 120. Use `--stdin` for multiline input or pass one
+quoted message after `--`. The equivalent MCP tool is `codex_run` with
+`request_id`, `dir`, `message` and optional `timeout` and `resume`.
+
+## Recover a result
+
+After a client disconnect, retrieve the original request ID and run
+`com8 native codex result --request-id "$review"` or call `codex_result`
+with `request_id`. This reads saved JSON without starting a worker.
+
+| Status | What to do |
+| --- | --- |
+| `running` | Check again with the same ID. The worker has no recorded answer yet and `ok` remains false. |
+| `completed` | Verify the `request_id` and `thread_id`, then review the `reply` against the requested evidence. |
+| `failed` | Read `error` and investigate before starting another task. |
+
+A timeout or interrupted runner can leave the outcome unknown. Check the
+available evidence before retrying under a new ID. Cancelling a client wait
+can leave its bounded worker running.
+
+Repeating a request with the same ID, resolved directory, message and resume
+target retrieves its saved state, including failure. Changing the timeout
+does not re-execute it. Reusing that ID for different work is an error.
+COM8 stores private JSON records under `$COMM_STATE/codex-runs` (directory
+mode `0700`, files `0600`). Records can contain answers. The original prompt
+is fingerprinted, though Codex can retain it in its own session history.
+`communicate codex forget` only clears the separate legacy thread cache.
+
+## Continue an exact thread
+
+Wait for completion. Use a new ID for the next turn and point `--resume`
+at the previous **request ID**. Keep the same project directory. Submit
+one turn at a time per thread. The lock coordinates runs sharing the same
+COM8 state. Other clients and queued messages can advance the thread. An
+older request ID resumes the current conversation at that UUID.
+
+```sh
+followup="review-$(uuidgen)"
+com8 native codex run --request-id "$followup" --dir "$PWD" --resume "$review" \
+  -- "Describe a minimal test for the failure you found."
+```
+
+Verify that both completed replies have the same `thread_id`. If the original
+thread is unavailable or another thread answers, resume fails. To start
+fresh, choose a new request ID and omit `--resume`. The legacy
+`communicate codex ask` can start a new thread when resume fails.
+
+## Optional bus registration
+
+Running a task creates no durable COM8 claim, seat or bus membership.
+When registration is wanted, inspect the selected hub, then use the completed
+result's **thread ID** as the Codex session. Set `bus` to the intended bus
+and `thread_id` to the exact returned UUID.
+
+```sh
+com8 bus status --no-start --json
+com8 bus register --bus "$bus" --kind codex --session "$thread_id"
+com8 bus agents --bus "$bus" --json
+```
+
+With MCP, use `bus_status`, `bus_register` with `bus`, `kind: "codex"` and
+`session` set to that UUID, then `bus_agents`. Verify the returned registration
+ID on the intended bus. A queueable thread can accept messages while idle.
+Require an attributed answer before relying on a handoff. See [Buses](BUSES.md).
+
+## Reproduce the checks from a checkout
+
+- `python3 -B scripts/test-codex-run.py` uses a fake provider to exercise
+  disconnect, duplicate requests, missing tools, timeouts and wrong replies.
+- `python3 -B scripts/test-codex-seat-handoff.py` starts an isolated tmux
+  server and a deterministic worker. The request stays unread until the
+  worker pulls it and replies with the supplied token.
+- `python3 -B scripts/qualify-codex-run.py --run-live` uses two real Codex
+  turns with an existing ChatGPT login. The first remembers a random value.
+  A private loopback bus queues a second value to that exact thread.
+  The controller explicitly resumes it, checks both values and relays
+  the answer using the worker's registered ID. The test checks attribution
+  in the controller's mailbox. It does not test autonomous wake or a model
+  calling a reply tool. The native test thread stays in `CODEX_HOME`.
