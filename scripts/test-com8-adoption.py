@@ -18,6 +18,7 @@ class Adoption(unittest.TestCase):
         self.app = com8.Com8.__new__(com8.Com8)
         self.app.identities = {}
         self.app.spawning = set()
+        self.app.retiring = set()
         self.app.mu = threading.RLock()
         self.app.log = Mock()
         self.app._persist_identities = Mock()
@@ -28,6 +29,8 @@ class Adoption(unittest.TestCase):
         drv = self.app._seat = Mock(spec=com8_seat.SeatDriver)
         drv._field.return_value = "310"
         drv.server.return_value = self.server
+        drv.pane_identity.side_effect = lambda seat: {
+            "seat": seat, "pane_pid": int(drv._field(seat, "#{pane_pid}")), "tmux_server": drv.server()}
         drv.claude_composer.return_value = "ready"
         self.app._scan_sidecars = Mock(return_value={"reader": [self.rec]})
         self.app._claude_record = Mock(return_value=self.rec)
@@ -37,8 +40,8 @@ class Adoption(unittest.TestCase):
             self.app.identities.setdefault(name, {"kind": "local"})
             return {"ok": True}
         self.app._do_claim = Mock(side_effect=claim)
-        def bind(seat, name):
-            return com8.Com8._do_seat_bind(self.app, seat, name)
+        def bind(seat, name, **kwargs):
+            return com8.Com8._do_seat_bind(self.app, seat, name, **kwargs)
         self.app._do_seat_bind = Mock(side_effect=bind)
         self.app._do_ask = Mock()
         probe = patch.object(com8, "probe", return_value="live")
@@ -231,9 +234,118 @@ class Adoption(unittest.TestCase):
 
     def test_rebind_cannot_clear_a_hold_or_turn_it_into_keyboard_delivery(self):
         self.managed_reader("blocked")
-        self.app._do_seat_bind("%7", "reader")
+        self.assertTrue(self.app._do_seat_bind("%7", "reader")["ok"])
+        sup = self.app.identities["reader"]["supervision"]
+        self.assertNotIn("pane_pid", sup)
+        self.assertNotIn("tmux_server", sup)
+        self.assertEqual(sup["cmd"], "claude")
         self.check_drain(self.rec)
         self.assertFalse(self.app.op({"op": "spawn-recheck", "name": "reader"})["ok"])
+
+    def replacement(self):
+        self.app._seat._field.return_value = "310"
+        self.app._seat.server.return_value = self.server
+        self.ancestors.return_value = [320, 310, 300]
+        self.rec.update(pid=320, sessionId="session", messagingSocketPath="/fixture/reader.sock")
+        self.managed_reader()
+        new = dict(ok=True, seat="%8", pane_pid=410,
+                   tmux_server={"pid": 400, "socket_path": "/fixture/new"})
+        self.app._do_seat.return_value = new
+        self.app._seat._field.return_value = "410"
+        self.app._seat.server.return_value = new["tmux_server"]
+        self.ancestors.return_value = [420, 410, 400]
+        self.rec.update(pid=420, sessionId="replacement", messagingSocketPath="/fixture/new.sock")
+        return new
+
+    def test_restart_ignores_recycled_previous_pane_and_consults_replacement(self):
+        new = self.replacement()
+        app = self.app
+        result = app._do_restart("reader")
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["previous_killed"])
+        app._seat.retire.assert_not_called()
+        app._do_seat.assert_called_once()
+        entry = app.identities["reader"]
+        self.assertEqual(entry["seat"], new["seat"])
+        sup = entry["supervision"]
+        self.assertEqual((sup["pane_pid"], sup["tmux_server"]), (410, new["tmux_server"]))
+        self.assertEqual(sup["adoption"], {"status": "restarted"})
+        app._do_ask.return_value = {"ok": True, "reply": "answer"}
+        answer = app._do_consult("reader", "claude", "question", 1, adopt=True, cli="claude")
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual(sup["adoption"]["session_id"], "replacement")
+        self.assertEqual(app._do_ask.call_args.kwargs["consult_route"], app._claude_route_id(self.rec))
+
+    def test_dead_or_recycled_replacement_cannot_take_over(self):
+        new = self.replacement()
+        app = self.app
+        for actual in (None, dict(new, pane_pid=411), dict(new, tmux_server=self.server)):
+            with self.subTest(actual=actual):
+                app._seat.pane_identity.side_effect = None
+                app._seat.pane_identity.return_value = actual
+                self.assertFalse(app._do_restart("reader")["ok"])
+                self.assertEqual(app.identities["reader"]["seat"], "%7")
+                self.assertFalse(app.spawning)
+                app._seat.retire.assert_not_called()
+
+    def test_restart_cannot_overwrite_a_concurrent_claim_or_binding(self):
+        app = self.app
+        for change in ("claim", "seat", "supervision"):
+            new = self.replacement()
+            def race(*args):
+                self.assertFalse(app._do_restart("reader")["ok"])
+                self.assertFalse(app._do_seat_bind("%9", "reader")["ok"])
+                current = app.identities["reader"]
+                if change == "claim":
+                    app.identities["reader"] = dict(current)
+                elif change == "seat":
+                    current["seat"] = "%9"
+                else:
+                    current["supervision"]["adoption"]["status"] = "changed"
+                return new
+            app._do_seat.side_effect = race
+            with self.subTest(change=change):
+                result = app._do_restart("reader")
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["seat"], "%8")
+                self.assertNotEqual(app.identities["reader"]["seat"], "%8")
+                app._seat.retire.assert_not_called()
+                self.assertFalse(app.spawning)
+
+    def test_old_pane_retirement_is_guarded_against_a_late_bind(self):
+        app = self.app
+        self.managed_reader()
+        app.identities["other"] = {"kind": "local"}
+        app._do_seat.return_value = dict(self.spawn, seat="%8", pane_pid=410)
+        app._seat.pane_identity.side_effect = lambda seat: dict(
+            self.spawn, seat=seat, pane_pid=410 if seat == "%8" else 310)
+        app._measure_surface = Mock(return_value={"handle": "%7", "state": "idle"})
+        def retire(previous, replacement):
+            self.assertFalse(app._do_seat_bind("%7", "other")["ok"])
+            self.assertEqual(app.identities["reader"]["supervision"]["pane_pid"], 410)
+            return True
+        app._seat.retire.side_effect = retire
+        self.assertTrue(app._do_restart("reader")["previous_killed"])
+        self.assertFalse(app.retiring)
+
+    def test_new_coowner_or_busy_old_pane_prevents_retirement(self):
+        app = self.app
+        app._do_seat.return_value = dict(self.spawn, seat="%8", pane_pid=410)
+        app._seat.pane_identity.side_effect = lambda seat: dict(
+            self.spawn, seat=seat, pane_pid=410 if seat == "%8" else 310)
+        for state in ("busy", "approval", "booting", "idle"):
+            self.managed_reader()
+            def measure(seat):
+                if state == "idle":
+                    self.assertTrue(app._do_seat_bind(seat, "other")["ok"])
+                return {"handle": seat, "state": state}
+            app.identities["other"] = {"kind": "local"}
+            app._measure_surface = measure
+            with self.subTest(state=state):
+                result = app._do_restart("reader")
+                self.assertTrue(result["ok"])
+                self.assertFalse(result["previous_killed"])
+                app._seat.retire.assert_not_called()
 
     def test_recheck_resumes_held_mail_only_for_the_original_pane(self):
         self.managed_reader("timeout")
@@ -269,6 +381,54 @@ class Adoption(unittest.TestCase):
         result = self.app._do_consult("reader", "claude", "question", 1, adopt=True, cli="claude")
         self.assertFalse(result["ok"])
         self.app._do_ask.assert_not_called()
+
+    def test_verified_consult_ignores_unrelated_updates_and_stale_replies(self):
+        app = self.app
+        adoption = self.managed_reader()
+        del app._do_ask  # Use the actual consult, ask, send and reply paths.
+        app.device = "home"
+        app.pending_mu, app.mail_mu = threading.Lock(), threading.Lock()
+        app.pending, app.pending_by_asker = {}, {}
+        mail = {"reader": [], "consultant": []}
+        app._read_cursor = Mock(return_value=0)
+        app._inbox_lines = mail.__getitem__
+        app._deliver_pending = Mock()
+
+        def store(name, row):
+            mail[name].append(row)
+            return True
+
+        app._store = store
+
+        def consult(timeout):
+            return app._do_consult("reader", "claude", "question", timeout, adopt=True, cli="claude")
+
+        def token(row):
+            self.assertEqual(row["consult_route"], adoption["route_id"])
+            return row["text"].split("com8 reply ")[1].split()[0]
+
+        first = consult(.001)
+        self.assertEqual(first["err"], "timeout")
+        stale = token(mail["reader"][0])
+
+        def on_delivery(name):
+            if name == "reader":
+                current = token(mail[name][-1])
+                app._do_send("consultant", "unrelated update", "someoneelse")
+                app._do_send("consultant", "still working", "reader")
+                app._do_reply(stale, "previous answer", "reader")
+                app._do_reply(current, "wrong sender", "someoneelse")
+                app._do_reply(current, "requested answer", "reader")
+
+        app._deliver_pending.side_effect = on_delivery
+        result = consult(1)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((result["from"], result["reply"]), ("reader", "requested answer"))
+        self.assertNotEqual(result["corr"], first["corr"])
+        self.assertEqual(token(mail["reader"][1]), "consultant@home~" + result["corr"])
+        self.assertEqual([row["text"] for row in mail["consultant"]],
+                         ["unrelated update", "still working", "previous answer",
+                          "wrong sender", "requested answer"])
 
     def test_raw_consult_cannot_bypass_blocked_managed_seat(self):
         self.managed_reader("blocked")
