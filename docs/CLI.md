@@ -316,8 +316,8 @@ A Claude `fan` group includes only verified members. A later `consult`
 can recheck a blocked consultant and refuses a different command, model
 connection or previously verified conversation. Claude and Codex consultations
 require a nonempty answer with the full reply token and expected sender name.
-Names are self-reported. A Codex seat still needs a delivery path. The CLI
-refuses a daemon without support for correlated Codex consultations.
+Names are self-reported. A Codex seat still needs a delivery path. For
+either provider, the CLI refuses a daemon without full-token support.
 
 A queued native Claude question stays pinned to its original route. While
 the managed session is unavailable or blocked, mail waits. When a verified

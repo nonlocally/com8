@@ -52,7 +52,7 @@ class ProviderPathTests(unittest.TestCase):
                     argv = shlex.split(req["cmd"])
                     self.assertEqual(argv[0], str(exe))
                     self.assertEqual(req["adopt"], cli == "claude")
-                    expected = op + "-verified" if cli == "claude" else ("consult-codex" if op == "consult" else op)
+                    expected = "consult-" + cli if op == "consult" else op + ("-verified" if cli == "claude" else "")
                     self.assertEqual(req["op"], expected)
                     self.assertEqual(req["name_arg"], "--name" if cli == "claude" else None)
                     if cli == "claude":
@@ -77,19 +77,31 @@ class ProviderPathTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(req["cmd"], "")
             self.assertEqual(req["name"], "consult-" + cli)
-            self.assertEqual(req["op"], "consult-verified" if cli == "claude" else "consult-codex")
+            self.assertEqual(req["op"], "consult-" + cli)
             self.assertEqual(req["adopt"], cli == "claude")
             rc, out, _ = self.call("consult", "question", "--cli", cli,
                                    response={"ok": False, "err": "spawn needs a command (--cli or a command)"})
             self.assertEqual(rc, 1)
             self.assertIn(cli + " executable not found", out["err"])
 
-    def test_old_daemon_cannot_fall_back_to_uncorrelated_codex_consult(self):
-        rc, out, req = self.call("consult", "question", "--cli", "codex",
-                                 response={"ok": False, "err": "unknown op: 'consult-codex'"})
-        self.assertEqual(rc, 1)
-        self.assertIn("upgrade", out["err"])
-        self.assertEqual(req["op"], "consult-codex")
+    def test_old_daemon_cannot_fall_back_to_weaker_consultation(self):
+        for cli in ("claude", "codex"):
+            rc, out, req = self.call("consult", "question", "--cli", cli,
+                                     response={"ok": False, "err": "unknown op: 'consult-" + cli + "'"})
+            self.assertEqual(rc, 1)
+            self.assertIn("upgrade", out["err"])
+            self.assertEqual(req["op"], "consult-" + cli)
+
+    def test_daemon_requires_matching_provider_and_selects_adoption(self):
+        app = com8.Com8.__new__(com8.Com8)
+        for cli in ("claude", "codex"):
+            _, _, req = self.call("consult", "question", "--cli", cli)
+            with patch.object(app, "_do_consult", return_value={"ok": True}) as consult:
+                self.assertFalse(app.op(dict(req, cli="other"))["ok"])
+                consult.assert_not_called()
+                self.assertTrue(app.op(dict(req, adopt=cli != "claude"))["ok"])
+                self.assertEqual(consult.call_args.kwargs["adopt"], cli == "claude")
+                self.assertEqual(consult.call_args.kwargs["cli"], cli)
 
     def test_raw_consult_cannot_select_a_provider_namespace(self):
         for cli in ("claude", "codex"):
@@ -114,7 +126,7 @@ class ProviderPathTests(unittest.TestCase):
                 with patch.object(model_connections, "spawn_command", return_value="model-launcher"):
                     _, _, req = self.call(op, "worker", "--cli", cli, "--model-connection", "example")
                 self.assertEqual(req["cmd"], "model-launcher")
-                expected = op + "-verified" if cli == "claude" else ("consult-codex" if op == "consult" else op)
+                expected = "consult-" + cli if op == "consult" else op + ("-verified" if cli == "claude" else "")
                 self.assertEqual(req["op"], expected)
                 self.assertEqual(req["name_arg"], "-- --name" if cli == "claude" else None)
 
