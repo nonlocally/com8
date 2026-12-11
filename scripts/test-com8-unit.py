@@ -47,6 +47,9 @@ class Rig(com8.Com8):
     def _measure_surface(self, seat):
         return self.surfaces.get(seat)
 
+    def _same_spawn_pane(self, sp):
+        return sp.get("pane_pid") == 345 and sp.get("tmux_server") == {"pid": 100, "socket_path": "/fixture"}
+
     def _do_seat(self, sub, req):
         if sub == "spawn":
             self.spawned.append(req)
@@ -68,7 +71,8 @@ class Rig(com8.Com8):
 
 def ident(seat, cwd="/tmp", spawned_at=100.0):
     return {"kind": "local", "seat": seat,
-            "supervision": {"cmd": "bash", "cli": None, "cwd": cwd,
+            "supervision": {"cmd": "bash", "cli": None, "cwd": cwd, "pane_pid": 345,
+                            "tmux_server": {"pid": 100, "socket_path": "/fixture"},
                             "spawned_at": spawned_at}}
 
 
@@ -126,6 +130,17 @@ if res.get("ok") and not r.killed and r.identities["b"]["seat"] == "%1":
     ok("a seat another identity is bound to is never killed")
 else:
     bad("recycled seat: res=%s killed=%s" % (res, r.killed))
+
+# A live pane number alone does not identify the original process.
+for field, value in (("pane_pid", None), ("pane_pid", 567), ("tmux_server", None)):
+    original = ident("%1")
+    original["supervision"][field] = value
+    r = Rig({"a": original}, surfaces={"%1": live("%1")})
+    res = r._do_restart("a")
+    if res.get("ok") and not r.killed:
+        ok("restart leaves a live pane alone with stale or missing %s" % field)
+    else:
+        bad("unexpected retirement for %s: %s" % (field, r.killed))
 
 # 6. No supervision record => nothing to restart, and nothing killed.
 r = Rig({"a": {"kind": "local", "seat": "%1"}}, surfaces={"%1": live("%1")})

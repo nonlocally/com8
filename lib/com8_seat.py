@@ -262,7 +262,12 @@ class SeatDriver:
             if row.startswith("❯"):
                 footer = "\n".join(lines[index + 1:]).lower()
                 if row == "❯" and ("for shortcuts" in footer or self._has_idle_footer(footer)):
-                    return "ready"
+                    # The footer can persist through a streaming response.
+                    # Sample before trusting it and reject a stale capture.
+                    if self._title_animates(seat):
+                        return "busy"
+                    if self._field(seat, "#{pane_in_mode}") == "0" and self._capture(seat, 16) == lines:
+                        return "ready"
                 break
         return "unknown"
 

@@ -284,15 +284,29 @@ and session ID observed at verification. Recheck the current route before
 sending work. Only a correlated answer demonstrates that the worker
 handled the request.
 
-For `blocked`, `timeout`, a changed session or an ambiguous route, inspect
-the returned seat on the recorded server. Leave unrelated sessions
-alone. An explicit `com8 adopt NAME --pane %ID` may rename a session
-through its empty composer. It is separate from automatic verification.
-After a startup prompt clears, a new `consult` call can verify that same
-seat. It refuses to send work to another command, model connection or
-previously verified Claude session that has changed. A Claude `fan` group
-includes only verified members. Inspect the individual spawn results in
-`--json` output to find any seats that still need attention.
+The daemon holds mail during launch and while it cannot confirm the route.
+`blocked` covers login and approval menus. `timeout` means the client did
+not become ready within the boot window. For either, inspect the returned
+seat on the recorded tmux server. When the prompt clears or work finishes,
+run `com8 spawn reviewer --recheck --json` with the original name. This
+observes the same pane without starting a client or sending keys. A
+successful check lets the daemon drain held mail. A Claude worker started
+by an explicit `restart` also needs a recheck. Restart leaves an old pane
+alone if its original process and server cannot be confirmed.
+
+`wrong_session`, `changed` and `ambiguous` require investigation. Inspect
+`com8 status --json` and the saved messages with `com8 inbox NAME` before
+retrying. Rebinding a pane cannot confirm a Claude launch. An explicit
+`com8 adopt NAME --pane %ID` can rename a session through its empty
+composer and is separate from launch verification.
+
+A Claude `fan` group includes only verified members. A later `consult`
+can recheck a blocked consultant and refuses a different command, model
+connection or previously verified conversation. A verified Claude
+consultation requires the reply token and the expected sender name.
+Sender names are self-reported. A queued question stays pinned to its
+original route. If that route disappears, the question and subsequent
+mail remain in the ordered inbox for inspection.
 
 ## Terminal server coordinates
 

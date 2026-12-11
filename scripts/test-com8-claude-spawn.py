@@ -19,10 +19,22 @@ CLI = SCRIPT.parents[1] / "bin/com8"
 
 
 def fake_claude():
-    """Both screens have a working native socket and an identically shaped sidecar."""
+    """Every scenario advertises one working socket, sometimes in another pane."""
     name = sys.argv[sys.argv.index("--name") + 1]
-    if name not in ("composer", "trust") or Path.cwd() != Path.home():
+    if name not in ("composer", "trust", "exitmenu", "busy", "wrongpane") or Path.cwd() != Path.home():
         raise RuntimeError("unexpected fixture invocation")
+    other = "--other" in sys.argv
+    Path(name + (".other" if other else ".pane")).write_text(os.environ["TMUX_PANE"])
+    if name == "wrongpane" and not other:
+        # Advertise the matching name only AFTER spawn's collision check.
+        # Our own pane has an empty composer but no session of its own.
+        subprocess.run(["tmux", "-L", os.environ["COM8_TMUX_SOCKET"], "new-window",
+                        "-d", "-t", "private", "-c", str(Path.home()),
+                        sys.executable, str(SCRIPT), "--name", name, "--other"],
+                       check=True, timeout=5)
+        print("❯ \n  ? for shortcuts", flush=True)
+        time.sleep(90)
+        return
     path = str(Path.cwd() / (name + ".sock"))
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(path)
@@ -34,18 +46,34 @@ def fake_claude():
         if name == "trust":
             screen = ("Do you trust the files in this folder?\n"
                       "❯ 1. Yes, I trust the files\n  2. No, exit\nEnter to confirm · Esc to cancel")
+        elif name == "exitmenu":
+            screen = ("Accessing workspace:\n❯ No, exit\n"
+                      "   Yes, I trust this folder and its repository\n"
+                      "enter to confirm · esc to cancel")
+        elif name == "busy":
+            screen = "Working…\nEsc to interrupt"
         else:
             screen = "❯ \n  ? for shortcuts"
-        Path(name + ".pane").write_text(os.environ["TMUX_PANE"])
         sidecar = Path(os.environ["COM8_SESSIONS_DIR"]) / f"{pid}.json"
         sidecar.write_text(json.dumps(record))
         print(screen, flush=True)
+        if name == "busy":
+            server.settimeout(.1)
         while True:
-            conn, _ = server.accept()
+            try:
+                conn, _ = server.accept()
+            except socket.timeout:
+                if Path("finish-work").exists():
+                    print("\033[2J\033[H❯ \n  ? for shortcuts", flush=True)
+                    server.settimeout(None)
+                continue
             with conn:
                 Path(name + ".probed").touch()
                 # An open, silent connection lets COM8 complete its liveness probe.
-                conn.recv(1)
+                data = conn.makefile("rb").readline()
+                if data:
+                    with Path(name + ".received").open("ab") as out:
+                        out.write(data)
 
 
 class ClaudeSpawn(unittest.TestCase):
@@ -87,8 +115,14 @@ class ClaudeSpawn(unittest.TestCase):
 
             try:
                 call("start")
-                for name, expected in (("composer", True), ("trust", False)):
+                call("claim", "controller")
+                for name, expected in (("composer", "verified"), ("trust", "blocked"),
+                                       ("exitmenu", "blocked"), ("wrongpane", "wrong_session"),
+                                       ("busy", "timeout")):
                     with self.subTest(name=name):
+                        call("claim", name)
+                        self.assertIn("routed: inbox", call("send", name, "before", "--from", "controller"))
+                        started = time.monotonic()
                         spawn = json.loads(call("spawn", name, "--cli", "claude",
                                                 "--cwd", str(root), "--json"))
                         self.assertTrue(spawn["ok"])
@@ -98,14 +132,42 @@ class ClaudeSpawn(unittest.TestCase):
                         self.assertEqual((root / (name + ".pane")).read_text(), spawn["seat"])
                         self.assertFalse((root / "keys").exists(), "spawn attempted to type into a pane")
                         adoption = spawn["adoption"]
-                        self.assertEqual(adoption["status"], "verified" if expected else "blocked")
-                        self.assertIs(spawn["adopted"], expected, spawn)
-                        if expected:
+                        self.assertEqual(adoption["status"], expected, spawn)
+                        self.assertIs(spawn["adopted"], expected == "verified", spawn)
+                        if name == "wrongpane":
+                            self.assertNotEqual((root / "wrongpane.other").read_text(), spawn["seat"])
+                        if name == "busy":
+                            self.assertGreaterEqual(time.monotonic() - started, 25)
+                        call("send", name, "after", "--from", "controller")
+                        if expected == "verified":
                             self.assertTrue((root / "composer.probed").exists())
                             sidecar = root / "sessions" / (str(adoption["pid"]) + ".json")
                             record = json.loads(sidecar.read_text())
                             self.assertEqual(record["name"], name)
                             self.assertEqual(adoption["session_id"], record["sessionId"])
+                # Several background reconciliations ran during the busy launch.
+                # Only the verified pane should have received either message.
+                self.assertEqual(list(root.glob("*.received")), [root / "composer.received"])
+                messages = [json.loads(row)["message"]["content"]
+                            for row in (root / "composer.received").read_text().splitlines()]
+                self.assertEqual(len(messages), 2)
+                self.assertIn("before", messages[0])
+                self.assertIn("after", messages[1])
+                state = json.loads(call("status", "--json"))["identities"]
+                for name in ("trust", "exitmenu", "wrongpane", "busy"):
+                    self.assertEqual(state[name]["inbox"]["undelivered"], 2)
+                    self.assertEqual(state[name]["route"]["state"], "stored")
+                (root / "finish-work").touch()
+                checked = json.loads(call("spawn", "busy", "--recheck", "--json"))
+                self.assertTrue(checked["adopted"], checked)
+                self.assertEqual(checked["seat"], state["busy"]["seat"])
+                self.assertEqual(checked["tmux_server"], spawn["tmux_server"])
+                for _ in range(100):
+                    if (root / "busy.received").exists() and len((root / "busy.received").read_text().splitlines()) == 2:
+                        break
+                    time.sleep(.1)
+                self.assertEqual(len((root / "busy.received").read_text().splitlines()), 2)
+                self.assertFalse((root / "keys").exists())
             finally:
                 try:
                     call("stop")

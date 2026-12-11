@@ -88,6 +88,7 @@ try {
   const busWaitInput = tools.find((tool) => tool.name === "bus_wait").inputSchema.properties;
   assert(busWaitInput.timeout.maximum >= 86400, "bus_wait may wait up to a day");
   assert(tools.find((tool) => tool.name === "com8_spawn").inputSchema.properties.model_connection);
+  assert.equal(tools.find((tool) => tool.name === "com8_spawn").inputSchema.properties.recheck.type, "boolean");
   const waitInput = tools.find((tool) => tool.name === "com8_wait").inputSchema.properties;
   assert.equal(waitInput.unread?.type, "boolean", "com8_wait offers the pull of unread mail");
   assert(waitInput.timeout.maximum >= 86400, "a pull of unread mail may last a day");
@@ -105,6 +106,12 @@ try {
     assert(!existsSync(path.join(env.COMM_STATE, "bus", file)), "status inspection must not start bus services");
   }
   await call("com8_start");
+  for (const args of [{ cli: "claude" }, { cli: "codex" }, { cli: "claude", cwd: temp }]) {
+    const check = await rpc("tools/call", { name: "com8_spawn",
+      arguments: { name: "never-created", recheck: true, ...args } });
+    assert(check.result.isError, "recheck must not start a new client");
+    assert.match(check.result.content[0].text, /recheck/i);
+  }
   const seat = JSON.parse(await call("com8_seat_spawn", { command: "bash --norc --noprofile", cwd: temp }));
   assert.match(seat.seat, /^%\d+$/);
   assert(path.isAbsolute(seat.tmux_server.socket_path), "seat response identifies its exact server");

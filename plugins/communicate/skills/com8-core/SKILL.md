@@ -84,6 +84,12 @@ pulls its mail.
    returned PID and session ID before relying on the route. A usable native route is live and
    unambiguous; `ok:true` from spawning alone is insufficient. If adoption is
    incomplete, inspect that returned seat for startup, trust or login prompts.
+   The daemon holds mail for unverified Claude launches. Once a blocked
+   or timed-out worker is ready, use `com8_spawn` with its original name,
+   `cli: "claude"` and `recheck: true` only, or use
+   `com8 spawn NAME --recheck --json`. A recheck never launches a client.
+   Check for held mail before resending. A restarted Claude worker also
+   needs this check before the daemon will push mail to it.
    Resolve only actions already authorized; do not substitute another session
    or automatically enable keyboard relay. Codex spawning does not bind
    its durable name to a queue. Establish the exact thread belonging to the

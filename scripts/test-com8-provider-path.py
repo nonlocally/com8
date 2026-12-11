@@ -81,6 +81,13 @@ class ProviderPathTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn(cli + " executable not found", out["err"])
 
+    def test_raw_consult_cannot_select_a_provider_namespace(self):
+        for cli in ("claude", "codex"):
+            rc, out, req = self.call("consult", "question", "--cli", cli, "--", "different-command")
+            self.assertEqual(rc, 1)
+            self.assertIn("raw command", out["err"])
+            self.assertIsNone(req)
+
     def test_explicit_commands_and_model_connections_keep_their_launchers(self):
         for cli in ("claude", "codex"):
             override = "wrapper --settings '{\"crossSessionInbound\": \"accept\"}'"

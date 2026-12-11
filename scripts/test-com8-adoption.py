@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """A seat is not a verified Claude session. No tmux or provider required."""
+import json
 from pathlib import Path
 import sys
 import threading
@@ -32,10 +33,12 @@ class Adoption(unittest.TestCase):
         self.app._claude_record = Mock(return_value=self.rec)
         self.app._same_process = Mock(return_value=True)
         self.app._do_seat = Mock(return_value=self.spawn)
-        self.app._do_claim = Mock(return_value={"ok": True})
-        def bind(seat, name):
-            self.app.identities[name] = {"seat": seat, "kind": "local"}
+        def claim(name, **kwargs):
+            self.app.identities.setdefault(name, {"kind": "local"})
             return {"ok": True}
+        self.app._do_claim = Mock(side_effect=claim)
+        def bind(seat, name):
+            return com8.Com8._do_seat_bind(self.app, seat, name)
         self.app._do_seat_bind = Mock(side_effect=bind)
         self.app._do_ask = Mock()
         probe = patch.object(com8, "probe", return_value="live")
@@ -71,6 +74,17 @@ class Adoption(unittest.TestCase):
         self.ancestors.return_value = [320, 999]
         self.assertEqual(self.verify(), "wrong_session")
 
+    def test_idle_footer_during_animation_or_screen_change_is_not_ready(self):
+        driver = com8_seat.SeatDriver()
+        driver._field = Mock(return_value="0")
+        idle = ["❯ ", "  ? for shortcuts"]
+        driver._capture = Mock(return_value=idle)
+        driver._title_animates = Mock(return_value=True)
+        self.assertEqual(driver.claude_composer("%7"), "busy")
+        driver._title_animates.return_value = False
+        driver._capture.side_effect = [idle, ["❯ No, exit", "Enter to confirm"]]
+        self.assertEqual(driver.claude_composer("%7"), "unknown")
+
     def test_preexisting_name_never_claimed(self):
         self.assertFalse(self.app._do_spawn("reader", "claude", adopt=True)["ok"])
         self.app._do_claim.assert_not_called()
@@ -99,7 +113,7 @@ class Adoption(unittest.TestCase):
 
     def test_blocked_or_timed_out_worker_gets_no_keys(self):
         self.app._scan_sidecars.return_value = {}
-        for state, outcome in (("unknown", "timeout"), ("blocked", "blocked")):
+        for state, outcome in (("unknown", "timeout"), ("busy", "timeout"), ("blocked", "blocked")):
             self.app.identities.clear()
             self.app._seat.claude_composer.return_value = state
             r = self.app._do_spawn("reader", "claude", adopt=True, boot_wait=0, name_arg="--name")
@@ -108,6 +122,150 @@ class Adoption(unittest.TestCase):
             self.assertEqual(r["adoption"]["status"], outcome)
             self.assertEqual(self.app._do_seat.call_args.args[1]["cmd"], "claude --name reader")
         self.probe.assert_not_called()
+
+    def managed_reader(self, status="verified"):
+        adoption = {"status": status}
+        if status == "verified":
+            adoption = self.app._verify_claude_seat("reader", self.spawn, 1)
+            self.assertEqual(adoption["status"], "verified")
+        self.app.identities["reader"] = {
+            "kind": "local", "seat": "%7",
+            "supervision": {"cmd": "claude", "cli": "claude", "pane_pid": 310,
+                            "tmux_server": self.server, "adoption": adoption}}
+        return adoption
+
+    def check_drain(self, supplied, *, delivered=False):
+        # Reconciliation can pass a session selected before this drain began.
+        app = self.app
+        app.mail_mu = threading.Lock()
+        app.deliver_mu = {}
+        mail = {"text": "held", "from": "/fixture/controller.sock", "from_name": "controller"}
+        app._inbox_lines = Mock(return_value=[json.dumps(mail)])
+        app._read_cursor = Mock(return_value=0)
+        app._notice_ahead = Mock(return_value=None)
+        app._count_delivered = Mock()
+        app._deliver_via_seat = Mock()
+        with patch.object(com8.cc_peer, "deliver") as push:
+            app._deliver_pending("reader", supplied)
+        app._deliver_via_seat.assert_not_called()
+        if delivered:
+            push.assert_called_once_with(self.rec["messagingSocketPath"], mail["text"], mail["from"],
+                                         from_name=mail["from_name"])
+            app._count_delivered.assert_called_once_with("reader", 1, None)
+        else:
+            push.assert_not_called()
+            app._count_delivered.assert_not_called()
+
+    def test_held_mail_stays_unread_until_adoption_is_verified(self):
+        for phase in ("spawning", "blocked", "timeout", "wrong_session"):
+            if phase == "spawning":
+                self.app.identities["reader"] = {"kind": "local", "seat": "%7"}
+                self.app.spawning.add("reader")
+            else:
+                self.app.spawning.clear()
+                self.managed_reader(phase)
+            for supplied in (None, self.rec):
+                with self.subTest(phase=phase, reconciled=supplied is not None):
+                    self.check_drain(supplied)
+
+    def test_drain_rechecks_verified_route_even_with_reconciled_session(self):
+        self.managed_reader()
+        for reason, records in (
+                ("missing", []),
+                ("different process", [dict(self.rec, pid=321)]),
+                ("different conversation", [dict(self.rec, sessionId="replacement")]),
+                ("different socket", [dict(self.rec, messagingSocketPath="/fixture/other.sock")]),
+                ("ambiguous", [self.rec, dict(self.rec, pid=321)])):
+            self.app._scan_sidecars.return_value = {"reader": records}
+            self.app._claude_record.return_value = records[0] if records else None
+            for supplied in (None, self.rec):
+                with self.subTest(reason=reason, reconciled=supplied is not None):
+                    self.check_drain(supplied)
+
+    def test_verified_route_delivers_held_mail_once(self):
+        self.managed_reader()
+        for supplied in (None, self.rec):
+            with self.subTest(reconciled=supplied is not None):
+                self.check_drain(supplied, delivered=True)
+
+    def test_prompt_returns_after_successful_adoption(self):
+        self.managed_reader()
+        self.app._seat.claude_composer.return_value = "blocked"
+        self.check_drain(self.rec)
+
+    def test_matching_consult_needs_a_reply_token_and_declared_sender(self):
+        app = self.app
+        app.pending_mu = threading.Lock()
+        app.pending, app.pending_by_asker = {}, {}
+        slot = app._register_ask("corr", "consultant", "reader", explicit=True)
+        self.assertFalse(app._resolve_ask_natural("consultant", "other mail", "reader"))
+        self.assertFalse(app._fill_ask("corr", "wrong", "someoneelse"))
+        self.assertFalse(slot["ev"].is_set())
+        self.assertTrue(app._fill_ask("corr", "answer", "reader"))
+        self.assertEqual(app._drop_ask("corr")["reply"], "answer")
+
+    def test_changed_consult_route_is_refused_before_storage(self):
+        app = self.app
+        app.device = "testhost"
+        app._store = Mock()
+        adoption = self.managed_reader()
+        self.rec["sessionId"] = "another-session"
+        result = app._do_send("reader", "question", "consultant", consult_route=adoption["route_id"])
+        self.assertFalse(result["ok"])
+        app._store.assert_not_called()
+
+    def test_rebind_cannot_clear_a_hold_or_turn_it_into_keyboard_delivery(self):
+        self.managed_reader("blocked")
+        self.app._do_seat_bind("%7", "reader")
+        self.check_drain(self.rec)
+        self.assertFalse(self.app.op({"op": "spawn-recheck", "name": "reader"})["ok"])
+
+    def test_recheck_resumes_held_mail_only_for_the_original_pane(self):
+        self.managed_reader("timeout")
+        req = {"op": "spawn-recheck", "name": "reader"}
+        self.app._seat._field.return_value = "519"
+        self.assertFalse(self.app.op(req)["ok"])
+        self.check_drain(self.rec)
+        self.app._seat._field.return_value = "310"
+        self.assertTrue(self.app.op(req)["adopted"])
+        self.check_drain(self.rec, delivered=True)
+        self.app._do_seat.assert_not_called()
+        self.app._do_claim.assert_not_called()
+
+    def test_interrupted_launch_persists_hold_before_provider_start(self):
+        self.app._scan_sidecars.return_value = {}
+        def interrupted(*args):
+            self.app._persist_identities.assert_called()
+            self.assertEqual(self.app.identities["reader"]["supervision"]["adoption"]["status"], "spawning")
+            raise RuntimeError("lost tmux response")
+        self.app._do_seat.side_effect = interrupted
+        with self.assertRaises(RuntimeError):
+            self.app._do_spawn("reader", "claude", adopt=True)
+        self.assertFalse(self.app.spawning)
+        self.check_drain(self.rec)
+
+    def test_consult_rechecks_binding_even_when_verification_result_is_unchanged(self):
+        original = self.managed_reader()
+        def rebind(*args):
+            self.app.identities["reader"] = {"kind": "local", "seat": "%9"}
+            return dict(original)
+        self.app._verify_claude_seat = Mock(side_effect=rebind)
+        self.app._do_ask.return_value = {"ok": True}
+        result = self.app._do_consult("reader", "claude", "question", 1, adopt=True, cli="claude")
+        self.assertFalse(result["ok"])
+        self.app._do_ask.assert_not_called()
+
+    def test_raw_consult_cannot_bypass_blocked_managed_seat(self):
+        self.managed_reader("blocked")
+        self.app._seat.claude_composer.return_value = "blocked"
+        self.app._do_ask.return_value = {"ok": True}
+        for selector in ("claude", None):
+            with self.subTest(selector=selector):
+                result = self.app.op({"op": "consult", "name": "reader", "cmd": "different-command",
+                                      "cli": selector, "adopt": False, "text": "question", "timeout": 1})
+                self.assertFalse(result["ok"])
+        self.app._do_ask.assert_not_called()
+        self.app._do_seat.assert_not_called()
 
     def test_consult_never_sends_on_failed_adoption_or_stale_name(self):
         self.app._scan_sidecars.return_value = {}

@@ -1237,6 +1237,28 @@ class Com8:
         a number), rather than a daemon or bridge that planted it?"""
         return bool(re.match(r"[0-9]", str((d or {}).get("version") or "")))
 
+    @staticmethod
+    def _claude_route_id(rec):
+        """Compare the verified endpoint without exposing its socket path in spawn JSON."""
+        import hashlib
+        fields = [rec.get(k) for k in ("pid", "startedAt", "procStart", "sessionId", "messagingSocketPath")]
+        return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+    def _adoption_for(self, name):
+        # A native --name can be visible before the seat has even been bound.
+        with self.mu:
+            if name in self.spawning:
+                return {"status": "spawning"}
+            ent = self.identities.get(name) or {}
+            return (ent.get("supervision") or {}).get("adoption")
+
+    def _adopted_session(self, adoption, candidates):
+        if adoption.get("status") == "verified" and len(candidates) == 1:
+            rec = candidates[0]
+            if self._genuine_session(rec) and self._claude_route_id(rec) == adoption.get("route_id"):
+                return rec
+        return None
+
     def _route(self, name, smap=None, measured=None):
         """(session, "native" | "bound") for where `name`'s mail is pushed, or
         (None, None). A live Claude Code session that carries the name
@@ -1245,6 +1267,10 @@ class Com8:
         the name (as 0.7.0 pushed there): a plant never displaces a binding."""
         if smap is None:
             smap = self._scan_sidecars()
+        adoption = self._adoption_for(name)
+        if adoption is not None:
+            sess = self._adopted_session(adoption, smap.get(name) or [])
+            return (sess, "native") if sess else (None, None)
         genuine, planted = self._native_split(smap.get(name) or [])
         native = self._choose_session(genuine, measured)
         if native:
@@ -1346,6 +1372,10 @@ class Com8:
         try:
             with self.mu:
                 ent = self.identities.get(name) or {}
+                if name in self.spawning:
+                    return
+                sup = dict(ent.get("supervision") or {}, seat=ent.get("seat"))
+            adoption = sup.get("adoption")
             if ent.get("kind") != "local":
                 # No longer claimed here: a push that a tick or a send began
                 # before the name left (a move's depart, a release) delivers
@@ -1363,21 +1393,44 @@ class Com8:
                     sess = {"messagingSocketPath": ent["sock"]}
                 else:
                     return  # container down: hold mail durably
-            if sess is None:
+            if adoption is not None:
+                # A reconcile snapshot can predate the launch or a replacement.
+                # Never fall back to the keyboard for an unverified client.
+                if adoption.get("status") != "verified":
+                    return
+            elif sess is None:
                 sess = self._session_for(name)
-            if not sess:
+            if not sess and adoption is None:
                 # The seat relay: a surface that cannot be mailboxed (codex,
                 # a REPL) still has a KEYBOARD. If this identity is bound to
                 # a live local seat, deliver by typing.
                 self._deliver_via_seat(name, ent, lines, cur, notice)
                 return
-            to_sock = sess.get("messagingSocketPath")
             for i in range(cur, len(lines)):
                 try:
                     obj = json.loads(lines[i])
                 except Exception:
                     obj = {"text": lines[i].strip()}
                 frm = obj.get("from") or self._reply_addr(obj.get("from_name") or "")
+                if obj.get("consult_route") and obj["consult_route"] != (adoption or {}).get("route_id"):
+                    return
+                if adoption is not None:
+                    # Check each write, including later messages of a long drain.
+                    pid = adoption["pid"]
+                    if (not self._same_spawn_pane(sup)
+                            or self._seat_drv().claude_composer(sup["seat"]) != "ready"
+                            or not self._runs_in_seat(pid, sup["seat"])
+                            or not self._same_spawn_pane(sup)):
+                        return
+                    sess = self._adopted_session(adoption, self._scan_sidecars().get(name, []))
+                    if not sess or not self._same_process(pid, sess):
+                        return
+                with self.mu:
+                    current = self.identities.get(name)
+                    if (current is not ent or name in self.spawning or current.get("seat") != sup["seat"]
+                            or (current.get("supervision") or {}).get("adoption") != adoption):
+                        return
+                to_sock = sess.get("messagingSocketPath")
                 try:
                     cc_peer.deliver(to_sock, obj.get("text") or "", frm,
                                     from_name=obj.get("from_name") or None)
@@ -1416,12 +1469,13 @@ class Com8:
                 " | or with the com8_reply tool: token = the token after \"com8 reply\","
                 " from = \"%s\", message = your answer]" % (text, token, replier, replier))
 
-    def _register_ask(self, corr, asker, target):
+    def _register_ask(self, corr, asker, target, explicit=False):
         slot = {"ev": threading.Event(), "reply": None, "from": None,
-                "asker": asker, "target": target}
+                "asker": asker, "target": target, "explicit": explicit}
         with self.pending_mu:
             self.pending[corr] = slot
-            self.pending_by_asker.setdefault(asker, []).append(corr)
+            if not explicit:
+                self.pending_by_asker.setdefault(asker, []).append(corr)
         return slot
 
     def _drop_ask(self, corr):
@@ -1436,7 +1490,7 @@ class Com8:
     def _fill_ask(self, corr, text, frm):
         with self.pending_mu:
             slot = self.pending.get(corr)
-        if not slot or slot["ev"].is_set():
+        if not slot or slot["ev"].is_set() or (slot.get("explicit") and frm != slot["target"]):
             return False
         slot["reply"], slot["from"] = text, frm
         slot["ev"].set()
@@ -1455,7 +1509,7 @@ class Com8:
             return True
         return False
 
-    def _do_ask(self, to, text, from_name, timeout):
+    def _do_ask(self, to, text, from_name, timeout, consult_route=None):
         if not text:
             return {"ok": False, "err": "empty message"}
         asker = from_name or "asker"
@@ -1473,8 +1527,8 @@ class Com8:
         corr = uuid.uuid4().hex
         token = self._ask_token(asker, corr)
         wrapped = self._reply_hint(text, token, to.split("@", 1)[0])
-        slot = self._register_ask(corr, asker, to.split("@", 1)[0])
-        r = self._do_send(to, wrapped, asker)
+        slot = self._register_ask(corr, asker, to.split("@", 1)[0], explicit=bool(consult_route))
+        r = self._do_send(to, wrapped, asker, consult_route=consult_route)
         if not r.get("ok"):
             self._drop_ask(corr)
             return {"ok": False, "err": "send failed: %s" % r.get("err"), "corr": corr}
@@ -1647,7 +1701,10 @@ class Com8:
             ent["seat"] = seat
             # Adoption describes only the original observation, even when a
             # new server happens to reuse the same numeric pane ID.
-            (ent.get("supervision") or {}).pop("adoption", None)
+            sup = ent.get("supervision") or {}
+            if "adoption" in sup:
+                # Rebinding must not silently restore name-only delivery.
+                sup["adoption"] = {"status": "changed"}
             # The mail->seat relay is OFF unless the OWNER opts this binding
             # in. Typing mail into a seat presses Enter; on any surface that
             # executes input (a shell), that is command execution — so the
@@ -1670,6 +1727,16 @@ class Com8:
 
     # -- spawn / fan / consult (the fabric creates agents) ----------------------
     #
+    def _same_spawn_pane(self, sp):
+        server = sp.get("tmux_server") or {}
+        if not sp.get("pane_pid") or not server.get("pid") or not server.get("socket_path"):
+            return False
+        drv = self._seat_drv()
+        current = drv.server()
+        return (current.get("pid") == server["pid"]
+                and current.get("socket_path") == server["socket_path"]
+                and drv._field(sp["seat"], "#{pane_pid}") == str(sp["pane_pid"]))
+
     def _verify_claude_seat(self, name, sp, timeout):
         """Observe only. A trust dialog can treat even a single Enter as a decision."""
         drv = self._seat_drv()
@@ -1678,16 +1745,10 @@ class Com8:
         if not pane or not server.get("pid") or not server.get("socket_path"):
             return {"status": "unmeasured"}
 
-        def same_pane():
-            current = drv.server()
-            return (current.get("pid") == server["pid"]
-                    and current.get("socket_path") == server["socket_path"]
-                    and drv._field(seat, "#{pane_pid}") == str(pane))
-
         deadline = time.monotonic() + timeout
         while True:
             try:
-                if not same_pane():
+                if not self._same_spawn_pane(sp):
                     return {"status": "pane_changed"}
                 composer = drv.claude_composer(seat)
                 if composer == "blocked":
@@ -1707,16 +1768,18 @@ class Com8:
                         if probe(rec["messagingSocketPath"]) == "live":
                             # Probe takes time. Require the same process, conversation,
                             # endpoint, server, pane and composer on the other side of it.
+                            if drv.claude_composer(seat) != "ready":
+                                return {"status": "changed"}
                             current = self._claude_record(pid)
                             if (not current or not self._same_session(current, rec)
                                     or current.get("name") != name
                                     or current["messagingSocketPath"] != rec["messagingSocketPath"]
                                     or self._scan_sidecars().get(name) != [current]
-                                    or not self._runs_in_seat(pid, seat) or not same_pane()
-                                    or drv.claude_composer(seat) != "ready"):
+                                    or not self._runs_in_seat(pid, seat) or not self._same_spawn_pane(sp)):
                                 return {"status": "changed"}
                             if time.monotonic() < deadline:
-                                return {"status": "verified", "pid": pid, "session_id": rec["sessionId"]}
+                                return {"status": "verified", "pid": pid, "session_id": rec["sessionId"],
+                                        "route_id": self._claude_route_id(rec)}
             except com8_seat.SeatError:
                 return {"status": "unmeasured"}
             remaining = deadline - time.monotonic()
@@ -1740,7 +1803,8 @@ class Com8:
             existing = self.identities.get(name) or {}
             if name in self.spawning:
                 return {"ok": False, "err": "a launch is already in progress for this name"}
-            if (adopt or cli == "codex") and (existing.get("seat") or existing.get("session")):
+            if (adopt or cli == "codex" or "adoption" in (existing.get("supervision") or {})) and (
+                    existing.get("seat") or existing.get("session") or existing.get("boxed")):
                 return {"ok": False, "err": "name already bound to an execution; choose another"}
             self.spawning.add(name)
         try:
@@ -1762,6 +1826,15 @@ class Com8:
         # seat at the original `cwd` instead would put every fanned agent in the
         # one shared checkout while each held a private branch it never touched.
         work_cwd = (r.get("workspace") or {}).get("path") or cwd
+        if adopt:
+            # Protect mail across daemon interruption, even if the native
+            # client publishes its name before tmux returns the pane ID.
+            with self.mu:
+                ent = self.identities.get(name)
+                if not ent or ent.get("seat") or ent.get("session") or ent.get("boxed"):
+                    return {"ok": False, "err": "claim changed during launch"}
+                ent["supervision"] = {"adoption": {"status": "spawning"}}
+            self._persist_identities()
         sp = self._do_seat("spawn", {"cmd": cmd, "cwd": work_cwd, "name": name})
         if not sp.get("ok"):
             return {"ok": False, "err": "seat spawn: %s" % sp.get("err")}
@@ -1787,6 +1860,32 @@ class Com8:
         if adoption:
             result["adoption"] = adoption
         return result
+
+    def _recheck_claude(self, name, expected=None):
+        """Reobserve a recorded launch. Never allocate a new seat or change a verified route."""
+        with self.mu:
+            ent = self.identities.get(name) or {}
+            sp = dict(ent.get("supervision") or {}, seat=ent.get("seat"))
+            original = sp.get("adoption") or {}
+            if (ent.get("kind") != "local" or not sp["seat"] or name in self.spawning
+                    or (expected is not None and sp != expected)
+                    or original.get("status") not in ("verified", "blocked", "timeout", "restarted")):
+                return {"ok": False, "err": "no matching Claude launch to recheck"}
+        verified = self._verify_claude_seat(name, sp, 3)
+        result = {"name": name, "seat": sp["seat"], "tmux_server": sp.get("tmux_server"),
+                  "adopted": False, "adoption": verified}
+        if verified["status"] != "verified":
+            return dict(result, ok=False, err="Claude adoption " + verified["status"])
+        with self.mu:
+            current = self.identities.get(name) or {}
+            sup = current.get("supervision") or {}
+            if (current is not ent or dict(sup, seat=current.get("seat")) != sp or name in self.spawning
+                    or (original.get("status") == "verified" and original != verified)):
+                return dict(result, ok=False, adoption={"status": "changed"}, err="Claude launch changed")
+            sup["adoption"] = verified
+        if verified != original:
+            self._persist_identities()
+        return dict(result, ok=True, adopted=True)
 
     def _do_restart(self, name):
         """Bring a spawned agent back using the supervision record. com8 is not
@@ -1829,17 +1928,22 @@ class Com8:
             return {"ok": False, "err": "seat spawn: %s" % sp.get("err"),
                     "name": name, "seat": old, "kept_seat": bool(old)}
         # 3. Bind the new seat, then retire the old one.
-        self._do_seat_bind(sp["seat"], name)
+        if not self._do_seat_bind(sp["seat"], name).get("ok"):
+            return dict(sp, ok=False, err="replacement started but binding failed")
         killed = False
         if killable:
             try:
-                killed = bool((self._do_seat("kill", {"seat": old}) or {}).get("ok"))
+                if sp["seat"] != old and self._same_spawn_pane(dict(sup, seat=old)):
+                    killed = bool((self._do_seat("kill", {"seat": old}) or {}).get("ok"))
             except Exception as e:
                 self.log("restart: could not kill old seat", old, e)
         with self.mu:
             e = self.identities.get(name)
-            if e and isinstance(e.get("supervision"), dict):
-                e["supervision"]["spawned_at"] = time.time()
+            if e and e.get("seat") == sp["seat"] and e.get("supervision") is sup:
+                sup.update(spawned_at=time.time(), pane_pid=sp.get("pane_pid"),
+                           tmux_server=sp.get("tmux_server"))
+                if "adoption" in sup:
+                    sup["adoption"] = {"status": "restarted"}
         self._persist_identities()
         self.log("restarted", name, "on seat", sp["seat"])
         return {"ok": True, "name": name, "seat": sp["seat"],
@@ -1860,7 +1964,11 @@ class Com8:
         with self.mu:
             exists = (name in self.identities
                       and self.identities[name].get("kind") == "local")
+            sup = (self.identities.get(name) or {}).get("supervision") or {}
+            if not adopt and (cli == "claude" or "adoption" in sup or sup.get("cli") == "claude"):
+                return {"ok": False, "err": "Claude consultant requires verified launch; question not sent"}
         reused = exists
+        consult_route = None
         if not exists:
             r = self._do_spawn(name, cmd, adopt=adopt, name_arg=name_arg, cli=cli)
             if not r.get("ok"):
@@ -1873,6 +1981,13 @@ class Com8:
                 self._persist_identities()
             if adopt and not r.get("adopted"):
                 return dict(r, ok=False, err="Claude adoption unconfirmed; question not sent")
+            if adopt:
+                with self.mu:
+                    ent = self.identities.get(name) or {}
+                    if (ent.get("seat") != r["seat"]
+                            or (ent.get("supervision") or {}).get("adoption") != r["adoption"]):
+                        return {"ok": False, "err": "consultant changed; question not sent"}
+                consult_route = r["adoption"]["route_id"]
         elif adopt or cli == "codex":
             with self.mu:
                 ent = self.identities.get(name) or {}
@@ -1881,23 +1996,11 @@ class Com8:
                     or (not cmd and not (builtin and sp.get("builtin")))
                     or (cmd and sp.get("cmd") != self._named_command(cmd, name, name_arg))):
                 return {"ok": False, "err": "consultant launch does not match; question not sent"}
-            original = sp.get("adoption") or {}
             if adopt:
-                # A trust/login screen may have cleared since the first call.
-                # Recheck the original pane, never switch a verified conversation.
-                verified = self._verify_claude_seat(name, sp, 3)
-                if (verified["status"] != "verified"
-                        or (original.get("status") == "verified" and original != verified)
-                        or original.get("status") not in ("verified", "blocked", "timeout")):
-                    return {"ok": False, "err": "cannot verify the original Claude consultant; question not sent"}
-                if verified != original:
-                    with self.mu:
-                        current = self.identities.get(name) or {}
-                        sup = current.get("supervision") or {}
-                        if current.get("seat") != sp["seat"] or sup.get("adoption") != original:
-                            return {"ok": False, "err": "consultant changed; question not sent"}
-                        sup["adoption"] = verified
-                    self._persist_identities()
+                checked = self._recheck_claude(name, expected=sp)
+                if not checked["ok"]:
+                    return dict(checked, err=checked["err"] + "; question not sent")
+                consult_route = checked["adoption"]["route_id"]
             else:
                 drv = self._seat_drv()
                 if (not sp.get("pane_pid") or drv.server() != sp.get("tmux_server")
@@ -1906,7 +2009,7 @@ class Com8:
                     return {"ok": False, "err": "cannot verify the original Codex seat; question not sent"}
         if not text:
             return {"ok": True, "name": name, "reused": reused, "spawned": not reused}
-        ans = self._do_ask(name, text, "consultant", float(timeout))
+        ans = self._do_ask(name, text, "consultant", float(timeout), consult_route=consult_route)
         ans["name"] = name
         ans["reused"] = reused
         return ans
@@ -2522,7 +2625,7 @@ class Com8:
         self.log("notify:", reason)
         return {"ok": True}
 
-    def _do_send(self, to, text, from_name, msg_id=None):
+    def _do_send(self, to, text, from_name, msg_id=None, consult_route=None):
         # A `from` is a RETURN ADDRESS: the recipient is shown a name and
         # will reply to that NAME. send used to validate `to` and ignore
         # `from` entirely, so it would happily accept an address send itself
@@ -2573,6 +2676,11 @@ class Com8:
             ent = self.identities.get(name)
             kind = ent.get("kind") if ent else None
             home = ent.get("home") if ent else None
+        if consult_route:
+            adoption = self._adoption_for(name) or {}
+            if (kind != "local" or dev or adoption.get("route_id") != consult_route
+                    or not self._adopted_session(adoption, self._scan_sidecars().get(name, []))):
+                return {"ok": False, "err": "consultant changed; question not sent"}
         if dev is None and kind == "proxy":
             dev = home  # a known remote peer is addressable by bare name
         if dev:
@@ -2597,6 +2705,8 @@ class Com8:
         if kind == "local":
             entry = {"ts": time.time(), "msg_id": mid, "from": "",
                      "from_name": from_name, "text": text}
+            if consult_route:
+                entry["consult_route"] = consult_route
         # (see the return-address note at the top of _do_send)
             dup = not self._store(name, entry)   # False => msg_id already seen
             if dup:
@@ -4105,6 +4215,8 @@ class Com8:
                 obj = json.loads(lines[i])
             except Exception:
                 obj = {"text": lines[i].strip()}
+            if obj.get("consult_route"):
+                return  # A verified consultant's question is never a keyboard prompt.
             if not (obj.get("text") or "").strip():
                 self._count_delivered(name, i + 1, notice)
                 notice = None
@@ -4398,6 +4510,9 @@ class Com8:
                 sess = dict(bind[2], bound=True)
             if not sess:
                 sess = self._choose_session(planted, measured)
+            adoption = self._adoption_for(n)
+            if adoption is not None:
+                sess = self._adopted_session(adoption, cands)
             if sess and fresh_probe:
                 alive = measured[sess["messagingSocketPath"]] == "live"
                 state, prov = ("live", "probed") if alive else ("stored", "probed")
@@ -4533,6 +4648,8 @@ class Com8:
             return self._do_seat(req.get("sub", ""), req)
         # Older daemons reject the verified operations instead of typing into
         # a prompt. Older clients can still request observation via adopt.
+        if op == "spawn-recheck":
+            return self._recheck_claude(req.get("name", ""))
         if op in ("spawn-verified", "fan-verified", "consult-verified"):
             op = op.split("-", 1)[0]
             req = dict(req, adopt=True)
@@ -7527,6 +7644,16 @@ def cli_call(argv):
         print("notified" if r.get("ok") else _err_text(r))
         return 0 if r.get("ok") else 1
     if op in ("spawn", "fan", "consult"):
+        options = args[:args.index("--")] if "--" in args else args
+        if op == "spawn" and "--recheck" in options:
+            names = [arg for arg in args if arg not in ("--json", "--recheck")]
+            if len(names) != 1 or not Com8._NAME_RE.match(names[0]):
+                sys.stderr.write("usage: com8 spawn NAME --recheck [--json]\n")
+                return 1
+            r = _call({"op": "spawn-recheck", "name": names[0]}, timeout=30)
+            print(json.dumps(r) if "--json" in args else
+                  ("%s -> %s (verified)" % (names[0], r["seat"]) if r.get("ok") else _err_text(r)))
+            return 0 if r.get("ok") else 1
         # Only the Claude selector requests native session verification.
         # A raw command owns its startup, regardless of its executable name.
         cli = None
@@ -7566,6 +7693,13 @@ def cli_call(argv):
         adopt = False
         name_arg = None
         missing_provider = None
+        if op == "consult" and cmd is not None and cli in ("claude", "codex"):
+            err = "consult cannot mix a provider selector with a raw command"
+            if want_json:
+                print(json.dumps({"ok": False, "err": err}))
+            else:
+                sys.stderr.write(err + "\n")
+            return 1
         if model_connection is not None:
             if cmd is not None or cli not in ("claude", "codex"):
                 sys.stderr.write("--model-connection requires --cli claude|codex and cannot accompany a raw command\n")
@@ -7628,6 +7762,9 @@ def cli_call(argv):
             req = {"op": request_op, "name": rest[0], "cmd": cmd, "cwd": cwd,
                    "adopt": adopt, "cli": cli, "worktree": worktree, "name_arg": name_arg}
             r = _call(req, timeout=60)
+            if adopt and r.get("ok") and not want_json and not r.get("adopted"):
+                reason = (r.get("adoption") or {}).get("status", "unconfirmed")
+                sys.stderr.write("Claude adoption %s. Inspect the seat before dispatch.\n" % _shown(reason))
             print(json.dumps(r) if want_json
                   else (("%s -> %s" % (r.get("name"), r.get("seat")))
                         if r.get("ok") else _err_text(r)))
