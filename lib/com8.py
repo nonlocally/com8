@@ -616,7 +616,8 @@ class Com8:
         self.link_state = {}   # device -> {"backoff_s","backoff_until","last_ok","last_err"}
         self.ssh_procs = {}    # device -> Popen of the ssh -N -L child
         self.out_ev = threading.Event()
-        # Pending reply-correlated asks. corr -> {"ev","reply","from","asker","target"}.
+        # Reply slots keyed by correlation ID. Strict slots also record the
+        # outbound link before the request becomes visible to its recipient.
         self.pending = {}
         self.pending_by_asker = {}   # asker -> [corr, ...] FIFO for natural-reply fallback
         self.pending_mu = threading.Lock()
@@ -1452,7 +1453,8 @@ class Com8:
     # replies with `communicate com8 reply <token> "<answer>"`, which routes the
     # reply home (local resolve, or a kind-"r" envelope over a link) and unblocks
     # the caller. Without a token, a plain message back to the asker resolves the
-    # oldest pending ask for that asker (best-effort natural fallback).
+    # oldest ordinary ask for that asker (best-effort natural fallback).
+    # Strict asks and pinned consultations never enter that FIFO.
 
     def _ask_token(self, asker, corr):
         return "%s@%s~%s" % (asker, self.device, corr)
@@ -1487,29 +1489,47 @@ class Com8:
                     lst.remove(corr)
         return slot
 
-    def _fill_ask(self, corr, text, frm):
-        with self.pending_mu:
-            slot = self.pending.get(corr)
-        if not slot or slot["ev"].is_set() or (slot.get("explicit") and frm != slot["target"]):
+    @staticmethod
+    def _finish_ask(slot, text, frm, mode, via):
+        # Caller holds pending_mu through the check and publication. Neither
+        # a concurrent reply nor a timeout can replace the first answer.
+        if not slot or slot["ev"].is_set():
             return False
-        slot["reply"], slot["from"] = text, frm
+        slot.update(reply=text, reply_mode=mode, via=via)
+        slot["from"] = frm
         slot["ev"].set()
         return True
 
-    def _resolve_ask_natural(self, asker, text, frm):
+    def _fill_ask(self, corr, text, frm, *, token=None, to=None, via=None, display_from=None):
+        if not isinstance(corr, str):
+            return False
+        with self.pending_mu:
+            slot = self.pending.get(corr)
+            if slot and slot["explicit"]:
+                # The sender is declared, not authenticated. Compare it before
+                # rendering a fleet suffix or substituting "unknown". A link
+                # carries the return address as (arrival line, to, corr) since
+                # the recipient's token can use its own fleet petname.
+                if ("expected_via" not in slot or via != slot["expected_via"]
+                        or frm != slot["target"] or not isinstance(text, str) or not text.strip()):
+                    return False
+                if via is None:
+                    if token != self._ask_token(slot["asker"], corr):
+                        return False
+                elif to != slot["asker"] or frm == "unknown":
+                    return False
+            return self._finish_ask(slot, text, display_from or frm or "unknown", "explicit", via)
+
+    def _resolve_ask_natural(self, asker, text, frm, via=None):
         """A plain message arrived at `asker`; if an ask is pending for it,
         treat this as the reply (oldest first)."""
         with self.pending_mu:
             lst = self.pending_by_asker.get(asker) or []
             corr = lst[0] if lst else None
             slot = self.pending.get(corr) if corr else None
-        if slot and not slot["ev"].is_set():
-            slot["reply"], slot["from"] = text, frm
-            slot["ev"].set()
-            return True
-        return False
+            return self._finish_ask(slot, text, frm, "natural", via)
 
-    def _do_ask(self, to, text, from_name, timeout, consult_route=None):
+    def _do_ask(self, to, text, from_name, timeout, consult_route=None, strict=False):
         if not text:
             return {"ok": False, "err": "empty message"}
         asker = from_name or "asker"
@@ -1527,18 +1547,24 @@ class Com8:
         corr = uuid.uuid4().hex
         token = self._ask_token(asker, corr)
         wrapped = self._reply_hint(text, token, to.split("@", 1)[0])
-        slot = self._register_ask(corr, asker, to.split("@", 1)[0], explicit=bool(consult_route))
-        r = self._do_send(to, wrapped, asker, consult_route=consult_route)
-        if not r.get("ok"):
+        strict = strict or bool(consult_route)
+        slot = self._register_ask(corr, asker, to.split("@", 1)[0], explicit=strict)
+        try:
+            r = self._do_send(to, wrapped, asker, consult_route=consult_route,
+                              strict_slot=slot if strict else None)
+            if not r.get("ok"):
+                return {"ok": False, "err": "send failed: %s" % r.get("err"), "corr": corr}
+            t0 = time.time()
+            slot["ev"].wait(timeout)
+        finally:
             self._drop_ask(corr)
-            return {"ok": False, "err": "send failed: %s" % r.get("err"), "corr": corr}
-        t0 = time.time()
-        got = slot["ev"].wait(timeout)
-        self._drop_ask(corr)
-        if not got:
+        # A reply may have won pending_mu just after wait timed out. Once
+        # dropped, this slot has a final answer or can never receive one.
+        if not slot["ev"].is_set():
             return {"ok": False, "err": "timeout", "corr": corr,
                     "waited": round(time.time() - t0, 2)}
         return {"ok": True, "reply": slot["reply"], "from": slot["from"],
+                "strict": strict, "reply_mode": slot["reply_mode"], "via": slot["via"],
                 "corr": corr, "latency": round(time.time() - t0, 2)}
 
     def _do_reply(self, token, text, from_name):
@@ -1571,7 +1597,7 @@ class Com8:
                                   "from": from_name or "unknown", "text": text,
                                   "msg_id": uuid.uuid4().hex, "ts": time.time()})
             return {"ok": True, "routed": "link:%s" % dev}
-        filled = self._fill_ask(corr, text, from_name or "unknown")
+        filled = self._fill_ask(corr, text, from_name, token=token)
         if asker:
             # Stored, and pushed to the asker's session, even when the waiting
             # ask has the reply too: filling the ask does not prove its caller
@@ -2625,7 +2651,7 @@ class Com8:
         self.log("notify:", reason)
         return {"ok": True}
 
-    def _do_send(self, to, text, from_name, msg_id=None, consult_route=None):
+    def _do_send(self, to, text, from_name, msg_id=None, consult_route=None, strict_slot=None):
         # A `from` is a RETURN ADDRESS: the recipient is shown a name and
         # will reply to that NAME. send used to validate `to` and ignore
         # `from` entirely, so it would happily accept an address send itself
@@ -2668,7 +2694,7 @@ class Com8:
         if not self._NAME_RE.match(name or ""):
             return {"ok": False,
                     "err": "invalid name %r (want [a-z0-9][a-z0-9._-]{0,63})" % name}
-        if dev is not None and not self._DEV_RE.match(dev):
+        if dev is not None and not self._DEV_RE.match(dev) and not (strict_slot is not None and dev == self.device):
             return {"ok": False, "err": "invalid device %r" % dev}
         if dev == self.device:
             dev = None
@@ -2688,6 +2714,22 @@ class Com8:
                 link_ent = self.links.get(dev)
             if link_ent is None:
                 return {"ok": False, "err": "device not linked: %s" % dev}
+        if strict_slot is not None:
+            # Older peers use "unknown" for an omitted --from. No remote
+            # reply can distinguish that placeholder from a declared name.
+            if dev and name == "unknown":
+                return {"ok": False, "err": "strict remote asks cannot target unknown"}
+            # Local replies compare the exact device token. A fleet rewrites
+            # it to a petname. Only a direct link needs a lowercase address.
+            direct_link = dev and link_ent.get("kind") != "fleet"
+            address = self.device if direct_link else self.device.lower()
+            if not self.device.isascii() or not self._DEV_RE.match(address):
+                return {"ok": False, "err": "local device name cannot form a strict reply address"}
+            # Bind the actual dispatch path before either queue can expose
+            # the token. A proxy may change home while its answer is pending.
+            with self.pending_mu:
+                strict_slot["expected_via"] = dev
+        if dev:
             if (link_ent.get("kind") == "fleet"
                     and self._NAME_RE.match(from_name or "")
                     and not self._human_granted(dev, from_name)):
@@ -4126,7 +4168,7 @@ class Com8:
                 if not r.get("ok"):
                     self.log("reply refused via", device, "for", _quoted(to), ":", r.get("err"))
                     return {"ok": False, "err": "cannot claim %s: %s" % (_quoted(to), r.get("err"))}
-            self._fill_ask(corr, text, proxy_name)
+            self._fill_ask(corr, text, env.get("from"), to=to, via=device, display_from=proxy_name)
             # Pushed as well, as in _do_reply: a reply is never dropped.
             self._store(to, {"ts": time.time(), "msg_id": mid, "from": "",
                              "from_name": proxy_name, "via": device,
@@ -4139,7 +4181,7 @@ class Com8:
             # embeds the asker's DEVICE name, which means nothing here — the
             # valid route back is the arrival link's fleet petname.
             text = re.sub(
-                r"(reply\s+[a-z0-9][a-z0-9._-]*)@[a-z0-9._-]+~([0-9a-f]+)",
+                r"(reply\s+[a-z0-9][a-z0-9._-]*)@[A-Za-z0-9._-]+~([0-9a-f]+)",
                 r"\1@%s~\2" % fleet, text)
         self._ensure_proxy(proxy_name, device)
         with self.mu:
@@ -4161,7 +4203,7 @@ class Com8:
         entry = {"ts": time.time(), "msg_id": mid, "from": "",
                  "from_name": proxy_name, "via": device, "text": text}
         self._store(to, entry)
-        self._resolve_ask_natural(to, text, frm)
+        self._resolve_ask_natural(to, text, frm, via=device)
         self._remember_dev_msg(device, mid)
         # Ack now (the message is durable); wake asynchronously — a slow local
         # session must not push the sender into ack-timeout retry churn.
@@ -4632,10 +4674,10 @@ class Com8:
         if op == "send":
             return self._do_send(req.get("to", ""), req.get("text", ""),
                                  req.get("from") or "cli")
-        if op == "ask":
+        if op in ("ask", "ask-strict"):
             return self._do_ask(req.get("to", ""), req.get("text", ""),
                                 req.get("from") or "asker",
-                                float(req.get("timeout") or 240))
+                                float(req.get("timeout") or 240), strict=op == "ask-strict")
         if op == "reply":
             return self._do_reply(req.get("token", ""), req.get("text", ""),
                                   req.get("from") or "")
@@ -7557,7 +7599,7 @@ def cli_call(argv):
         if "--" in args:
             boundary = args.index("--")
             args, literal = args[:boundary], args[boundary + 1:]
-        frm, timeout, want_json = "asker", 240.0, False
+        frm, timeout, want_json, strict = "asker", 240.0, False, False
         rest = []
         i = 0
         while i < len(args):
@@ -7566,16 +7608,19 @@ def cli_call(argv):
                 frm = args[i + 1]; i += 2; continue
             if a == "--timeout" and i + 1 < len(args):
                 timeout = float(args[i + 1]); i += 2; continue
+            if a == "--strict":
+                strict = True; i += 1; continue
             if a == "--json":
                 want_json = True; i += 1; continue
             rest.append(a); i += 1
         rest.extend(literal)
         if len(rest) < 2:
             sys.stderr.write("usage: communicate com8 ask <name> <question...> "
-                             "[--from NAME] [--timeout SEC] [--json]\n")
+                             "[--from NAME] [--timeout SEC] [--strict] [--json]\n")
             return 1
         # The blocking ask holds the control connection; give the socket slack.
-        r = _call({"op": "ask", "to": rest[0], "text": " ".join(rest[1:]),
+        # A separate op lets older daemons refuse strict asks before sending.
+        r = _call({"op": "ask-strict" if strict else "ask", "to": rest[0], "text": " ".join(rest[1:]),
                    "from": frm, "timeout": timeout}, timeout=timeout + 15)
         if want_json:
             print(json.dumps(r))

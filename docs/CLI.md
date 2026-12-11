@@ -14,7 +14,7 @@ a substitute agent or target another route silently.
 | `com8 model run CONNECTION --cli claude` | Launch the client with that model, preserving ordinary defaults. |
 | `com8 send NAME MESSAGE` | Durable mail. |
 | `com8 inbox NAME` | Stored JSONL inbox; reading does not imply acknowledgement. |
-| `com8 ask NAME QUESTION --timeout SEC` | Existing durable request/reply path. |
+| `com8 ask [--strict] NAME --from ASKER --timeout SEC --json -- QUESTION` | Wait for a durable reply. Use `--strict` to require the supplied token, expected sender and return route. |
 | `com8 seat ls` | Execution endpoints for the configured seat driver. |
 | `com8 seat ls --json` | Seats plus the configured tmux selector and observed server socket/PID. |
 | `com8 seat spawn --json -- 'bash --norc --noprofile'` | Start a seat and return its pane ID and server coordinates. |
@@ -133,6 +133,20 @@ a reply is never dropped, and a session that asked may see the answer twice. A
 delivered ask ends with how to answer:
 `communicate com8 reply TOKEN "<answer>" --from NAME`, and the `com8_reply` MCP
 tool with its arguments `token`, `from` and `message`.
+
+Use `com8 ask --strict` or set `strict: true` in `com8_ask` when unrelated
+mail could be mistaken for a result. The worker must send a nonempty answer
+with the full return token and its expected name. For a linked device, the
+arrival link, destination and correlation ID must match the original request.
+The remote name `unknown` is reserved because older peers use it for missing
+senders. Sender names are self-reported. These checks do not authenticate
+the author. Pinned Claude consultations use the same strict matching.
+
+Ordinary asks still accept plain mail as a best-effort answer to the oldest
+ordinary request. A successful JSON result includes `strict`, `reply_mode`
+(`explicit` or `natural`) and `via` (the incoming link, or `null` locally).
+An explicit reply to an ordinary ask can still come from another sender.
+Late replies remain in the inbox.
 
 An agent without a socket pulls: `com8 wait NAME --unread`
 hands over the mail the identity has not been given yet, or waits for the next

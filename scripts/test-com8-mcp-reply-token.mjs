@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const entry = process.env.COM8_MCP_TEST_ENTRY || path.join(root, "packages/communicate/src/cli.mjs");
-const cli = path.join(root, "bin/communicate");
+const cli = process.env.COM8_TEST_CLI || path.join(root, "bin/communicate");
 const temp = realpathSync(mkdtempSync(path.join("/tmp", "c8mcp-tok-")));
 const bin = path.join(temp, "bin");
 for (const d of ["bin", "canary", "sessions", "sockets", "claude", "codex", "data", "tmux"]) mkdirSync(path.join(temp, d));
@@ -86,6 +86,35 @@ try {
     assert.match(text, /letters, digits and \. _ -/);
   }
   const tools = (await rpc("tools/list", {})).result.tools;
+  assert.equal(tools.find((t) => t.name === "com8_ask").inputSchema.properties.strict.type, "boolean");
+  const seed = await tool("com8_send", { target: "bob", from: "alice", message: "earlier mail" });
+  assert(!seed.refused, seed.text);
+  const strict = tool("com8_ask", { target: "bob", from: "alice", message: "--strict", strict: true, timeout: 15 });
+  let request;
+  for (let i = 0; i < 50 && !request; i++) {
+    const mail = await tool("com8_inbox", { name: "bob" });
+    assert(!mail.refused, mail.text);
+    request = mail.text.match(/--strict.*?com8 reply ([^\s\\]+)/)?.[1];
+    if (!request) await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert(request, "literal --strict must reach the addressed mailbox");
+  const send = async (name, args) => {
+    const result = await tool(name, args);
+    assert(!result.refused, result.text);
+  };
+  await send("com8_send", { target: "alice", from: "bob", message: "unrelated plain mail" });
+  await send("com8_reply", { token: request, from: "alice", message: "wrong sender" });
+  await send("com8_reply", { token: request, from: "bob", message: "matched" });
+  const outcome = await strict;
+  assert(!outcome.refused, outcome.text);
+  const verified = JSON.parse(outcome.text);
+  assert.equal(verified.reply, "matched");
+  assert.equal(verified.from, "bob");
+  assert.equal(verified.reply_mode, "explicit");
+  assert.equal(verified.strict, true);
+  assert.equal(verified.via, null);
+  assert(request.endsWith("~" + verified.corr));
+  console.log("PASS: strict MCP ask ignores plain mail and the wrong declared sender");
   assert(tools.find((t) => t.name === "com8_reply").inputSchema.properties.token.pattern, "com8_reply publishes its token rule");
   assert.equal(tools.find((t) => t.name === "codex_queue").inputSchema.properties.session.pattern, "^[A-Za-z0-9._-]+$",
     "codex_queue publishes its session rule");

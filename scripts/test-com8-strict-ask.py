@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Exercise ask/reply and link dispatch in memory. No daemon, sockets or provider."""
+from collections import defaultdict
+import contextlib
+import io
+import json
+from pathlib import Path
+import sys
+import threading
+import unittest
+from unittest.mock import Mock, patch
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import com8
+
+
+def fixture(device="home"):
+    def store(name, row):
+        app.mail[name].append(row)
+        return True
+
+    app = com8.Com8.__new__(com8.Com8)
+    app.device = device
+    app.mu = threading.RLock()
+    app.mail_mu = threading.Lock()
+    app.pending_mu = threading.Lock()
+    app.pending, app.pending_by_asker = {}, {}
+    app.identities = {name: {"kind": "local"} for name in ("alice", "bob", "eve")}
+    app.links = {"east": {}, "west": {}, "lab": {"kind": "fleet"}}
+    app.grants_mu = threading.Lock()
+    app.grant_fp, app.seen_dev = {}, {}
+    app._is_granted = app._human_granted = Mock(return_value=True)
+    app._ensure_proxy = app._deliver_pending = Mock()
+    app._remember_dev_msg = lambda via, mid: app.seen_dev[via].add(mid)
+    app._queue_out = Mock(side_effect=AssertionError("unexpected outbound envelope"))
+    app.mail = defaultdict(list)
+    app._inbox_lines = lambda name: app.mail[name]
+    app._read_cursor = lambda name: 0
+    app._store = store
+    return app
+
+
+def token(row):
+    return row["text"].split("com8 reply ")[1].split()[0]
+
+
+def receive(app, via, env):
+    # Link handling would start an asynchronous wake after the durable store.
+    with patch.object(com8.threading, "Thread"):
+        return app._recv_envelope(via, env)
+
+
+def reply(app, via, corr, text, sender="bob", to="alice"):
+    env = {"v": 1, "kind": "r", "msg_id": uuid.uuid4().hex, "to": to,
+           "from": sender, "corr": corr, "text": text}
+    return receive(app, via, env)
+
+
+class StrictAsk(unittest.TestCase):
+    def setUp(self):
+        self.app = fixture()
+
+    def tearDown(self):
+        self.assertEqual(self.app.pending, {})
+        self.assertFalse(any(self.app.pending_by_asker.values()))
+
+    def ask(self, target="bob", *, strict=True):
+        return self.app.op({"op": "ask-strict" if strict else "ask", "to": target,
+                            "from": "alice", "text": "question", "timeout": .05})
+
+    def on_question(self, answer):
+        store = self.app._store
+
+        def dispatch(name, row):
+            stored = store(name, row)
+            if name == "bob":
+                answer(token(row))
+            return stored
+
+        self.app._store = dispatch
+
+    def test_whole_local_token_declared_sender_and_nonblank_answer(self):
+        app = self.app
+
+        def answer(full):
+            corr = full.split("~")[1]
+            for bad in (corr, "alice~" + corr, "eve@home~" + corr, full + "x"):
+                self.assertFalse(app._do_reply(bad, "other", "bob")["resolved"])
+            for sender, body in (("", "absent"), ("eve", "different"), ("bob", " \t"), ("bob", 4)):
+                self.assertFalse(app._do_reply(full, body, sender)["resolved"])
+            self.assertTrue(reply(app, "east", corr, "same name on a link")["ok"])
+            self.assertFalse(app._resolve_ask_natural("alice", "plain mail", "bob"))
+            self.assertTrue(app._do_reply(full, "first", "bob")["resolved"])
+            self.assertFalse(app._do_reply(full, "second", "bob")["resolved"])
+
+        self.on_question(answer)
+        result = self.ask("bob@home")
+        self.assertEqual((result["reply"], result["from"], result["reply_mode"]), ("first", "bob", "explicit"))
+        self.assertTrue(result["strict"])
+        self.assertIsNone(result["via"])
+        self.assertEqual(app.mail["alice"][-1]["text"], "second")
+
+    def test_interleaved_asks_isolate_the_legacy_fifo(self):
+        app = self.app
+        answers, tokens = {}, []
+
+        def answer(full):
+            tokens.append(full)
+            if len(tokens) == 1:
+                answers["second"] = self.ask()
+            elif len(tokens) == 2:
+                answers["legacy"] = self.ask(strict=False)
+            else:
+                self.assertTrue(app._do_send("alice", "natural", "eve")["ok"])
+                self.assertTrue(app._do_reply(tokens[1], "second", "bob")["resolved"])
+                self.assertTrue(app._do_reply(tokens[0], "first", "bob")["resolved"])
+
+        self.on_question(answer)
+        answers["first"] = self.ask()
+        for i, key in enumerate(("first", "second", "legacy")):
+            self.assertEqual(answers[key]["corr"], tokens[i].split("~")[1])
+            self.assertIs(answers[key]["strict"], i < 2)
+            self.assertEqual(answers[key]["reply"], key if i < 2 else "natural")
+            self.assertEqual(answers[key]["reply_mode"], "explicit" if i < 2 else "natural")
+
+    def test_legacy_bare_correlation_still_resolves(self):
+        self.on_question(lambda full: self.app._do_reply(full.split("~")[1], "old client", ""))
+        result = self.ask(strict=False)
+        self.assertEqual((result["reply"], result["reply_mode"], result["strict"]),
+                         ("old client", "explicit", False))
+
+    def test_actual_arrival_link_and_asker_match_dispatch_including_bare_proxy(self):
+        app = self.app
+
+        def route(device, env):
+            self.assertEqual(device, "east")
+            app.identities["bob"] = {"kind": "proxy", "home": "west"}
+            full = token(env)
+            corr = full.split("~")[1]
+            self.assertFalse(app._do_reply(full, "local", "bob")["resolved"])
+            self.assertTrue(reply(app, "west", corr, "different link")["ok"])
+            self.assertTrue(reply(app, "east", corr, "different asker", to="eve")["ok"])
+            self.assertTrue(reply(app, "east", corr, "other sender", sender="eve")["ok"])
+            self.assertTrue(reply(app, "east", corr, "  ")["ok"])
+            self.assertTrue(reply(app, "east", corr, "right")["ok"])
+
+        app._queue_out = route
+        for target in ("bob@east", "bob"):
+            if target == "bob":
+                app.identities["bob"] = {"kind": "proxy", "home": "east"}
+            result = self.ask(target)
+            self.assertEqual((result["reply"], result["from"], result["via"]), ("right", "bob", "east"))
+
+    def test_plain_link_mail_is_retained_and_only_resolves_legacy_asks(self):
+        app = self.app
+
+        def route(device, env):
+            incoming = {"v": 1, "kind": "m", "msg_id": uuid.uuid4().hex, "to": "alice",
+                        "from": "bob", "text": "ordinary mail", "corr": token(env).split("~")[1]}
+            self.assertTrue(receive(app, device, incoming)["ok"])
+
+        app._queue_out = route
+        result = self.ask("bob@east")
+        self.assertEqual(result["err"], "timeout")
+        self.assertTrue(reply(app, "east", result["corr"], "late answer")["ok"])
+        self.assertEqual([m["text"] for m in app.mail["alice"]], ["ordinary mail", "late answer"])
+        self.assertEqual(app.mail["alice"][-1]["corr"], result["corr"])
+        legacy = self.ask("bob@east", strict=False)
+        self.assertEqual((legacy["reply"], legacy["via"], legacy["reply_mode"]),
+                         ("ordinary mail", "east", "natural"))
+
+    def test_fleet_token_rewrite_and_qualified_attribution(self):
+        home, peer = self.app, fixture("far")
+        peer.links["origin"] = {"kind": "fleet"}
+
+        def return_reply(device, env):
+            self.assertEqual(device, "origin")
+            self.assertTrue(receive(home, "lab", env)["ok"])
+
+        def route(device, env):
+            self.assertEqual(device, "lab")
+            self.assertTrue(receive(peer, "origin", env)["ok"])
+            full = token(peer.mail["bob"][-1])
+            self.assertTrue(full.startswith("alice@origin~"))
+            self.assertTrue(peer._do_reply(full, "fleet answer", "bob")["ok"])
+
+        peer._queue_out = return_reply
+        home._queue_out = route
+        for device in ("home", "Home"):
+            home.device = device
+            result = self.ask("bob@lab")
+            self.assertEqual((result["reply"], result["from"], result["via"]), ("fleet answer", "bob@lab", "lab"))
+            self.assertEqual(home.mail["alice"][-1]["corr"], result["corr"])
+
+    def test_mixed_case_local_device_keeps_its_exact_return_token(self):
+        app = self.app
+        app.device = "Home"
+
+        def answer(full):
+            self.assertTrue(full.startswith("alice@Home~"))
+            self.assertTrue(app._do_reply(full, "answer", "bob")["resolved"])
+
+        self.on_question(answer)
+        for target in ("bob", "bob@Home"):
+            result = self.ask(target)
+            self.assertEqual((result["reply"], result["via"]), ("answer", None))
+
+    def test_strict_rejects_unaddressable_return_tokens_before_dispatch(self):
+        for device, target in (("Home", "bob@east"), ("with space", "bob@lab"), ("x~y", "bob")):
+            self.app.device = device
+            self.assertIn("strict reply address", self.ask(target)["err"])
+        self.app._queue_out.assert_not_called()
+        self.assertFalse(self.app.mail)
+
+    def test_legacy_unknown_sender_is_ambiguous_for_strict_remote_asks(self):
+        app = self.app
+        app.identities["unknown"] = {"kind": "proxy", "home": "east"}
+        for target in ("unknown@east", "unknown@lab", "unknown"):
+            self.assertIn("cannot target unknown", self.ask(target)["err"])
+        app._queue_out.assert_not_called()
+
+        def route(device, env):
+            corr = token(env).split("~")[1]
+            for sender in ("unknown", None, "", "invalid sender"):
+                self.assertTrue(reply(app, device, corr, "substituted", sender=sender)["ok"])
+            self.assertTrue(reply(app, device, corr, "declared")["ok"])
+
+        app._queue_out = route
+        self.assertEqual(self.ask("bob@east")["reply"], "declared")
+        self.assertEqual(self.ask("unknown@east", strict=False)["reply"], "substituted")
+
+    def test_reply_winning_lock_after_wait_timeout_still_resolves(self):
+        app = self.app
+        drop = app._drop_ask
+
+        def reply_before_drop(corr):
+            full = token(app.mail["bob"][0])
+            self.assertTrue(app._do_reply(full, "last instant", "bob")["resolved"])
+            return drop(corr)
+
+        app._drop_ask = reply_before_drop
+        result = app._do_ask("bob", "question", "alice", timeout=0, strict=True)
+        self.assertEqual(result["reply"], "last instant")
+
+    def test_timeout_and_send_failure_clear_slots_but_keep_late_mail(self):
+        app = self.app
+        self.assertIn("send failed", self.ask("unclaimed")["err"])
+        failed = self.ask()
+        self.assertEqual(failed["err"], "timeout")
+        late = app._do_reply(token(app.mail["bob"][0]), "late", "bob")
+        self.assertFalse(late["resolved"])
+        self.assertEqual(app.mail["alice"][-1]["corr"], failed["corr"])
+        self.assertEqual(app.mail["alice"][-1]["text"], "late")
+        app._store = Mock(side_effect=OSError("write failed"))
+        with self.assertRaises(OSError):
+            self.ask()
+
+    def test_cli_does_not_retry_on_an_older_daemon_or_parse_literal_flags(self):
+        for flags, op in ((["--strict"], "ask-strict"), ([], "ask")):
+            denied = {"ok": False, "err": "unknown op: " + op}
+            out = io.StringIO()
+            with patch.object(com8, "_call", return_value=denied) as request, contextlib.redirect_stdout(out):
+                code = com8.cli_call(["ask", *flags, "bob", "--from", "alice", "--json", "--", "--strict"])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out.getvalue()), denied)
+            request.assert_called_once()
+            req = request.call_args.args[0]
+            self.assertEqual((req["op"], req["to"], req["text"]), (op, "bob", "--strict"))
+
+
+if __name__ == "__main__":
+    unittest.main()
