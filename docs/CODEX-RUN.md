@@ -125,5 +125,6 @@ Require an attributed answer before relying on a handoff. See [Buses](BUSES.md).
   with a temporary MCP configuration exposing just the package's `bus_reply`.
   The model combines its remembered value and the queued value. The test
   matches the completed tool call to the broker receipt and mailbox record,
-  including both participants, conversation, parent message and exact bytes.
+  including the broker target, local mailbox registration, worker ID,
+  integer correlation version, conversation, parent message and exact bytes.
   This requires explicit resume. It does not test automatic plugin discovery.

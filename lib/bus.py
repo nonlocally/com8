@@ -2114,12 +2114,9 @@ def mailbox_append(record, envelope):
             verified_device_id = sender.get("device_id") if isinstance(sender.get("device_id"), str) else ""
             is_guest = bool(verified_user.startswith("guest-"))
             conv_id = envelope.get("conversation_id") if isinstance(envelope.get("conversation_id"), str) else ""
-            # reply_to points at this delivery. Only in_reply_to identifies the parent.
-            parent = envelope.get("in_reply_to")
-            version = envelope.get("correlation_version")
             raw_msg = envelope.get("message")
             message_text = raw_msg if isinstance(raw_msg, str) else str(raw_msg if raw_msg is not None else "")
-            return {
+            entry = {
                 "seq": seq_num,
                 "received_at": now,
                 "kind": "dm",
@@ -2127,15 +2124,21 @@ def mailbox_append(record, envelope):
                 "bus": str(envelope.get("bus") or ""),
                 "hub": hub,
                 "agent_id": agent_id,
+                "target": envelope.get("target"),
                 "conversation_id": conv_id,
-                "in_reply_to": parent if isinstance(parent, str) and MAILBOX_MSG_ID_RE.fullmatch(parent) else None,
-                "correlation_version": version if type(version) is int else 0,
                 "sender": dict(sender),
                 "message": message_text,
                 "verified_user": verified_user,
                 "verified_device_id": verified_device_id,
                 "is_event_guest": is_guest,
             }
+            # Shared with nl-bus. Only an absent key means an older envelope.
+            # Preserve null and invalid types so matchers can reject them.
+            # reply_to identifies this delivery and cannot supply its parent.
+            for field in ("correlation_version", "in_reply_to"):
+                if field in envelope:
+                    entry[field] = envelope[field]
+            return entry
 
         def _append_entry_durable(entry_obj):
             line_bytes = (json.dumps(entry_obj, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")

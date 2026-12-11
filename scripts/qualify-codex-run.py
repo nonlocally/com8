@@ -114,6 +114,25 @@ def worker_turn(cli, env, work, binary, completed_turn, thread, hub, sent, sende
     return tool_receipt(events.splitlines(), completed_turn, thread, hub, sent, sender, expected)
 
 
+def check_mailbox_reply(entry, sent, relay, hub, sender, worker, expected):
+    """Check both broker receipts against the delivered row independently of display names."""
+    for record in (sent, relay, entry):
+        require(type(record.get("correlation_version")) is int and record["correlation_version"] == 1,
+                "missing or invalid broker correlation version")
+    require(sent.get("target") == worker and sent.get("id") and sent.get("conversation_id")
+            and sent.get("in_reply_to") is None and relay.get("target") == sender
+            and relay.get("id") and relay["id"] != sent["id"]
+            and relay.get("in_reply_to") == sent["id"]
+            and relay.get("conversation_id") == sent["conversation_id"],
+            "broker receipts do not describe a direct reply")
+    require(entry.get("kind") == "dm" and entry.get("msg_id") == relay["id"]
+            and isinstance(entry.get("sender"), dict) and entry["sender"].get("id") == worker
+            and entry.get("target") == sender and entry.get("agent_id") == sender
+            and entry.get("bus") == "run-check" and entry.get("hub") == hub
+            and entry.get("in_reply_to") == sent["id"] and entry.get("conversation_id") == sent["conversation_id"]
+            and entry.get("message") == expected, "mailbox reply attribution or content mismatch")
+
+
 def qualify(cli, root, seconds, worker_reply=False):
     if worker_reply:
         cli = cli.resolve(strict=True)
@@ -222,13 +241,7 @@ def qualify(cli, root, seconds, worker_reply=False):
             require(time.monotonic() - begin < 60, "mailbox delivery timed out")
             time.sleep(0.25)
         require(inbox["acked_seq"] == 0 and len(inbox["messages"]) == 1, "unexpected mailbox state")
-        entry = inbox["messages"][0]
-        require(entry["msg_id"] == relay["id"] and entry["sender"]["id"] == worker
-                and entry["agent_id"] == sender and entry["bus"] == "run-check" and entry["hub"] == hub
-                and entry["in_reply_to"] == sent["id"] and entry["conversation_id"] == sent["conversation_id"]
-                and type(entry.get("correlation_version")) is int
-                and entry["correlation_version"] == 1 and entry["message"] == expected,
-                "mailbox reply attribution or content mismatch")
+        check_mailbox_reply(inbox["messages"][0], sent, relay, hub, sender, worker, expected)
         elapsed("mailbox" if worker_reply else "controller_relay", begin)
         elapsed("total", started)
     finally:

@@ -68,6 +68,31 @@ class WorkerReply(unittest.TestCase):
         self.assertIn('mcp_servers.com8_qualification.env.CODEX_THREAD_ID="' + THREAD + '"', cmd)
         self.assertNotIn("/private", " ".join(cmd))
 
+    def test_mailbox_target_and_local_registration_must_both_match(self):
+        sent = dict(SENT, target="a_worker01", correlation_version=1, in_reply_to=None)
+        row = dict(kind="dm", msg_id="m_reply", agent_id="a_controller", target="a_controller",
+                   sender={"id": "a_worker01"}, hub=HUB, bus="run-check", message=ANSWER,
+                   conversation_id="c_first", in_reply_to="m_in", correlation_version=1)
+
+        def verify():
+            gate["check_mailbox_reply"](row, sent, self.receipt, HUB, "a_controller", "a_worker01", ANSWER)
+
+        verify()
+        for record in (row, sent, self.receipt):
+            for key, bad in (("target", "a_other"), ("correlation_version", True),
+                             ("correlation_version", 1.0), ("correlation_version", None),
+                             ("in_reply_to", "m_other"), ("conversation_id", "c_other")):
+                old = record[key]
+                with self.subTest(key=key, bad=bad), self.assertRaises(gate["Failure"]):
+                    record[key] = bad
+                    verify()
+                record[key] = old
+        for key in ("target", "agent_id", "sender", "correlation_version", "in_reply_to"):
+            old = row.pop(key)
+            with self.subTest(missing=key), self.assertRaises(gate["Failure"]):
+                verify()
+            row[key] = old
+
 
 if __name__ == "__main__":
     unittest.main()

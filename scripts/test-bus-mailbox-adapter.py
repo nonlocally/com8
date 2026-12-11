@@ -396,6 +396,7 @@ class MailboxAdapterTest(unittest.TestCase):
             dict(reply, id="m_unrelated", conversation_id="c_other", in_reply_to=None),
             dict(reply, id="m_followup", in_reply_to="m_other"),
             dict(reply, id="m_invalid", correlation_version=True),
+            dict(reply, id="m_wrong_target", target="a_different"),
             reply, dict(reply, lease="retry"),
         ):
             bus.deliver(record, env)
@@ -404,12 +405,39 @@ class MailboxAdapterTest(unittest.TestCase):
         peek = self._run_bus_cli(["inbox", aid, "--hub", hub, "--all", "--json"])
         self.assertEqual(peek.returncode, 0, peek.stderr)
         data = json.loads(peek.stdout)
-        self.assertEqual((data["acked_seq"], data["unread_count"]), (0, 5))
-        matches = [m["msg_id"] for m in data["messages"] if (
-            m["hub"], m["agent_id"], m["bus"], m["sender"]["id"],
-            m["correlation_version"], m["conversation_id"], m["in_reply_to"]
-        ) == (hub, aid, "lab", "a_worker01", 1, "c_task", "m_request")]
+        self.assertEqual((data["acked_seq"], data["unread_count"]), (0, 6))
+        matches = [m["msg_id"] for m in data["messages"] if type(m.get("correlation_version")) is int and (
+            m["hub"], m["agent_id"], m.get("target"), m["bus"], m["sender"]["id"],
+            m["correlation_version"], m["conversation_id"], m.get("in_reply_to")
+        ) == (hub, aid, aid, "lab", "a_worker01", 1, "c_task", "m_request")]
         self.assertEqual(matches, ["m_result"])
+
+    def test_mailbox_preserves_broker_fields_without_inventing_correlation(self):
+        hub, aid = "https://hub.example", "a_controller"
+        record = {"id": aid, "kind": "mailbox", "url": hub, "name": "controller", "buses": ["lab"]}
+        cases = [{}, {"target": aid}, {"target": "a_different", "in_reply_to": "m_parent"},
+                 {"target": aid, "correlation_version": 1, "in_reply_to": None},
+                 {"target": None, "in_reply_to": {"invalid": True}}]
+        cases += [dict(target=aid, correlation_version=value, in_reply_to="m_parent")
+                  for value in (None, False, True, 0, 1, 1.0, 2, "1", [])]
+        for i, fields in enumerate(cases):
+            mid = "m_case_%d" % i
+            bus.deliver(record, dict(fields, id=mid, reply_to=mid, bus="lab", message="answer",
+                                     sender={"id": "a_worker01"}, lease="private"))
+        peek = self._run_bus_cli(["inbox", aid, "--hub", hub, "--all", "--json"])
+        self.assertEqual(peek.returncode, 0, peek.stderr)
+        rows = json.loads(peek.stdout)["messages"]
+        self.assertEqual(len(rows), len(cases))
+        for row, fields in zip(rows, cases):
+            with self.subTest(fields=fields):
+                self.assertEqual(row["agent_id"], aid)
+                self.assertEqual(row["target"], fields.get("target"))
+                self.assertNotIn("lease", row)
+                for key in ("in_reply_to", "correlation_version"):
+                    self.assertEqual(key in row, key in fields)
+                    if key in fields:
+                        self.assertIs(type(row[key]), type(fields[key]))
+                        self.assertEqual(row[key], fields[key])
 
     def test_inbox_non_consuming_peek_framing_and_ack_monotonic(self):
         hub = "https://hub.example"
@@ -814,6 +842,7 @@ class MailboxAdapterTest(unittest.TestCase):
                 self.assertEqual(len(b_data["messages"]), 1)
                 self.assertEqual(b_data["messages"][0]["msg_id"], sent_receipt["id"])
                 self.assertEqual(b_data["messages"][0]["message"], "ping from agy-a")
+                self.assertEqual(b_data["messages"][0]["target"], agy_b["id"])
                 self.assertIsNone(b_data["messages"][0]["in_reply_to"])
 
                 # agy-b replies via --from agy-b.
@@ -830,6 +859,9 @@ class MailboxAdapterTest(unittest.TestCase):
                 self.assertEqual(a_data["messages"][0]["msg_id"], reply_receipt["id"])
                 self.assertEqual(a_data["messages"][0]["message"], "pong from agy-b")
                 answer = a_data["messages"][0]
+                self.assertEqual(answer["target"], agy_a["id"])
+                self.assertEqual(answer["target"], reply_receipt["target"])
+                self.assertIs(type(answer["correlation_version"]), int)
                 self.assertEqual(answer["correlation_version"], 1)
                 self.assertEqual(answer["conversation_id"], sent_receipt["conversation_id"])
                 self.assertEqual(answer["in_reply_to"], sent_receipt["id"])
@@ -1024,6 +1056,9 @@ class MailboxAdapterTest(unittest.TestCase):
         self.assertEqual(len(compacted), 251)
         self.assertEqual(compacted[0]["seq"], 1751)
         self.assertEqual(compacted[-1]["seq"], 2001)
+        self.assertEqual(compacted[-1]["target"], aid)
+        self.assertNotIn("target", compacted[0])
+        self.assertNotIn("correlation_version", compacted[0])
         self.assertEqual(compacted[-1]["in_reply_to"], "m_request")
         self.assertEqual(compacted[-1]["correlation_version"], 1)
         meta_after = json.loads((mdir / "meta.json").read_text())
