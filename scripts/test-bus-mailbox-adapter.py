@@ -382,6 +382,35 @@ class MailboxAdapterTest(unittest.TestCase):
         self.assertEqual(summary_after["total_unread"], 10)
         self.assertEqual(summary_after["total_channels_dirty"], 1)
 
+    def test_recover_exact_reply_after_disconnect(self):
+        hub, aid = "https://hub.example", "a_controller"
+        record = {"id": aid, "kind": "mailbox", "url": hub, "name": "controller", "buses": ["lab"]}
+        reply = {
+            "id": "m_result", "reply_to": "m_result", "target": aid, "bus": "lab",
+            "conversation_id": "c_task", "in_reply_to": "m_request", "correlation_version": 1,
+            "sender": {"id": "a_worker01", "name": "worker"}, "message": "done",
+        }
+        # Identical payloads and display names. Only broker fields identify the answer.
+        for env in (
+            dict(reply, id="m_wrong", sender={"id": "a_worker02", "name": "worker"}),
+            dict(reply, id="m_unrelated", conversation_id="c_other", in_reply_to=None),
+            dict(reply, id="m_followup", in_reply_to="m_other"),
+            dict(reply, id="m_invalid", correlation_version=True),
+            reply, dict(reply, lease="retry"),
+        ):
+            bus.deliver(record, env)
+
+        # A new process can recover from the retained inbox without advancing its cursor.
+        peek = self._run_bus_cli(["inbox", aid, "--hub", hub, "--all", "--json"])
+        self.assertEqual(peek.returncode, 0, peek.stderr)
+        data = json.loads(peek.stdout)
+        self.assertEqual((data["acked_seq"], data["unread_count"]), (0, 5))
+        matches = [m["msg_id"] for m in data["messages"] if (
+            m["hub"], m["agent_id"], m["bus"], m["sender"]["id"],
+            m["correlation_version"], m["conversation_id"], m["in_reply_to"]
+        ) == (hub, aid, "lab", "a_worker01", 1, "c_task", "m_request")]
+        self.assertEqual(matches, ["m_result"])
+
     def test_inbox_non_consuming_peek_framing_and_ack_monotonic(self):
         hub = "https://hub.example"
         aid = "a_" + "3" * 32
@@ -785,6 +814,7 @@ class MailboxAdapterTest(unittest.TestCase):
                 self.assertEqual(len(b_data["messages"]), 1)
                 self.assertEqual(b_data["messages"][0]["msg_id"], sent_receipt["id"])
                 self.assertEqual(b_data["messages"][0]["message"], "ping from agy-a")
+                self.assertIsNone(b_data["messages"][0]["in_reply_to"])
 
                 # agy-b replies via --from agy-b.
                 reply_res = self._run_bus_cli(["reply", sent_receipt["id"], "--from", "agy-b", "--", "pong from agy-b"])
@@ -799,6 +829,11 @@ class MailboxAdapterTest(unittest.TestCase):
                 self.assertEqual(len(a_data["messages"]), 1)
                 self.assertEqual(a_data["messages"][0]["msg_id"], reply_receipt["id"])
                 self.assertEqual(a_data["messages"][0]["message"], "pong from agy-b")
+                answer = a_data["messages"][0]
+                self.assertEqual(answer["correlation_version"], 1)
+                self.assertEqual(answer["conversation_id"], sent_receipt["conversation_id"])
+                self.assertEqual(answer["in_reply_to"], sent_receipt["id"])
+                self.assertEqual(answer["sender"]["id"], agy_b["id"])
             finally:
                 (bus.state_dir() / "worker.stop").touch()
                 worker_thread.join(timeout=5.0)
@@ -983,11 +1018,14 @@ class MailboxAdapterTest(unittest.TestCase):
         })
 
         # Append #2001 -> inbox_lines becomes 2001 (>2000) with acked_seq=1950 -> compacts to 200 acked + 51 unread = 251!
-        bus.deliver(record, {"id": "m_bulk_2001", "target": aid, "bus": "general", "message": "trigger", "sender": sender})
+        bus.deliver(record, {"id": "m_bulk_2001", "target": aid, "bus": "general", "message": "trigger", "sender": sender,
+                             "conversation_id": "c_bulk", "in_reply_to": "m_request", "correlation_version": 1})
         compacted = [json.loads(line) for line in (mdir / "inbox.jsonl").read_text().splitlines() if line.strip()]
         self.assertEqual(len(compacted), 251)
         self.assertEqual(compacted[0]["seq"], 1751)
         self.assertEqual(compacted[-1]["seq"], 2001)
+        self.assertEqual(compacted[-1]["in_reply_to"], "m_request")
+        self.assertEqual(compacted[-1]["correlation_version"], 1)
         meta_after = json.loads((mdir / "meta.json").read_text())
         self.assertEqual((meta_after["head_seq"], meta_after["acked_seq"], meta_after["unread_count"]), (2001, 1950, 51))
         self.assertEqual(meta_after["inbox_lines"], 251)

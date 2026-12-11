@@ -2113,6 +2113,9 @@ def mailbox_append(record, envelope):
             verified_device_id = sender.get("device_id") if isinstance(sender.get("device_id"), str) else ""
             is_guest = bool(verified_user.startswith("guest-"))
             conv_id = envelope.get("conversation_id") if isinstance(envelope.get("conversation_id"), str) else ""
+            # reply_to points at this delivery. Only in_reply_to identifies the parent.
+            parent = envelope.get("in_reply_to")
+            version = envelope.get("correlation_version")
             raw_msg = envelope.get("message")
             message_text = raw_msg if isinstance(raw_msg, str) else str(raw_msg if raw_msg is not None else "")
             return {
@@ -2124,6 +2127,8 @@ def mailbox_append(record, envelope):
                 "hub": hub,
                 "agent_id": agent_id,
                 "conversation_id": conv_id,
+                "in_reply_to": parent if isinstance(parent, str) and MAILBOX_MSG_ID_RE.fullmatch(parent) else None,
+                "correlation_version": version if type(version) is int else 0,
                 "sender": dict(sender),
                 "message": message_text,
                 "verified_user": verified_user,

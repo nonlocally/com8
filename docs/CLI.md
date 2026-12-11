@@ -80,6 +80,15 @@ qualification limits. These commands require release 0.5 or later
   uncertainty about consumption.
 - **Replied:** a response correlated to the request arrived.
 
+When sending from a bus mailbox, save the hub, bus, mailbox ID, worker ID and
+send receipt. After a disconnect, run `com8 bus --hub URL inbox MAILBOX_ID --all --json`
+to read retained mail without advancing the cursor. Match the bus and
+`sender.id` to the intended worker's bus and agent ID. Require
+`correlation_version` 1, the receipt's `conversation_id`, and `in_reply_to`
+equal to the receipt's `id`. Deduplicate results by `msg_id`. Older entries
+may lack these fields, so leave those replies unverified. Save the result
+before acknowledging it because compaction can remove acknowledged mail.
+
 A session with a socket has its mail pushed, and the identity's read cursor moves
 when the socket accepts it. A Claude Code session is pushed a name's mail when it
 carries the name natively (its `/rename` name, which `com8 adopt NAME --pane %ID`
