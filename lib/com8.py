@@ -4855,9 +4855,13 @@ class Com8:
             return self._do_fan(int(req.get("n") or 1), req.get("cmd", ""),
                                 req.get("prefix") or "worker", cwd=req.get("cwd"),
                                 cli=req.get("cli"), name_arg=req.get("name_arg"), adopt=bool(req.get("adopt")))
-        if op in ("consult", "consult-codex"):
-            if op == "consult-codex" and req.get("cli") != "codex":
-                return {"ok": False, "err": "expected a Codex consultant"}
+        if op in ("consult-claude", "consult-codex"):
+            provider = op.split("-", 1)[1]
+            if req.get("cli") != provider:
+                return {"ok": False, "err": "consultant provider mismatch"}
+            req = dict(req, adopt=provider == "claude")
+            op = "consult"
+        if op == "consult":
             return self._do_consult(req.get("name", ""), req.get("cmd", ""),
                                     req.get("text", ""),
                                     float(req.get("timeout") or 120), builtin=bool(req.get("builtin")),
@@ -7951,8 +7955,10 @@ def cli_call(argv):
         # Older daemons must reject adoption instead of typing /rename into
         # an unverified pane that could still be showing a trust dialog.
         request_op = op + "-verified" if adopt else op
-        if op == "consult" and cli == "codex":
-            request_op = "consult-codex"  # An old daemon must not fall back to plain mail.
+        # An intermediate daemon could verify the launched Claude pane but
+        # still accept a bare correlation ID as the answer. Require both.
+        if op == "consult" and cli in ("claude", "codex"):
+            request_op = "consult-" + cli
         if op == "spawn":
             if not rest:
                 sys.stderr.write("usage: communicate com8 spawn <name> --cli claude|codex "
@@ -7986,8 +7992,8 @@ def cli_call(argv):
                    "builtin": model_connection is None and cli in ("claude", "codex")
                               and "COM8_%s_CMD" % cli.upper() not in os.environ and "--" not in args}
             r = _call(req, timeout=timeout + 30)
-            if request_op == "consult-codex" and not r.get("ok") and "unknown op" in str(r.get("err")):
-                r["err"] = "running daemon lacks correlated Codex consultation; upgrade before retrying"
+            if request_op in ("consult-claude", "consult-codex") and not r.get("ok") and "unknown op" in str(r.get("err")):
+                r["err"] = "running daemon lacks correlated %s consultation; upgrade before retrying" % cli
             if missing_provider and r.get("err") == "spawn needs a command (--cli or a command)":
                 r["err"] = missing_provider
             print(json.dumps(r) if want_json
