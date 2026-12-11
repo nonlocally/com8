@@ -59,8 +59,13 @@ if mode == "late-mismatch":
 if mode == "malformed-turn":
     turn = {"turn_id": False}
 item = dict(type="agent_message", phase="final_answer", text="ok ✓")
-if mode in ("legacy", "progress"):
+if mode in ("legacy", "progress", "unfinished"):
     del item["phase"]
+if mode == "null-first":
+    send("item.completed", item=dict(item, text=None))
+if mode == "foreign-final":
+    send("item.started", turn_id="one")
+    item.update(turn_id="two")
 if mode == "mixed-item":
     item.update(turn_id="two")
 if mode in ("exact-turn", "item-only"):
@@ -72,6 +77,8 @@ if mode == "commentary":
 send("item.completed", item=item, **turn)
 if mode == "progress":
     send("item.completed", item={"type": "command_execution"})
+if mode == "unfinished":
+    send("item.started", item={"type": "command_execution"})
 if mode == "ambiguous":
     send("item.completed", item=item)
 if mode == "mixed-end":
@@ -139,7 +146,8 @@ class RunTest(unittest.TestCase):
     def test_failed_or_ambiguous_is_never_an_answer(self):
         for mode in ("partial", "commentary", "nonzero", "failed", "duplicate-thread",
                      "ambiguous", "mixed", "foreign", "invalid", "foreign-item", "progress",
-                     "mixed-turn", "mixed-item", "mixed-end", "late-mismatch", "malformed-turn"):
+                     "mixed-turn", "mixed-item", "mixed-end", "late-mismatch", "malformed-turn",
+                     "null-first", "foreign-final", "unfinished"):
             with self.subTest(mode=mode):
                 failed = self.cli(mode, "check", mode=mode, rc=1)
                 self.assertEqual(failed["status"], "failed")

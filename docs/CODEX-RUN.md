@@ -7,6 +7,12 @@ signed-in Codex CLI with `exec --json`, `--ignore-user-config` and read-only
 sandbox support. It skips your user configuration. For a named model
 connection or an interactive worker, use [a terminal seat](CLI.md).
 
+Local native `probe`, `run`, `queue`, `ask` and new Codex bus registrations
+look for the client in the directories in `COMM_CODEX_PATH`, then the
+caller's `PATH`, then `~/.local/bin` and `~/.codex/packages/standalone/current/bin`.
+Use literal directory names separated by colons. An existing registration
+keeps the absolute path it probed. This lookup does not change SSH dispatch.
+
 ## First task
 
 Save a fresh request ID before launch. Use 1–64 ASCII letters, digits,
@@ -102,6 +108,8 @@ Require an attributed answer before relying on a handoff. See [Buses](BUSES.md).
 
 - `python3 -B scripts/test-codex-run.py` uses a fake provider to exercise
   disconnect, duplicate requests, missing tools, timeouts and wrong replies.
+- `python3 -B scripts/test-codex-local-path.py` checks which client receives
+  each operation when multiple local clients are installed.
 - `python3 -B scripts/test-codex-seat-handoff.py` starts an isolated tmux
   server and a deterministic worker. The request stays unread until the
   worker pulls it and replies with the supplied token.
@@ -112,3 +120,10 @@ Require an attributed answer before relying on a handoff. See [Buses](BUSES.md).
   the answer using the worker's registered ID. The test checks attribution
   in the controller's mailbox. It does not test autonomous wake or a model
   calling a reply tool. The native test thread stays in `CODEX_HOME`.
+- To test a worker-authored reply, add `--worker-reply --cli /path/to/extracted/bin/com8`
+  to the live command. The qualifier resumes the exact thread directly
+  with a temporary MCP configuration exposing just the package's `bus_reply`.
+  The model combines its remembered value and the queued value. The test
+  matches the completed tool call to the broker receipt and mailbox record,
+  including both participants, conversation, parent message and exact bytes.
+  This requires explicit resume. It does not test automatic plugin discovery.

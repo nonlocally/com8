@@ -29,6 +29,9 @@ Use `codex_run` for one read-only Codex task without a terminal seat. Supply
 evidence. Choose a fresh ID for each turn and save it before calling. Use 1–64
 letters, digits, underscores or hyphens, starting with a letter or digit.
 This path requires a signed-in local Codex CLI supporting `--ignore-user-config`.
+Local native commands and new Codex bus registrations search `COMM_CODEX_PATH`
+first, then the caller's `PATH`, then the usual local and standalone install
+directories. Existing registrations retain the executable they probed.
 It skips the user's configuration. If a specific model or profile is required,
 use a route that supports that selection.
 

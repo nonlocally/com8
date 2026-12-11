@@ -1,0 +1,73 @@
+"""Offline worker attribution checks. No provider, MCP process or broker."""
+import json
+from pathlib import Path
+import runpy
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+gate = runpy.run_path(str(ROOT / "scripts/qualify-codex-run.py"))
+parser = runpy.run_path(str(ROOT / "lib/codex_run.py"))
+THREAD = "12345678-9abc-4def-8000-0123456789ab"
+HUB = "http://127.0.0.1:1234"
+SENT = {"id": "m_in", "conversation_id": "c_first"}
+ANSWER = "A_seed B_queued"
+
+
+class WorkerReply(unittest.TestCase):
+    def setUp(self):
+        self.receipt = dict(ok=True, status="accepted", id="m_reply", in_reply_to=SENT["id"],
+                            conversation_id="c_first", correlation_version=1, target="a_controller")
+        self.item = dict(type="mcp_tool_call", server="com8_qualification", tool="bus_reply",
+                         id="item_1", status="completed", error=None,
+                         arguments={"id": "m_in", "from": "self", "hub": HUB, "message": ANSWER})
+
+    def check(self, copies=1, thread=THREAD, phase="item.completed"):
+        self.item["result"] = {"content": [{"type": "text", "text": json.dumps(self.receipt)}]}
+        events = [dict(type="thread.started", thread_id=thread), dict(type="turn.started"),
+                  *[dict(type=phase, item=self.item)] * copies,
+                  dict(type="item.completed", item=dict(type="agent_message", text="DONE")),
+                  dict(type="turn.completed")]
+        return gate["tool_receipt"](list(map(json.dumps, events)), parser["completed_turn"],
+                                    THREAD, HUB, SENT, "a_controller", ANSWER)
+
+    def test_only_one_successful_tool_event_on_the_original_thread(self):
+        self.assertEqual(self.check(), self.receipt)
+        for change in (dict(copies=0), dict(copies=2), dict(phase="item.started")):
+            with self.assertRaises(gate["Failure"]):
+                self.check(**change)
+        with self.assertRaises(parser["RunError"]):
+            self.check(thread="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+
+    def test_no_substitute_tools_participants_or_parent(self):
+        for target, bad in ((self.item, dict(tool="bus_send", server="other", status="failed", id="")),
+                            (self.item["arguments"], {"message": "changed", "id": "m_other",
+                                                      "hub": "other", "from": "a_other"}),
+                            (self.receipt, dict(target="a_other", in_reply_to="m_other",
+                                                conversation_id="c_other", correlation_version=0)),
+                            (self.receipt, dict(correlation_version=True))):
+            for key, value in bad.items():
+                with self.subTest(key=key), self.assertRaises(gate["Failure"]):
+                    old, target[key] = target[key], value
+                    try:
+                        self.check()
+                    finally:
+                        target[key] = old
+
+    def test_scoped_explicit_server(self):
+        env = {"HOME": "/fixture", "COMM_STATE": "/fixture/state", "CODEX_HOME": "/private"}
+        cli = "/release/bin/com8"
+        cmd = gate["worker_command"](cli, env, THREAD, "/fixture/bin/codex")
+        self.assertEqual(cmd[0], "/fixture/bin/codex")
+        self.assertEqual(cmd[-3:], ["resume", THREAD, "-"])
+        self.assertEqual(cmd[cmd.index("--sandbox") + 1], "read-only")
+        self.assertIn("features.shell_tool=false", cmd)
+        self.assertIn("--ignore-user-config", cmd)
+        self.assertIn('mcp_servers.com8_qualification.enabled_tools=["bus_reply"]', cmd)
+        self.assertIn('mcp_servers.com8_qualification.command="/release/bin/com8"', cmd)
+        self.assertIn('mcp_servers.com8_qualification.env.CODEX_THREAD_ID="' + THREAD + '"', cmd)
+        self.assertNotIn("/private", " ".join(cmd))
+
+
+if __name__ == "__main__":
+    unittest.main()

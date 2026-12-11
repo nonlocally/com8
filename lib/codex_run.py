@@ -7,13 +7,15 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from codex_path import local_codex
 
 
 class RunError(Exception):
@@ -184,10 +186,10 @@ def completed_turn(stream, expected):
 
 
 def invoke(workspace, message, timeout, expected):
-    binary = shutil.which("codex")
+    binary = local_codex()
     if not binary:
         raise RunError("codex is unavailable on PATH")
-    cmd = [os.path.abspath(binary), "exec", "--ignore-user-config", "--sandbox", "read-only",
+    cmd = [binary, "exec", "--ignore-user-config", "--sandbox", "read-only",
            "--json", "--skip-git-repo-check"]
     if expected:
         home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")

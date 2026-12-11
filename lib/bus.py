@@ -830,7 +830,8 @@ def identity(target="self", session=None, kind=None, name=None):
         if (thread != os.environ.get("CODEX_THREAD_ID") and thread not in idx and
                 not next((home / "sessions").glob("**/*%s.jsonl" % thread), None)):
             raise BusError("Codex thread does not exist locally; registration never creates a replacement")
-        binary = shutil.which("codex")
+        from codex_path import local_codex
+        binary = local_codex()
         if not binary:
             raise BusError("codex CLI is required for an existing-session queue adapter")
         check = subprocess.run([binary, "queue", "--help"], capture_output=True, text=True, timeout=10)
