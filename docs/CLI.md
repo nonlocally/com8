@@ -291,8 +291,18 @@ seat on the recorded tmux server. When the prompt clears or work finishes,
 run `com8 spawn reviewer --recheck --json` with the original name. This
 observes the same pane without starting a client or sending keys. A
 successful check lets the daemon drain held mail. A Claude worker started
-by an explicit `restart` also needs a recheck. Restart leaves an old pane
-alone if its original process and server cannot be confirmed.
+by an explicit `restart` also needs a recheck. Restart binds a live replacement
+and records its server and pane process together. It retires the previous pane
+only when idle, still owned and on the same server as the replacement.
+If the bind fails, inspect the returned pane before retrying. An unbound
+replacement may still be running.
+
+Manual `seat bind` requires a live pane ID on the configured server and
+refuses a pane already bound to another name. Binding keeps the saved restart
+command but gives restart no authority to retire the manually selected pane.
+Keyboard relay consent applies to the measured server and pane process.
+Older relay records without those observations hold mail until the owner
+checks the pane and explicitly binds it again with `--relay`.
 
 `wrong_session`, `changed` and `ambiguous` require investigation. Inspect
 `com8 status --json` and the saved messages with `com8 inbox NAME` before

@@ -30,6 +30,8 @@ class Rig(com8.Com8):
 
     def __init__(self, identities, spawn_ok=True, surfaces=None, kill_ok=True):
         self.mu = threading.RLock()
+        self.spawning, self.retiring = set(), set()
+        self._seat = self
         self.identities = identities
         self.surfaces = surfaces or {}
         self.spawn_ok = spawn_ok
@@ -47,26 +49,21 @@ class Rig(com8.Com8):
     def _measure_surface(self, seat):
         return self.surfaces.get(seat)
 
-    def _same_spawn_pane(self, sp):
-        return sp.get("pane_pid") == 345 and sp.get("tmux_server") == {"pid": 100, "socket_path": "/fixture"}
+    def pane_identity(self, seat):
+        return {"seat": seat, "pane_pid": 678 if seat == "%99" else 345,
+                "tmux_server": {"pid": 100, "socket_path": "/fixture"}}
+
+    def retire(self, previous, replacement):
+        self.killed.append(previous["seat"])
+        return self.kill_ok
 
     def _do_seat(self, sub, req):
         if sub == "spawn":
             self.spawned.append(req)
             if not self.spawn_ok:
                 return {"ok": False, "err": "no such directory"}
-            return {"ok": True, "seat": "%99"}
-        if sub == "kill":
-            self.killed.append(req.get("seat"))
-            if not self.kill_ok:
-                return {"ok": False, "err": "device not linked"}
-            return {"ok": True}
+            return dict(self.pane_identity("%99"), ok=True)
         return {"ok": False, "err": "unexpected op %s" % sub}
-
-    def _do_seat_bind(self, seat, name):
-        with self.mu:
-            self.identities[name]["seat"] = seat
-        return {"ok": True}
 
 
 def ident(seat, cwd="/tmp", spawned_at=100.0):
@@ -150,10 +147,7 @@ if not res.get("ok") and not r.killed and not r.spawned:
 else:
     bad("no supervision: res=%s killed=%s spawned=%s" % (res, r.killed, r.spawned))
 
-# 7. previous_killed must report what _do_seat("kill", ...) actually did, not
-#    whether the call raised. _do_seat returns {"ok": False, ...} on failure
-#    (e.g. a device-qualified seat that is no longer linked) rather than
-#    raising, so a bare try/except around the call cannot see the failure.
+# 7. previous_killed must report the outcome of the guarded retirement.
 #    A failed retirement of the OLD seat must not fail a restart whose NEW
 #    seat came up fine -- but it must not be reported as a kill that happened.
 r = Rig({"a": ident("%1")}, surfaces={"%1": live("%1")}, kill_ok=False)

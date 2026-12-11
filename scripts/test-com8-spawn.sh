@@ -101,16 +101,18 @@ new="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["sup1"]["s
 echo "== restart never kills a pane that is no longer this identity's"
 # tmux restarts pane ids at %0 when the tmux server does, so a STORED pane id
 # is not a fact — after a reboot the id on an identity can name a live pane
-# that now belongs to somebody else. Same shape here, deterministically: bind
-# k1's seat onto k2's live pane, then restart k1.
+# that now belongs to somebody else. A manual bind to k2's live pane
+# must refuse. The private server tests exercise actual pane ID recycling.
 # (`tmux display -t <dead pane>` exits 0 with EMPTY output, so liveness is the
 #  id coming back, never the exit status.)
 pane_alive(){ [ "$(tmux -L "$TMUXSOCK" display -p -t "$1" '#{pane_id}' 2>/dev/null)" = "$1" ]; }
 "$COMM" com8 spawn k1 -- bash --norc --noprofile >/dev/null 2>&1
 k2out="$("$COMM" com8 spawn k2 -- bash --norc --noprofile 2>/dev/null)"
 k2seat="${k2out##*-> }"
-"$COMM" com8 seat bind "$k2seat" k1 >/dev/null 2>&1
-"$COMM" com8 restart k1 >/dev/null 2>&1
+if "$COMM" com8 seat bind "$k2seat" k1 >/dev/null 2>&1; then
+  bad "k1 took over k2's pane"
+else ok "k1 cannot take over k2's pane"; fi
+"$COMM" com8 restart k1 >/dev/null 2>&1 || bad "restart k1"
 if pane_alive "$k2seat"; then
   ok "restart left the other identity's live pane alone ($k2seat)"
 else bad "restart killed $k2seat — a pane bound to another identity"; fi

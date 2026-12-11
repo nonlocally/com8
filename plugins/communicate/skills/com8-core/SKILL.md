@@ -228,6 +228,10 @@ selection unchanged. Put program flags inside the quoted command or after `--`;
 Ordinary shell input can execute commands. Do not deliver agent messages into a
 shell just because native messaging is unavailable. Keyboard relay requires the
 existing explicit `seat bind --relay` opt-in and agent-surface checks.
+Relay holds mail if the original server or pane process changes or an older
+binding lacks that information. Verify the current pane before renewing any
+authorized opt-in. Restart can leave a busy or unverified old pane running.
+Inspect both panes before retrying a failed handover.
 
 `com8 seat interrupt` sends Escape; `seat kill` terminates a pane. `com8 release`
 releases a durable claim, and `com8 stop` stops the daemon. These are distinct

@@ -39,6 +39,7 @@ newly created shared /tmp/cc-socks; the device name is resolve_device's.
 Env: COMM_STATE, COM8_SOCK_DIR, COM8_SESSIONS_DIR, COM8_SELF, COM8_TICK, COM8_PROBE.
 """
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import json
 import os
 import re
@@ -579,6 +580,7 @@ class Com8:
         self.probe_s = float(os.environ.get("COM8_PROBE") or 30)
         self.mu = threading.Lock()
         self.spawning = set()  # guarded by mu, never hold mu while waiting on tmux
+        self.retiring = set()  # pane IDs fenced during a supervised handover
         self.mail_mu = threading.Lock()
         self.mail_cv = threading.Condition()   # signals wait_for_message pollers
         # Cross-fleet: per-fleet grant sets (which local names a foreign fleet
@@ -801,6 +803,7 @@ class Com8:
                         "home": e.get("home"),
                         "seat": e.get("seat"),
                         "seat_relay": e.get("seat_relay", False),
+                        "relay_pane": e.get("relay_pane"),
                         "boxed": e.get("boxed", False),
                         "aliases": e.get("aliases") or [],
                         "workspace": e.get("workspace"),
@@ -1691,20 +1694,46 @@ class Com8:
         except com8_seat.SeatError as e:
             return {"ok": False, "err": str(e)}
 
-    def _do_seat_bind(self, seat, name, relay=False):
+    @staticmethod
+    def _binding_snapshot(ent):
+        return copy.deepcopy({k: ent.get(k) for k in (
+            "kind", "boxed", "seat", "seat_relay", "relay_pane", "session", "supervision", "workspace")})
+
+    def _do_seat_bind(self, seat, name, relay=False, *, expected=None, supervision=None):
         if not seat or not name:
             return {"ok": False, "err": "seat bind needs <seat> <name>"}
         with self.mu:
             ent = self.identities.get(name)
             if not ent or ent.get("kind") != "local":
                 return {"ok": False, "err": "claim %s first (local identity)" % name}
+            owner, before = expected if expected else (ent, self._binding_snapshot(ent))
+        try:
+            pane = self._seat_drv().pane_identity(seat)
+        except com8_seat.SeatError:
+            pane = None
+        if (not pane or pane.get("seat") != seat
+                or (supervision is not None and not self._matches_pane(supervision, pane))):
+            return {"ok": False, "err": "cannot verify the live pane and server; binding unchanged"}
+        with self.mu:
+            if (ent is not owner or self.identities.get(name) is not owner
+                    or self._binding_snapshot(ent) != before or seat in self.retiring
+                    or (expected is None and name in self.spawning)):
+                return {"ok": False, "err": "seat or identity changed during binding"}
+            if any(n != name and e.get("seat") == seat for n, e in self.identities.items()):
+                return {"ok": False, "err": "seat already bound to another identity"}
             ent["seat"] = seat
-            # Adoption describes only the original observation, even when a
-            # new server happens to reuse the same numeric pane ID.
-            sup = ent.get("supervision") or {}
-            if "adoption" in sup:
-                # Rebinding must not silently restore name-only delivery.
-                sup["adoption"] = {"status": "changed"}
+            if supervision is not None:
+                # Publish replacement coordinates and the hold in the same write.
+                ent["supervision"] = supervision
+            elif ent.get("supervision"):
+                # Keep the restart command. Manual binding never transfers
+                # ownership of the old launch to the selected pane.
+                sup = dict(ent["supervision"])
+                sup.pop("pane_pid", None)
+                sup.pop("tmux_server", None)
+                if "adoption" in sup:
+                    sup["adoption"] = {"status": "changed"}
+                ent["supervision"] = sup
             # The mail->seat relay is OFF unless the OWNER opts this binding
             # in. Typing mail into a seat presses Enter; on any surface that
             # executes input (a shell), that is command execution — so the
@@ -1713,6 +1742,7 @@ class Com8:
             # Opting in accepts that mail senders granted this name may drive
             # the seat, exactly like allow_seats.
             ent["seat_relay"] = bool(relay)
+            ent["relay_pane"] = pane if relay else None
             # The name's execution is this seat now (spawn binds its new seat
             # here): a session that claimed the name, as a coordinator may
             # before it starts a worker under that name, stops being pushed
@@ -1727,15 +1757,18 @@ class Com8:
 
     # -- spawn / fan / consult (the fabric creates agents) ----------------------
     #
-    def _same_spawn_pane(self, sp):
+    @staticmethod
+    def _matches_pane(sp, current):
         server = sp.get("tmux_server") or {}
-        if not sp.get("pane_pid") or not server.get("pid") or not server.get("socket_path"):
-            return False
-        drv = self._seat_drv()
-        current = drv.server()
-        return (current.get("pid") == server["pid"]
-                and current.get("socket_path") == server["socket_path"]
-                and drv._field(sp["seat"], "#{pane_pid}") == str(sp["pane_pid"]))
+        observed = (current or {}).get("tmux_server") or {}
+        return bool(current and sp.get("pane_pid") and server.get("pid") and server.get("socket_path")
+                    and current.get("pane_pid") == sp["pane_pid"]
+                    and observed.get("pid") == server["pid"]
+                    and observed.get("socket_path") == server["socket_path"])
+
+    def _same_spawn_pane(self, sp):
+        observed = self._seat_drv().pane_identity(sp["seat"])
+        return bool(observed and observed.get("seat") == sp["seat"] and self._matches_pane(sp, observed))
 
     def _verify_claude_seat(self, name, sp, timeout):
         """Observe only. A trust dialog can treat even a single Enter as a decision."""
@@ -1835,24 +1868,31 @@ class Com8:
                     return {"ok": False, "err": "claim changed during launch"}
                 ent["supervision"] = {"adoption": {"status": "spawning"}}
             self._persist_identities()
+        with self.mu:
+            owner = self.identities.get(name)
+            if not owner or (adopt and owner is not ent):
+                return {"ok": False, "err": "claim changed before launch"}
+            expected = (owner, self._binding_snapshot(owner))
         sp = self._do_seat("spawn", {"cmd": cmd, "cwd": work_cwd, "name": name})
         if not sp.get("ok"):
             return {"ok": False, "err": "seat spawn: %s" % sp.get("err")}
         seat = sp["seat"]
-        bound = self._do_seat_bind(seat, name)
+        supervision = {"cmd": cmd, "cli": cli, "cwd": work_cwd,
+                       "spawned_at": time.time(), "pane_pid": sp.get("pane_pid"),
+                       "tmux_server": sp.get("tmux_server")}
+        if adopt:
+            supervision["adoption"] = {"status": "spawning"}
+        bound = self._do_seat_bind(seat, name, expected=expected, supervision=supervision)
         if not bound.get("ok"):
             return dict(sp, ok=False, err="seat started but could not bind the name", adopted=False)
         adoption = self._verify_claude_seat(name, sp, boot_wait) if adopt else None
         adopted = bool(adoption and adoption["status"] == "verified")
         with self.mu:
             ent = self.identities.get(name)
-            if not ent or ent.get("seat") != seat:
+            if ent is not owner or ent.get("seat") != seat or ent.get("supervision") is not supervision:
                 return dict(sp, ok=False, err="seat binding changed during launch", adopted=False)
-            ent["supervision"] = {"cmd": cmd, "cli": cli, "cwd": work_cwd,
-                                  "spawned_at": time.time(), "pane_pid": sp.get("pane_pid"),
-                                  "tmux_server": sp.get("tmux_server")}
             if adopt:
-                ent["supervision"]["adoption"] = adoption
+                supervision["adoption"] = adoption
         self._persist_identities()
         self.log("spawned", name, "in seat", seat, "adopted" if adopted else "")
         result = {"ok": True, "name": name, "seat": seat, "adopted": adopted,
@@ -1888,66 +1928,74 @@ class Com8:
         return dict(result, ok=True, adopted=True)
 
     def _do_restart(self, name):
-        """Bring a spawned agent back using the supervision record. com8 is not
-        a process supervisor (deliberately) -- it stores what a restart WOULD
-        need and performs one only when asked."""
+        """Start the replacement first. Never infer ownership from a pane number."""
         with self.mu:
-            ent = dict(self.identities.get(name) or {})
-        if ent.get("boxed"):
-            return {"ok": False, "err": "%s is a boxed identity (no tmux seat) "
-                    "-- restart the container that publishes it instead" % name}
-        sup = ent.get("supervision")
-        if not sup or not sup.get("cmd"):
-            return {"ok": False, "err": "%s has no supervision record "
-                    "(was it created with com8 spawn?)" % name}
-        ws = ent.get("workspace") or {}
-        cwd = sup.get("cwd") or ws.get("path")
-        old = ent.get("seat")
-        # 1. MEASURE the old seat before deciding anything about it. A stored
-        #    pane id is not a fact: tmux restarts ids at %0 when its server
-        #    does, so after a reboot this id can name a live pane belonging to
-        #    somebody else. Kill only a seat we can still see is ours, and
-        #    never on "dead" (nothing there) or "unknown" (we could not look).
-        surf = self._measure_surface(old) if old else None
-        killable = bool(surf and surf.get("handle") == old
-                        and surf.get("state") not in ("dead", "unknown"))
-        if killable:
+            ent = self.identities.get(name) or {}
+            if ent.get("boxed"):
+                return {"ok": False, "err": "%s is a boxed identity (no tmux seat) "
+                        "-- restart the container that publishes it instead" % name}
+            if ent.get("kind") != "local" or not (ent.get("supervision") or {}).get("cmd"):
+                return {"ok": False, "err": "%s has no supervision record "
+                        "(was it created with com8 spawn?)" % name}
+            if name in self.spawning:
+                return {"ok": False, "err": "a launch is already in progress for this name"}
+            before = self._binding_snapshot(ent)
+            self.spawning.add(name)
+        try:
+            return self._replace_seat(name, ent, before)
+        finally:
             with self.mu:
-                others = [n for n, e in self.identities.items()
-                          if n != name and e.get("seat") == old]
-            if others:
-                killable = False
-                self.log("restart: seat", old, "is bound to", ",".join(others),
-                         "-- refusing to kill another identity's surface")
-        # 2. Spawn the replacement FIRST. Kill-before-spawn had no rollback: a
-        #    respawn that failed (the recorded cwd gone, tmux down) left the
-        #    agent with no surface at all AND ok:false. A failed restart must
-        #    never be worse than no restart.
+                self.spawning.discard(name)
+
+    def _replace_seat(self, name, owner, before):
+        old, sup = before["seat"], before["supervision"]
+        previous = dict(sup, seat=old)
+        cwd = sup.get("cwd") or (before.get("workspace") or {}).get("path")
         sp = self._do_seat("spawn", {"cmd": sup["cmd"], "cwd": cwd, "name": name})
         if not sp.get("ok"):
             return {"ok": False, "err": "seat spawn: %s" % sp.get("err"),
                     "name": name, "seat": old, "kept_seat": bool(old)}
-        # 3. Bind the new seat, then retire the old one.
-        if not self._do_seat_bind(sp["seat"], name).get("ok"):
-            return dict(sp, ok=False, err="replacement started but binding failed")
+
+        fresh = dict(sup, spawned_at=time.time(), pane_pid=sp.get("pane_pid"),
+                     tmux_server=sp.get("tmux_server"))
+        if "adoption" in sup:
+            fresh["adoption"] = {"status": "restarted"}
+        bound = self._do_seat_bind(sp["seat"], name, expected=(owner, before), supervision=fresh)
+        if not bound.get("ok"):
+            return dict(sp, ok=False, previous=old, previous_killed=False,
+                        err="replacement %s started but binding failed: %s" %
+                            (sp["seat"], bound.get("err", "unknown")))
+
         killed = False
-        if killable:
+        if old and old != sp["seat"] and sup.get("pane_pid") and sup.get("tmux_server"):
             try:
-                if sp["seat"] != old and self._same_spawn_pane(dict(sup, seat=old)):
-                    killed = bool((self._do_seat("kill", {"seat": old}) or {}).get("ok"))
-            except Exception as e:
-                self.log("restart: could not kill old seat", old, e)
-        with self.mu:
-            e = self.identities.get(name)
-            if e and e.get("seat") == sp["seat"] and e.get("supervision") is sup:
-                sup.update(spawned_at=time.time(), pane_pid=sp.get("pane_pid"),
-                           tmux_server=sp.get("tmux_server"))
-                if "adoption" in sup:
-                    sup["adoption"] = {"status": "restarted"}
-        self._persist_identities()
+                killed = self._retire_previous(name, owner, previous, sp, fresh)
+            except (com8_seat.SeatError, OSError) as e:
+                self.log("restart: left previous pane alone", old, e)
         self.log("restarted", name, "on seat", sp["seat"])
-        return {"ok": True, "name": name, "seat": sp["seat"],
-                "previous": old, "previous_killed": killed, "cmd": sup["cmd"]}
+        return dict(sp, name=name, previous=old, previous_killed=killed, cmd=sup["cmd"])
+
+    def _retire_previous(self, name, owner, previous, sp, fresh):
+        old = previous["seat"]
+        if not self._same_spawn_pane(previous):
+            return False
+        surface = self._measure_surface(old) or {}
+        if surface.get("handle") != old or surface.get("state") != "idle":
+            return False
+        # A launch, release or bind may have raced the slow observations.
+        # Fence the previous ID only for the guarded tmux command. No tmux
+        # calls under mu, and no check-then-kill across server connections.
+        with self.mu:
+            if (self.identities.get(name) is not owner or owner.get("seat") != sp["seat"]
+                    or owner.get("supervision") is not fresh or old in self.retiring
+                    or any(e.get("seat") == old for e in self.identities.values())):
+                return False
+            self.retiring.add(old)
+        try:
+            return self._seat_drv().retire(previous, sp)
+        finally:
+            with self.mu:
+                self.retiring.discard(old)
 
     def _do_fan(self, n, cmd, prefix, cwd=None, adopt=False, name_arg=None, cli=None):
         if n < 1 or n > 32:
@@ -3276,7 +3324,7 @@ class Com8:
                     # reset the age of every address to zero.
                     # A session binding comes back as it was saved; the
                     # first look at it ends it if its session has gone.
-                    for k in ("claimed_at", "seat", "seat_relay", "aliases",
+                    for k in ("claimed_at", "seat", "seat_relay", "relay_pane", "aliases",
                               "workspace", "place", "surface", "card",
                               "supervision", "session"):
                         if e.get(k) is not None:
@@ -4189,25 +4237,20 @@ class Com8:
         after a confirmed submit (at-least-once, same as the socket path);
         `notice` is the push's, see `_count_delivered`. Caller holds the
         per-name deliver lock."""
-        seat = ent.get("seat")
-        if not seat or not str(seat).startswith("%"):
-            return   # no seat, or a remote seat handle — not ours to type
-        if not ent.get("seat_relay"):
-            return   # THE gate: relay is opt-in per binding (com8 seat bind
-                     # --relay). Without the owner's explicit consent, mail is
-                     # never typed — it just holds, as if no session existed.
-        try:
-            drv = self._seat_drv()
-            # Operational guards on top of the opt-in (not the security
-            # boundary — that is the opt-in above): never type into a
-            # non-idle pane (mid-stream), and skip a surface that does not
-            # currently read as an agent CLI, so an opted-in binding whose
-            # pane is momentarily a raw shell still isn't fed a command.
-            if not drv.is_agent_seat(seat):
-                return
-            if drv.state(seat) != "idle":
-                return   # busy / booting / approval / dead: hold
-        except Exception:
+        with self.mu:
+            seat, guard = ent.get("seat"), ent.get("relay_pane")
+        if (not re.fullmatch(r"%[0-9]+", str(seat)) or not isinstance(guard, dict)
+                or guard.get("seat") != seat):
+            return  # A legacy opt-in without a measured pane cannot authorize typing.
+
+        def still_bound():
+            with self.mu:
+                return (self.identities.get(name) is ent and ent.get("kind") == "local"
+                        and name not in self.spawning and seat not in self.retiring and ent.get("seat") == seat
+                        and ent.get("seat_relay") is True and ent.get("relay_pane") is guard
+                        and "adoption" not in (ent.get("supervision") or {}))
+
+        if not still_bound():
             return
         typed = 0
         for i in range(cur, len(lines)):
@@ -4217,11 +4260,18 @@ class Com8:
                 obj = {"text": lines[i].strip()}
             if obj.get("consult_route"):
                 return  # A verified consultant's question is never a keyboard prompt.
-            if not (obj.get("text") or "").strip():
-                self._count_delivered(name, i + 1, notice)
-                notice = None
-                continue
             try:
+                # A previous submit can change the foreground process or open
+                # an approval prompt. Recheck the pane and binding after the
+                # slow observations, without holding mu across tmux calls.
+                drv = self._seat_drv()
+                if (not drv.is_agent_seat(seat) or drv.state(seat) != "idle"
+                        or not self._same_spawn_pane(guard) or not still_bound()):
+                    return
+                if not (obj.get("text") or "").strip():
+                    self._count_delivered(name, i + 1, notice)
+                    notice = None
+                    continue
                 res = drv.send(seat, self._seat_wrap(obj, name))
             except Exception as e:
                 self.log("seat deliver to", name, "failed (hold):", e)
@@ -7802,6 +7852,9 @@ def cli_call(argv):
         r = _call({"op": "restart", "name": args[0]}, timeout=60)
         if r.get("ok"):
             print("restarted %s on %s" % (r["name"], r["seat"]))
+            if r.get("previous") and not r.get("previous_killed"):
+                print("previous pane %s was not retired by restart; check com8 seat ls --json"
+                      % _shown(r["previous"]))
             return 0
         sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
