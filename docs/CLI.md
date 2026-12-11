@@ -261,6 +261,39 @@ Native filesystem/SSH trust, broker membership, and remote seat control are sepa
 capabilities. A bus invitation does not authorize arbitrary shell control. A pane
 is not a container; select isolation explicitly when needed.
 
+## Verify a new worker
+
+For a built-in `--cli claude` or `--cli codex` launch, the CLI resolves the
+executable on its own PATH before sending the command to the daemon. This
+avoids selecting another installed version on an older tmux server. An
+explicit `COM8_CLAUDE_CMD`, `COM8_CODEX_CMD`, model connection or raw
+command owns its executable selection. Codex still needs its exact native
+thread ID for queue delivery.
+
+`com8 spawn reviewer --cli claude --cwd "$PWD" --json` passes the name at
+launch. Automatic adoption observes the seat without typing into it. Use
+a Claude client that supports `--name`. A custom Claude command must set
+its own matching name. Older daemons reject the new verified launch
+operations. Use a matching CLI and daemon and leave active workers intact.
+
+Check `adopted` and `adoption.status` in the JSON result. A seat can start
+successfully while the client is still on a trust or login screen. A
+`verified` observation requires an empty composer and a single live Claude
+endpoint in the launched pane's process tree. The result includes the PID
+and session ID observed at verification. Recheck the current route before
+sending work. Only a correlated answer demonstrates that the worker
+handled the request.
+
+For `blocked`, `timeout`, a changed session or an ambiguous route, inspect
+the returned seat on the recorded server. Leave unrelated sessions
+alone. An explicit `com8 adopt NAME --pane %ID` may rename a session
+through its empty composer. It is separate from automatic verification.
+After a startup prompt clears, a new `consult` call can verify that same
+seat. It refuses to send work to another command, model connection or
+previously verified Claude session that has changed. A Claude `fan` group
+includes only verified members. Inspect the individual spawn results in
+`--json` output to find any seats that still need attention.
+
 ## Terminal server coordinates
 
 COM8 normally uses the named tmux server `com8`; ordinary `tmux` may use a

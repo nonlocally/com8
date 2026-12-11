@@ -75,8 +75,13 @@ pulls its mail.
    Keep that server selection; do not replace it with the caller's ambient pane.
    Missing tmux/provider tools or provider sign-in are setup issues to report,
    not reasons to claim a model is running.
-3. For Claude, inspect the spawn result's `adopted` flag and the identity's
-   reported `route`, `seat` and `surface`. A usable native route is live and
+   Built-in selectors pin the executable found by the caller. Custom commands
+   and model connections select their own clients. A custom Claude command must
+   set the matching name at launch.
+3. For Claude, inspect `adopted`, `adoption.status` and the identity's
+   reported `route`, `seat` and `surface`. Automatic verification observes the
+   composer, pane ancestry and live endpoint without sending keys. Check the
+   returned PID and session ID before relying on the route. A usable native route is live and
    unambiguous; `ok:true` from spawning alone is insufficient. If adoption is
    incomplete, inspect that returned seat for startup, trust or login prompts.
    Resolve only actions already authorized; do not substitute another session

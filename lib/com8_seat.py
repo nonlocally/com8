@@ -245,6 +245,27 @@ class SeatDriver:
         return ("bypass permissions" in bottom or "new task?" in bottom
                 or "shift+tab to cycle" in bottom)
 
+    def claude_composer(self, seat):
+        """Observe a blank Claude prompt and footer. Idle alone includes menus and shells."""
+        if self._field(seat, "#{pane_in_mode}") != "0":
+            return "unknown"
+        lines = self._capture(seat, 16)
+        bottom = "\n".join(lines).lower()
+        if (re.search(r"trust (?:the |this |these )?(?:files|folder|directory|workspace)|"
+                      r"select login method|choose the text style|quick safety check|held message", bottom)
+                or (_PERM_ASK.search(bottom) and _AFFORD.search(bottom))):
+            return "blocked"
+        if _BUSY_HINT.search(bottom):
+            return "busy"
+        for index in range(len(lines) - 1, -1, -1):
+            row = lines[index].strip()
+            if row.startswith("❯"):
+                footer = "\n".join(lines[index + 1:]).lower()
+                if row == "❯" and ("for shortcuts" in footer or self._has_idle_footer(footer)):
+                    return "ready"
+                break
+        return "unknown"
+
     def _is_booting(self, seat):
         # Very young pane with no prompt/footer yet, or a resume/startup banner.
         head = "\n".join(self._capture(seat, 20))
@@ -329,15 +350,16 @@ class SeatDriver:
     # -- spawn / read / wait / respond / interrupt -----------------------------
     def spawn(self, cmd, cwd=None, window_name=None):
         self._ensure_session()
-        args = ["new-window", "-t", self.session, "-P", "-F", "#{pane_id}"]
+        args = ["new-window", "-t", self.session, "-P", "-F", "#{pane_id}\t#{pane_pid}"]
         if cwd:
             args += ["-c", cwd]
         if window_name:
             args += ["-n", window_name]
         args += [cmd]  # the command the window runs
         r = self._tmux(*args, check=True)
-        seat = r.stdout.strip()
-        return {"ok": True, "seat": seat, "tmux_server": self.server()}
+        seat, _, pid = r.stdout.strip().partition("\t")
+        return {"ok": True, "seat": seat, "pane_pid": int(pid) if pid.isdigit() else None,
+                "tmux_server": self.server()}
 
     def read(self, seat, lines=40, raw=False):
         if not self._pane_exists(seat):
@@ -598,6 +620,10 @@ def adopt_pane(name, seat, sessions_dir, *, socket_path=None, timeout=6):
     state = drv.state(seat)
     if state != "idle":
         raise SeatError("pane is %s; wait for its idle composer before adopting" % state)
+    if drv.claude_composer(seat) != "ready":
+        raise SeatError("cannot verify an empty Claude composer; nothing sent")
+    if drv._field(seat, "#{pane_pid}") != pane_pid or read(path) != original:
+        raise SeatError("session changed before adoption; nothing sent")
     sent = drv.send(seat, "/rename " + name)
     if not sent.get("ok"):
         return sent

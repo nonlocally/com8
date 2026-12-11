@@ -578,6 +578,7 @@ class Com8:
         self.tick_s = float(os.environ.get("COM8_TICK") or 2)
         self.probe_s = float(os.environ.get("COM8_PROBE") or 30)
         self.mu = threading.Lock()
+        self.spawning = set()  # guarded by mu, never hold mu while waiting on tmux
         self.mail_mu = threading.Lock()
         self.mail_cv = threading.Condition()   # signals wait_for_message pollers
         # Cross-fleet: per-fleet grant sets (which local names a foreign fleet
@@ -1644,6 +1645,9 @@ class Com8:
             if not ent or ent.get("kind") != "local":
                 return {"ok": False, "err": "claim %s first (local identity)" % name}
             ent["seat"] = seat
+            # Adoption describes only the original observation, even when a
+            # new server happens to reuse the same numeric pane ID.
+            (ent.get("supervision") or {}).pop("adoption", None)
             # The mail->seat relay is OFF unless the OWNER opts this binding
             # in. Typing mail into a seat presses Enter; on any surface that
             # executes input (a shell), that is command execution — so the
@@ -1666,17 +1670,90 @@ class Com8:
 
     # -- spawn / fan / consult (the fabric creates agents) ----------------------
     #
-    # spawn = claim a durable identity + launch an agent in a seat + bind + (for
-    # claude) adopt via rename-sync, so the agent is reachable by mail at its
-    # name AND watchable in a seat. The fabric becomes a creator of agents, not
-    # just a router — using its OWN seat plane, with no dependency on old anu.
+    def _verify_claude_seat(self, name, sp, timeout):
+        """Observe only. A trust dialog can treat even a single Enter as a decision."""
+        drv = self._seat_drv()
+        seat, pane = sp["seat"], sp.get("pane_pid")
+        server = sp.get("tmux_server") or {}
+        if not pane or not server.get("pid") or not server.get("socket_path"):
+            return {"status": "unmeasured"}
+
+        def same_pane():
+            current = drv.server()
+            return (current.get("pid") == server["pid"]
+                    and current.get("socket_path") == server["socket_path"]
+                    and drv._field(seat, "#{pane_pid}") == str(pane))
+
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if not same_pane():
+                    return {"status": "pane_changed"}
+                composer = drv.claude_composer(seat)
+                if composer == "blocked":
+                    return {"status": "blocked"}
+                if composer == "ready":
+                    matches = self._scan_sidecars().get(name, [])
+                    if len(matches) > 1:
+                        return {"status": "ambiguous"}
+                    if matches:
+                        rec = matches[0]
+                        pid = rec.get("pid")
+                        if (type(pid) is not int or pid <= 1 or not rec.get("sessionId")
+                                or not self._genuine_session(rec)
+                                or not self._runs_in_seat(pid, seat)
+                                or not self._same_process(pid, rec)):
+                            return {"status": "wrong_session"}
+                        if probe(rec["messagingSocketPath"]) == "live":
+                            # Probe takes time. Require the same process, conversation,
+                            # endpoint, server, pane and composer on the other side of it.
+                            current = self._claude_record(pid)
+                            if (not current or not self._same_session(current, rec)
+                                    or current.get("name") != name
+                                    or current["messagingSocketPath"] != rec["messagingSocketPath"]
+                                    or self._scan_sidecars().get(name) != [current]
+                                    or not self._runs_in_seat(pid, seat) or not same_pane()
+                                    or drv.claude_composer(seat) != "ready"):
+                                return {"status": "changed"}
+                            if time.monotonic() < deadline:
+                                return {"status": "verified", "pid": pid, "session_id": rec["sessionId"]}
+            except com8_seat.SeatError:
+                return {"status": "unmeasured"}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"status": "timeout"}
+            time.sleep(min(.25, remaining))
+
+    @staticmethod
+    def _named_command(cmd, name, name_arg):
+        if name_arg in ("--name", "-- --name"):
+            return cmd + " " + name_arg + " " + shlex.quote(name)
+        return cmd
 
     def _do_spawn(self, name, cmd, cwd=None, adopt=False, boot_wait=25,
-                  cli=None, worktree=False):
+                  cli=None, worktree=False, name_arg=None):
         if not self._NAME_RE.match(name or "") or name in self._RESERVED:
             return {"ok": False, "err": "invalid name %r" % name}
         if not cmd:
             return {"ok": False, "err": "spawn needs a command (--cli or a command)"}
+        with self.mu:
+            existing = self.identities.get(name) or {}
+            if name in self.spawning:
+                return {"ok": False, "err": "a launch is already in progress for this name"}
+            if (adopt or cli == "codex") and (existing.get("seat") or existing.get("session")):
+                return {"ok": False, "err": "name already bound to an execution; choose another"}
+            self.spawning.add(name)
+        try:
+            if (adopt or cli == "codex") and self._scan_sidecars().get(name):
+                return {"ok": False, "err": "a session already advertises this name; choose another"}
+            if adopt:
+                cmd = self._named_command(cmd, name, name_arg)
+            return self._launch_worker(name, cmd, cwd, adopt, boot_wait, cli, worktree)
+        finally:
+            with self.mu:
+                self.spawning.discard(name)
+
+    def _launch_worker(self, name, cmd, cwd, adopt, boot_wait, cli, worktree):
         r = self._do_claim(name, cwd=cwd, worktree=worktree, short_ok=False)
         if not r.get("ok"):
             return {"ok": False, "err": "claim %s: %s" % (name, r.get("err"))}
@@ -1689,34 +1766,27 @@ class Com8:
         if not sp.get("ok"):
             return {"ok": False, "err": "seat spawn: %s" % sp.get("err")}
         seat = sp["seat"]
-        self._do_seat_bind(seat, name)
-        adopted = False
-        if adopt:
-            drv = self._seat_drv()
-            t0 = time.time()
-            # let the agent boot to a ready prompt
-            while time.time() - t0 < boot_wait:
-                if drv.state(seat) in ("idle", "approval"):
-                    break
-                time.sleep(0.5)
-            try:
-                drv.send(seat, "/rename %s" % name)
-            except com8_seat.SeatError as e:
-                self.log("adopt send failed:", e)
-            for _ in range(16):
-                if name in self._scan_sidecars():
-                    adopted = True
-                    break
-                time.sleep(0.5)
+        bound = self._do_seat_bind(seat, name)
+        if not bound.get("ok"):
+            return dict(sp, ok=False, err="seat started but could not bind the name", adopted=False)
+        adoption = self._verify_claude_seat(name, sp, boot_wait) if adopt else None
+        adopted = bool(adoption and adoption["status"] == "verified")
         with self.mu:
-            if name in self.identities:
-                self.identities[name]["supervision"] = {
-                    "cmd": cmd, "cli": cli, "cwd": work_cwd,
-                    "spawned_at": time.time()}
+            ent = self.identities.get(name)
+            if not ent or ent.get("seat") != seat:
+                return dict(sp, ok=False, err="seat binding changed during launch", adopted=False)
+            ent["supervision"] = {"cmd": cmd, "cli": cli, "cwd": work_cwd,
+                                  "spawned_at": time.time(), "pane_pid": sp.get("pane_pid"),
+                                  "tmux_server": sp.get("tmux_server")}
+            if adopt:
+                ent["supervision"]["adoption"] = adoption
         self._persist_identities()
         self.log("spawned", name, "in seat", seat, "adopted" if adopted else "")
-        return {"ok": True, "name": name, "seat": seat, "adopted": adopted,
-                "tmux_server": sp.get("tmux_server")}
+        result = {"ok": True, "name": name, "seat": seat, "adopted": adopted,
+                  "tmux_server": sp.get("tmux_server")}
+        if adoption:
+            result["adoption"] = adoption
+        return result
 
     def _do_restart(self, name):
         """Bring a spawned agent back using the supervision record. com8 is not
@@ -1775,26 +1845,65 @@ class Com8:
         return {"ok": True, "name": name, "seat": sp["seat"],
                 "previous": old, "previous_killed": killed, "cmd": sup["cmd"]}
 
-    def _do_fan(self, n, cmd, prefix, cwd=None, adopt=False):
+    def _do_fan(self, n, cmd, prefix, cwd=None, adopt=False, name_arg=None, cli=None):
         if n < 1 or n > 32:
             return {"ok": False, "err": "fan count must be 1..32"}
         out = []
         for i in range(1, n + 1):
             nm = "%s-%d" % (prefix, i)
-            out.append(self._do_spawn(nm, cmd, cwd=cwd, adopt=adopt))
-        names = [r["name"] for r in out if r.get("ok")]
+            out.append(self._do_spawn(nm, cmd, cwd=cwd, adopt=adopt, name_arg=name_arg, cli=cli))
+        names = [r["name"] for r in out if r.get("ok") and (not adopt or r.get("adopted"))]
         return {"ok": bool(names), "spawned": out, "group": names}
 
-    def _do_consult(self, name, cmd, text, timeout, adopt=False):
+    def _do_consult(self, name, cmd, text, timeout, adopt=False, name_arg=None, cli=None, builtin=False):
         # spawn-or-reuse a private consultant, then ask it one question.
         with self.mu:
             exists = (name in self.identities
                       and self.identities[name].get("kind") == "local")
         reused = exists
         if not exists:
-            r = self._do_spawn(name, cmd, adopt=adopt)
+            r = self._do_spawn(name, cmd, adopt=adopt, name_arg=name_arg, cli=cli)
             if not r.get("ok"):
                 return r
+            if builtin:
+                with self.mu:
+                    ent = self.identities.get(name) or {}
+                    if ent.get("seat") == r.get("seat") and ent.get("supervision"):
+                        ent["supervision"]["builtin"] = True
+                self._persist_identities()
+            if adopt and not r.get("adopted"):
+                return dict(r, ok=False, err="Claude adoption unconfirmed; question not sent")
+        elif adopt or cli == "codex":
+            with self.mu:
+                ent = self.identities.get(name) or {}
+                sp = dict(ent.get("supervision") or {}, seat=ent.get("seat"))
+            if (not sp.get("seat") or not sp.get("cmd") or sp.get("cli") != cli
+                    or (not cmd and not (builtin and sp.get("builtin")))
+                    or (cmd and sp.get("cmd") != self._named_command(cmd, name, name_arg))):
+                return {"ok": False, "err": "consultant launch does not match; question not sent"}
+            original = sp.get("adoption") or {}
+            if adopt:
+                # A trust/login screen may have cleared since the first call.
+                # Recheck the original pane, never switch a verified conversation.
+                verified = self._verify_claude_seat(name, sp, 3)
+                if (verified["status"] != "verified"
+                        or (original.get("status") == "verified" and original != verified)
+                        or original.get("status") not in ("verified", "blocked", "timeout")):
+                    return {"ok": False, "err": "cannot verify the original Claude consultant; question not sent"}
+                if verified != original:
+                    with self.mu:
+                        current = self.identities.get(name) or {}
+                        sup = current.get("supervision") or {}
+                        if current.get("seat") != sp["seat"] or sup.get("adoption") != original:
+                            return {"ok": False, "err": "consultant changed; question not sent"}
+                        sup["adoption"] = verified
+                    self._persist_identities()
+            else:
+                drv = self._seat_drv()
+                if (not sp.get("pane_pid") or drv.server() != sp.get("tmux_server")
+                        or drv._field(sp["seat"], "#{pane_pid}") != str(sp["pane_pid"])
+                        or self._scan_sidecars().get(name)):
+                    return {"ok": False, "err": "cannot verify the original Codex seat; question not sent"}
         if not text:
             return {"ok": True, "name": name, "reused": reused, "spawned": not reused}
         ans = self._do_ask(name, text, "consultant", float(timeout))
@@ -4422,8 +4531,14 @@ class Com8:
             return self._do_notify(req.get("reason", ""), req.get("from") or "")
         if op == "seat":
             return self._do_seat(req.get("sub", ""), req)
+        # Older daemons reject the verified operations instead of typing into
+        # a prompt. Older clients can still request observation via adopt.
+        if op in ("spawn-verified", "fan-verified", "consult-verified"):
+            op = op.split("-", 1)[0]
+            req = dict(req, adopt=True)
         if op == "spawn":
             return self._do_spawn(req.get("name", ""), req.get("cmd", ""),
+                                  name_arg=req.get("name_arg"),
                                   cwd=req.get("cwd"),
                                   adopt=bool(req.get("adopt")),
                                   cli=req.get("cli"),
@@ -4433,12 +4548,12 @@ class Com8:
         if op == "fan":
             return self._do_fan(int(req.get("n") or 1), req.get("cmd", ""),
                                 req.get("prefix") or "worker", cwd=req.get("cwd"),
-                                adopt=bool(req.get("adopt")))
+                                cli=req.get("cli"), name_arg=req.get("name_arg"), adopt=bool(req.get("adopt")))
         if op == "consult":
             return self._do_consult(req.get("name", ""), req.get("cmd", ""),
                                     req.get("text", ""),
-                                    float(req.get("timeout") or 120),
-                                    adopt=bool(req.get("adopt")))
+                                    float(req.get("timeout") or 120), builtin=bool(req.get("builtin")),
+                                    cli=req.get("cli"), name_arg=req.get("name_arg"), adopt=bool(req.get("adopt")))
         if op == "link-check":
             return self._do_link_check(req.get("device", ""))
         if op == "link":
@@ -7412,8 +7527,8 @@ def cli_call(argv):
         print("notified" if r.get("ok") else _err_text(r))
         return 0 if r.get("ok") else 1
     if op in ("spawn", "fan", "consult"):
-        # --cli claude|codex|<command>, or a raw command after --. adopt (via
-        # /rename) defaults on for claude (a cc-socks peer), off otherwise.
+        # Only the Claude selector requests native session verification.
+        # A raw command owns its startup, regardless of its executable name.
         cli = None
         cmd = None
         cwd = prefix = None
@@ -7449,6 +7564,8 @@ def cli_call(argv):
             rest.append(a); i += 1
         # Resolve the launch command + adopt default from --cli.
         adopt = False
+        name_arg = None
+        missing_provider = None
         if model_connection is not None:
             if cmd is not None or cli not in ("claude", "codex"):
                 sys.stderr.write("--model-connection requires --cli claude|codex and cannot accompany a raw command\n")
@@ -7457,42 +7574,69 @@ def cli_call(argv):
                 import model_connections
                 cmd = model_connections.spawn_command(model_connection, cli)
                 adopt = cli == "claude"
+                if adopt:
+                    name_arg = "-- --name"
             except (model_connections.ConnectionError, OSError, ValueError, KeyError, TypeError):
                 sys.stderr.write("model connection unavailable or invalid; check com8 model list and client setup before spawning\n")
                 return 1
-        elif cmd is None and cli:
-            if cli == "claude":
-                cmd = os.environ.get("COM8_CLAUDE_CMD", "claude"); adopt = True
+        elif cmd is None and cli in ("claude", "codex"):
+            # tmux and the daemon may predate the caller's PATH. Pin only
+            # built-in selectors; command overrides are shell programs.
+            import shutil
+            adopt = cli == "claude"
+            override = os.environ.get("COM8_%s_CMD" % cli.upper())
+            if override is not None:
+                cmd = override
+            else:
+                if adopt:
+                    name_arg = "--name"
+                executable = shutil.which(cli)
+                if executable:
+                    cmd = shlex.quote(os.path.abspath(executable))
+                else:
+                    missing_provider = ("%s executable not found on caller PATH. "
+                                        "Install it or set COM8_%s_CMD." % (cli, cli.upper()))
+                    if op != "consult":
+                        if want_json:
+                            print(json.dumps({"ok": False, "err": missing_provider}))
+                        else:
+                            sys.stderr.write(missing_provider + "\n")
+                        return 1
+                    # Allow an existing built-in consultant, never a command
+                    # override or a named model connection.
+                    cmd = ""
+            if adopt and not missing_provider:
                 # A com8-spawned worker must be able to RECEIVE com8 mail as
                 # turns without a human clicking through a held-message dialog —
                 # scoped to this agent's process, never the user's settings.
-                if "crossSessionInbound" not in cmd:
+                if override is None or "crossSessionInbound" not in cmd:
                     cmd += " --settings '" + json.dumps(
                         {"crossSessionInbound": "accept"}) + "'"
-            elif cli == "codex":
-                cmd = os.environ.get("COM8_CODEX_CMD", "codex"); adopt = False
-            else:
-                cmd = cli  # a raw command name
-        if not cmd:
+        elif cmd is None and cli:
+            cmd = cli  # a raw command name
+        if not cmd and not missing_provider:
             sys.stderr.write("provide --cli claude|codex|<cmd> or `-- <command>`\n")
             return 1
+        # Older daemons must reject adoption instead of typing /rename into
+        # an unverified pane that could still be showing a trust dialog.
+        request_op = op + "-verified" if adopt else op
         if op == "spawn":
             if not rest:
                 sys.stderr.write("usage: communicate com8 spawn <name> --cli claude|codex "
                                  "[--model-connection NAME] [--cwd DIR] [--worktree] [--json]\n")
                 return 1
-            req = {"op": "spawn", "name": rest[0], "cmd": cmd, "cwd": cwd,
-                   "adopt": adopt, "cli": cli, "worktree": worktree}
+            req = {"op": request_op, "name": rest[0], "cmd": cmd, "cwd": cwd,
+                   "adopt": adopt, "cli": cli, "worktree": worktree, "name_arg": name_arg}
             r = _call(req, timeout=60)
             print(json.dumps(r) if want_json
                   else (("%s -> %s" % (r.get("name"), r.get("seat")))
                         if r.get("ok") else _err_text(r)))
             return 0 if r.get("ok") else 1
         if op == "fan":
-            req = {"op": "fan", "n": n, "cmd": cmd,
+            req = {"op": request_op, "n": n, "cmd": cmd, "cli": cli,
                    "prefix": prefix or (rest[0] if rest else "worker"),
-                   "cwd": cwd, "adopt": adopt}
-            r = _call(req, timeout=120)
+                   "cwd": cwd, "adopt": adopt, "name_arg": name_arg}
+            r = _call(req, timeout=max(120, 30 * min(n, 32) + 15) if adopt else 120)
             print(json.dumps(r.get("group", [])) if not want_json else json.dumps(r))
             return 0 if r.get("ok") else 1
         if op == "consult":
@@ -7501,9 +7645,13 @@ def cli_call(argv):
                                  "--cli claude|codex [--timeout SEC] [--json]\n")
                 return 1
             nm = "consult-" + (cli or "peer")
-            req = {"op": "consult", "name": nm, "cmd": cmd,
-                   "text": " ".join(rest), "timeout": timeout, "adopt": adopt}
+            req = {"op": request_op, "name": nm, "cmd": cmd, "cli": cli,
+                   "text": " ".join(rest), "timeout": timeout, "adopt": adopt, "name_arg": name_arg,
+                   "builtin": model_connection is None and cli in ("claude", "codex")
+                              and "COM8_%s_CMD" % cli.upper() not in os.environ and "--" not in args}
             r = _call(req, timeout=timeout + 30)
+            if missing_provider and r.get("err") == "spawn needs a command (--cli or a command)":
+                r["err"] = missing_provider
             print(json.dumps(r) if want_json
                   else (_framed(r.get("reply", "")) if r.get("ok") else _err_text(r)))
             return 0 if r.get("ok") else 1
