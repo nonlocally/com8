@@ -204,7 +204,9 @@ class Adoption(unittest.TestCase):
         self.assertFalse(app._resolve_ask_natural("consultant", "other mail", "reader"))
         self.assertFalse(app._fill_ask("corr", "wrong", "someoneelse"))
         self.assertFalse(slot["ev"].is_set())
-        self.assertTrue(app._fill_ask("corr", "answer", "reader"))
+        app.device = "home"
+        self.assertFalse(app._fill_ask("corr", "answer", "reader", token="other@home~corr"))
+        self.assertTrue(app._fill_ask("corr", "answer", "reader", token="consultant@home~corr"))
         self.assertEqual(app._drop_ask("corr")["reply"], "answer")
 
     def test_changed_consult_route_is_refused_before_storage(self):
