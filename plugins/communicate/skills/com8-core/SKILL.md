@@ -90,6 +90,11 @@ pulls its mail.
    `com8 spawn NAME --recheck --json`. A recheck never launches a client.
    Check for held mail before resending. A restarted Claude worker also
    needs this check before the daemon will push mail to it.
+   A question marked `consult_state: "quarantined"` in `com8 inbox NAME`
+   was held back from a replacement. Its `consult_archive` identifies the
+   saved record under that mailbox's local `quarantine/` directory. Confirm
+   the intended session before asking again. Claude and Codex consultations
+   require the full reply token and the expected sender name.
    Resolve only actions already authorized; do not substitute another session
    or automatically enable keyboard relay. Codex spawning does not bind
    its durable name to a queue. Establish the exact thread belonging to the

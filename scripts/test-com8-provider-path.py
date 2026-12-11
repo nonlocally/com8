@@ -37,6 +37,8 @@ class ProviderPathTests(unittest.TestCase):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = com8.cli_call([args[0], "--json", *args[1:]])
         self.assertFalse(err.getvalue(), err.getvalue())
+        if send.called:
+            send.assert_called_once()
         return rc, json.loads(out.getvalue()), send.call_args.args[0] if send.called else None
 
     def test_selectors_resolve_absolute_executable_and_quote_it(self):
@@ -50,7 +52,8 @@ class ProviderPathTests(unittest.TestCase):
                     argv = shlex.split(req["cmd"])
                     self.assertEqual(argv[0], str(exe))
                     self.assertEqual(req["adopt"], cli == "claude")
-                    self.assertEqual(req["op"], op + "-verified" if cli == "claude" else op)
+                    expected = op + "-verified" if cli == "claude" else ("consult-codex" if op == "consult" else op)
+                    self.assertEqual(req["op"], expected)
                     self.assertEqual(req["name_arg"], "--name" if cli == "claude" else None)
                     if cli == "claude":
                         self.assertEqual(argv[1], "--settings")
@@ -74,12 +77,19 @@ class ProviderPathTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(req["cmd"], "")
             self.assertEqual(req["name"], "consult-" + cli)
-            self.assertEqual(req["op"], "consult-verified" if cli == "claude" else "consult")
+            self.assertEqual(req["op"], "consult-verified" if cli == "claude" else "consult-codex")
             self.assertEqual(req["adopt"], cli == "claude")
             rc, out, _ = self.call("consult", "question", "--cli", cli,
                                    response={"ok": False, "err": "spawn needs a command (--cli or a command)"})
             self.assertEqual(rc, 1)
             self.assertIn(cli + " executable not found", out["err"])
+
+    def test_old_daemon_cannot_fall_back_to_uncorrelated_codex_consult(self):
+        rc, out, req = self.call("consult", "question", "--cli", "codex",
+                                 response={"ok": False, "err": "unknown op: 'consult-codex'"})
+        self.assertEqual(rc, 1)
+        self.assertIn("upgrade", out["err"])
+        self.assertEqual(req["op"], "consult-codex")
 
     def test_raw_consult_cannot_select_a_provider_namespace(self):
         for cli in ("claude", "codex"):
@@ -104,7 +114,8 @@ class ProviderPathTests(unittest.TestCase):
                 with patch.object(model_connections, "spawn_command", return_value="model-launcher"):
                     _, _, req = self.call(op, "worker", "--cli", cli, "--model-connection", "example")
                 self.assertEqual(req["cmd"], "model-launcher")
-                self.assertEqual(req["op"], op + "-verified" if cli == "claude" else op)
+                expected = op + "-verified" if cli == "claude" else ("consult-codex" if op == "consult" else op)
+                self.assertEqual(req["op"], expected)
                 self.assertEqual(req["name_arg"], "-- --name" if cli == "claude" else None)
 
     def test_real_tmux_uses_callers_executable(self):

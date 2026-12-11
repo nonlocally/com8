@@ -309,6 +309,8 @@ successful check lets the daemon drain held mail. A Claude worker started
 by an explicit `restart` also needs a recheck. Restart binds a live replacement
 and records its server and pane process together. It retires the previous pane
 only when idle, still owned and on the same server as the replacement.
+A saved record without a pane PID or complete server identity leaves the
+old pane running. The CLI refuses a daemon without guarded restart support.
 If the bind fails, inspect the returned pane before retrying. An unbound
 replacement may still be running.
 
@@ -327,11 +329,19 @@ composer and is separate from launch verification.
 
 A Claude `fan` group includes only verified members. A later `consult`
 can recheck a blocked consultant and refuses a different command, model
-connection or previously verified conversation. A verified Claude
-consultation requires the reply token and the expected sender name.
-Sender names are self-reported. A queued question stays pinned to its
-original route. If that route disappears, the question and subsequent
-mail remain in the ordered inbox for inspection.
+connection or previously verified conversation. Claude and Codex consultations
+require a nonempty answer with the full reply token and expected sender name.
+Names are self-reported. A Codex seat still needs a delivery path. The CLI
+refuses a daemon without support for correlated Codex consultations.
+
+A queued native Claude question stays pinned to its original route. While
+the managed session is unavailable or blocked, mail waits. When a verified
+replacement takes over, COM8 archives the stale question and continues
+with later mail. A replacement relay or a pull after reclaim can also
+quarantine a native question. Look for `consult_state: "quarantined"` and
+the original message ID in `com8 inbox NAME`. The complete record stays
+on that device under `$COM8_STATE/mail/NAME/quarantine/` in the file named
+by `consult_archive`. The archive does not count as a delivered answer.
 
 ## Terminal server coordinates
 

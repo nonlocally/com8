@@ -1374,10 +1374,55 @@ class Com8:
                 return ent["sock"]
         return self.path("drop.sock")
 
+    def _quarantine_consult(self, name, index, original, entry, *, advance=True):
+        """Retain an unroutable question privately and leave its ID in the inbox.
+
+        Caller owns the per-name delivery lock. Re-read under mail_mu to keep
+        concurrent appends. Publish the archive before the marker and the
+        marker before moving the cursor. Pulls advance only on acknowledgement.
+        """
+        import hashlib
+        import tempfile
+
+        def replace(path, text):
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(text)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp, path)
+                parent = os.open(os.path.dirname(path), os.O_RDONLY)
+                try:
+                    os.fsync(parent)
+                finally:
+                    os.close(parent)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+
+        with self.mail_mu:
+            lines = self._inbox_lines(name)
+            if index >= len(lines) or lines[index] != original:
+                return False
+            if entry.get("consult_state") != "quarantined":
+                archive = os.path.join(self.mail_dir(name), "quarantine")
+                os.makedirs(archive, mode=0o700, exist_ok=True)
+                filename = hashlib.sha256(original.encode("utf-8")).hexdigest() + ".json"
+                replace(os.path.join(archive, filename), original)
+                entry = dict(entry, consult_state="quarantined", consult_archive=filename,
+                             text="[consultation quarantined: original route changed]")
+                lines[index] = json.dumps(entry) + "\n"
+                replace(self.inbox_path(name), "".join(lines))
+            if advance and self._read_cursor(name) < index + 1:
+                self._write_cursor(name, index + 1)
+        self.log("quarantined consultation for", name, "at inbox line", index + 1)
+        return entry
+
     def _deliver_pending(self, name, sess=None):
         """Drain undelivered inbox lines into the live session, in order, as
         protocol turns (an inbound message wakes an idle session). The cursor
-        advances only after a successful socket write — at-least-once. One
+        advances after a successful socket write or a durable quarantine. One
         drain per name at a time (tick, socket arrival, link receive, and
         control send may all race here), and the cursor only moves forward."""
         with self.mail_mu:
@@ -1421,14 +1466,12 @@ class Com8:
                 # a live local seat, deliver by typing.
                 self._deliver_via_seat(name, ent, lines, cur, notice)
                 return
+            delivered = 0
             for i in range(cur, len(lines)):
                 try:
                     obj = json.loads(lines[i])
                 except Exception:
                     obj = {"text": lines[i].strip()}
-                frm = obj.get("from") or self._reply_addr(obj.get("from_name") or "")
-                if obj.get("consult_route") and obj["consult_route"] != (adoption or {}).get("route_id"):
-                    return
                 if adoption is not None:
                     # Check each write, including later messages of a long drain.
                     pid = adoption["pid"]
@@ -1445,6 +1488,16 @@ class Com8:
                     if (current is not ent or name in self.spawning or current.get("seat") != sup["seat"]
                             or (current.get("supervision") or {}).get("adoption") != adoption):
                         return
+                if obj.get("consult_route") and (obj.get("consult_state") == "quarantined"
+                        or obj["consult_route"] != (adoption or {}).get("route_id")):
+                    try:
+                        if not self._quarantine_consult(name, i, lines[i], obj):
+                            return
+                    except OSError as exc:
+                        self.log("quarantine failed for", name, "(hold):", exc)
+                        return
+                    continue
+                frm = obj.get("from") or self._reply_addr(obj.get("from_name") or "")
                 to_sock = sess.get("messagingSocketPath")
                 try:
                     cc_peer.deliver(to_sock, obj.get("text") or "", frm,
@@ -1455,8 +1508,9 @@ class Com8:
                     self._plant(name)
                     return
                 self._count_delivered(name, i + 1, notice)
+                delivered += 1
                 notice = None
-            self.log("drained", len(lines) - cur, "message(s) to live", name)
+            self.log("drained", delivered, "message(s) to live", name)
         finally:
             lk.release()
 
@@ -1570,7 +1624,7 @@ class Com8:
         slot = self._register_ask(corr, asker, to.split("@", 1)[0], t0 + timeout, explicit=strict)
         try:
             r = self._do_send(to, wrapped, asker, consult_route=consult_route,
-                              strict_slot=slot if strict else None)
+                              strict_slot=slot if strict else None, is_question=True)
             if not r.get("ok"):
                 return {"ok": False, "err": "send failed: %s" % r.get("err"), "corr": corr}
             slot["ev"].wait(max(0, slot["deadline"] - time.monotonic()))
@@ -2056,6 +2110,8 @@ class Com8:
             sup = (self.identities.get(name) or {}).get("supervision") or {}
             if not adopt and (cli == "claude" or "adoption" in sup or sup.get("cli") == "claude"):
                 return {"ok": False, "err": "Claude consultant requires verified launch; question not sent"}
+            if sup.get("cli") == "codex" and cli != "codex":
+                return {"ok": False, "err": "Codex consultant requires matching launch; question not sent"}
         reused = exists
         consult_route = None
         if not exists:
@@ -2091,14 +2147,12 @@ class Com8:
                     return dict(checked, err=checked["err"] + "; question not sent")
                 consult_route = checked["adoption"]["route_id"]
             else:
-                drv = self._seat_drv()
-                if (not sp.get("pane_pid") or drv.server() != sp.get("tmux_server")
-                        or drv._field(sp["seat"], "#{pane_pid}") != str(sp["pane_pid"])
-                        or self._scan_sidecars().get(name)):
+                if not self._same_spawn_pane(sp) or self._scan_sidecars().get(name):
                     return {"ok": False, "err": "cannot verify the original Codex seat; question not sent"}
         if not text:
             return {"ok": True, "name": name, "reused": reused, "spawned": not reused}
-        ans = self._do_ask(name, text, "consultant", float(timeout), consult_route=consult_route)
+        ans = self._do_ask(name, text, "consultant", float(timeout), consult_route=consult_route,
+                           strict=cli == "codex")
         ans["name"] = name
         ans["reused"] = reused
         return ans
@@ -2166,6 +2220,8 @@ class Com8:
             return "%s is boxed; its mail is pushed to its container" % name
         if ent.get("seat") and ent.get("seat_relay"):
             return "%s has a seat relay; its mail is typed into its seat" % name
+        if self._adoption_for(name) is not None:
+            return "%s has a managed native route; its mail waits for verification" % name
         if self._choose_session(self._scan_sidecars().get(name) or []):
             return "%s has a live session; its mail is pushed there" % name
         bound = self._bound_session(name)
@@ -2174,7 +2230,7 @@ class Com8:
                     % (name, bound.get("pid")))
         return None
 
-    def _pull_batch(self, lines, cur):
+    def _pull_batch(self, name, lines, cur):
         """One answer's worth of `lines` from `cur` on: the messages, and the
         number of the line after the last of them. Never empty when a line is
         unread, however long that line is."""
@@ -2191,6 +2247,12 @@ class Com8:
                 # As a push does: a line that is not a message is still handed
                 # over, as text, and not passed over in silence.
                 entry = {"text": line.strip()}
+            if entry.get("consult_route"):
+                # A pull after release/reclaim or a move cannot stand in for
+                # the original native recipient. Only its marker can be pulled.
+                entry = self._quarantine_consult(name, upto, line, entry, advance=False)
+                if not entry:
+                    raise OSError("inbox changed during quarantine")
             messages.append(entry)
             size += len(line)
             upto += 1
@@ -2396,7 +2458,11 @@ class Com8:
                                     pass
                         batch = None
                         if cur < len(lines) or earlier:
-                            messages, upto = self._pull_batch(lines, cur)
+                            try:
+                                messages, upto = self._pull_batch(name, lines, cur)
+                            except OSError as exc:
+                                self.log("quarantine failed for", name, "(hold):", exc)
+                                return answer({"ok": False, "name": name, "err": "cannot quarantine stale consultation"})
                             batch = {"ok": True, "name": name, "messages": messages,
                                      "more": len(lines) - upto}
                             if earlier:
@@ -2463,7 +2529,8 @@ class Com8:
             after_msg_id = cur[-1]["msg_id"] if cur else None
         deadline = time.time() + timeout
         while True:
-            new = self._inbox_entries(name, tail=1000, after_msg_id=after_msg_id)
+            new = [m for m in self._inbox_entries(name, tail=1000, after_msg_id=after_msg_id)
+                   if not m.get("consult_route")]
             if new:
                 return {"ok": True, "name": name, "messages": new}
             remaining = deadline - time.time()
@@ -2714,7 +2781,7 @@ class Com8:
         self.log("notify:", reason)
         return {"ok": True}
 
-    def _do_send(self, to, text, from_name, msg_id=None, consult_route=None, strict_slot=None):
+    def _do_send(self, to, text, from_name, msg_id=None, consult_route=None, strict_slot=None, is_question=False):
         # A `from` is a RETURN ADDRESS: the recipient is shown a name and
         # will reply to that NAME. send used to validate `to` and ignore
         # `from` entirely, so it would happily accept an address send itself
@@ -2817,7 +2884,9 @@ class Com8:
             if dup:
                 return {"ok": True, "routed": "dup",
                         "from_unclaimed": unclaimed}
-            self._resolve_ask_natural(name, text, from_name)
+            # A local question is never an answer to the recipient's own ask.
+            if not is_question and not consult_route:
+                self._resolve_ask_natural(name, text, from_name)
             try:
                 self._deliver_pending(name)
             except Exception as e:
@@ -2827,7 +2896,18 @@ class Com8:
                 # "live" is mail pushed to a session. Mail a waiting pull has
                 # taken by now is reported as mail nobody has pulled yet is:
                 # "inbox", whichever of the two came first.
-                routed = ("live" if cur >= len(self._inbox_lines(name))
+                lines = self._inbox_lines(name)
+                if consult_route:
+                    for line in reversed(lines):
+                        try:
+                            stored = json.loads(line)
+                        except (TypeError, ValueError):
+                            continue
+                        if isinstance(stored, dict) and stored.get("msg_id") == mid:
+                            if stored.get("consult_state") == "quarantined":
+                                return {"ok": False, "err": "consultation quarantined after route change"}
+                            break
+                routed = ("live" if cur >= len(lines)
                           and self._pull_cursor.get(name) != cur else "inbox")
             return {"ok": True, "routed": routed,
                     "from_unclaimed": unclaimed}
@@ -4291,7 +4371,7 @@ class Com8:
         """The mail↔seat last mile: type held mail into the identity's bound
         seat. Only an IDLE pane is typed into — a busy agent is never poked
         mid-stream; mail holds for the next tick. The cursor advances only
-        after a confirmed submit (at-least-once, same as the socket path);
+        after a confirmed submit or a quarantine (as on the socket path);
         `notice` is the push's, see `_count_delivered`. Caller holds the
         per-name deliver lock."""
         with self.mu:
@@ -4315,8 +4395,6 @@ class Com8:
                 obj = json.loads(lines[i])
             except Exception:
                 obj = {"text": lines[i].strip()}
-            if obj.get("consult_route"):
-                return  # A verified consultant's question is never a keyboard prompt.
             try:
                 # A previous submit can change the foreground process or open
                 # an approval prompt. Recheck the pane and binding after the
@@ -4325,6 +4403,10 @@ class Com8:
                 if (not drv.is_agent_seat(seat) or drv.state(seat) != "idle"
                         or not self._same_spawn_pane(guard) or not still_bound()):
                     return
+                if obj.get("consult_route"):
+                    if not self._quarantine_consult(name, i, lines[i], obj):
+                        return
+                    continue  # A native question is never a keyboard prompt.
                 if not (obj.get("text") or "").strip():
                     self._count_delivered(name, i + 1, notice)
                     notice = None
@@ -4767,13 +4849,15 @@ class Com8:
                                   adopt=bool(req.get("adopt")),
                                   cli=req.get("cli"),
                                   worktree=bool(req.get("worktree")))
-        if op == "restart":
+        if op in ("restart", "restart-guarded"):
             return self._do_restart(req.get("name", ""))
         if op == "fan":
             return self._do_fan(int(req.get("n") or 1), req.get("cmd", ""),
                                 req.get("prefix") or "worker", cwd=req.get("cwd"),
                                 cli=req.get("cli"), name_arg=req.get("name_arg"), adopt=bool(req.get("adopt")))
-        if op == "consult":
+        if op in ("consult", "consult-codex"):
+            if op == "consult-codex" and req.get("cli") != "codex":
+                return {"ok": False, "err": "expected a Codex consultant"}
             return self._do_consult(req.get("name", ""), req.get("cmd", ""),
                                     req.get("text", ""),
                                     float(req.get("timeout") or 120), builtin=bool(req.get("builtin")),
@@ -7867,6 +7951,8 @@ def cli_call(argv):
         # Older daemons must reject adoption instead of typing /rename into
         # an unverified pane that could still be showing a trust dialog.
         request_op = op + "-verified" if adopt else op
+        if op == "consult" and cli == "codex":
+            request_op = "consult-codex"  # An old daemon must not fall back to plain mail.
         if op == "spawn":
             if not rest:
                 sys.stderr.write("usage: communicate com8 spawn <name> --cli claude|codex "
@@ -7900,6 +7986,8 @@ def cli_call(argv):
                    "builtin": model_connection is None and cli in ("claude", "codex")
                               and "COM8_%s_CMD" % cli.upper() not in os.environ and "--" not in args}
             r = _call(req, timeout=timeout + 30)
+            if request_op == "consult-codex" and not r.get("ok") and "unknown op" in str(r.get("err")):
+                r["err"] = "running daemon lacks correlated Codex consultation; upgrade before retrying"
             if missing_provider and r.get("err") == "spawn needs a command (--cli or a command)":
                 r["err"] = missing_provider
             print(json.dumps(r) if want_json
@@ -7912,7 +8000,12 @@ def cli_call(argv):
         if not args:
             sys.stderr.write("usage: communicate com8 restart <name>\n")
             return 1
-        r = _call({"op": "restart", "name": args[0]}, timeout=60)
+        # A pre-upgrade daemon could still retire a recycled bare pane.
+        # Never retry its older operation, even when this one is unknown.
+        r = _call({"op": "restart-guarded", "name": args[0]}, timeout=60)
+        if not r.get("ok") and "unknown op" in str(r.get("err")):
+            sys.stderr.write("running daemon lacks guarded restart; upgrade the daemon before retrying\n")
+            return 1
         if r.get("ok"):
             print("restarted %s on %s" % (r["name"], r["seat"]))
             if r.get("previous") and not r.get("previous_killed"):
