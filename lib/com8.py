@@ -803,7 +803,7 @@ class Com8:
                         "home": e.get("home"),
                         "seat": e.get("seat"),
                         "seat_relay": e.get("seat_relay", False),
-                        "relay_pane": e.get("relay_pane"),
+                        **({"relay_pane": e["relay_pane"]} if e.get("relay_pane") else {}),
                         "boxed": e.get("boxed", False),
                         "aliases": e.get("aliases") or [],
                         "workspace": e.get("workspace"),
