@@ -230,18 +230,19 @@ class StrictAsk(unittest.TestCase):
         self.assertEqual(self.ask("bob@east")["reply"], "declared")
         self.assertEqual(self.ask("unknown@east", strict=False)["reply"], "substituted")
 
-    def test_reply_winning_lock_after_wait_timeout_still_resolves(self):
+    def test_reply_after_deadline_before_slot_removal_is_only_stored(self):
         app = self.app
         drop = app._drop_ask
 
         def reply_before_drop(corr):
             full = token(app.mail["bob"][0])
-            self.assertTrue(app._do_reply(full, "last instant", "bob")["resolved"])
+            self.assertFalse(app._do_reply(full, "last instant", "bob")["resolved"])
             return drop(corr)
 
         app._drop_ask = reply_before_drop
         result = app._do_ask("bob", "question", "alice", timeout=0, strict=True)
-        self.assertEqual(result["reply"], "last instant")
+        self.assertEqual(result["err"], "timeout")
+        self.assertEqual(app.mail["alice"][-1]["corr"], result["corr"])
 
     def test_timeout_and_send_failure_clear_slots_but_keep_late_mail(self):
         app = self.app

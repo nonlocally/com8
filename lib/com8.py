@@ -1493,7 +1493,8 @@ class Com8:
     def _finish_ask(slot, text, frm, mode, via):
         # Caller holds pending_mu through the check and publication. Neither
         # a concurrent reply nor a timeout can replace the first answer.
-        if not slot or slot["ev"].is_set():
+        if not slot or slot["ev"].is_set() or (
+                "deadline" in slot and time.monotonic() >= slot["deadline"]):
             return False
         slot.update(reply=text, reply_mode=mode, via=via)
         slot["from"] = frm
@@ -1554,18 +1555,20 @@ class Com8:
                               strict_slot=slot if strict else None)
             if not r.get("ok"):
                 return {"ok": False, "err": "send failed: %s" % r.get("err"), "corr": corr}
-            t0 = time.time()
+            with self.pending_mu:
+                t0 = time.monotonic()
+                slot["deadline"] = t0 + timeout
             slot["ev"].wait(timeout)
         finally:
             self._drop_ask(corr)
-        # A reply may have won pending_mu just after wait timed out. Once
-        # dropped, this slot has a final answer or can never receive one.
+        # The deadline applies even if dropping the slot is delayed. A reply
+        # that acquired the lock in time may still have finished during wait.
         if not slot["ev"].is_set():
             return {"ok": False, "err": "timeout", "corr": corr,
-                    "waited": round(time.time() - t0, 2)}
+                    "waited": round(time.monotonic() - t0, 2)}
         return {"ok": True, "reply": slot["reply"], "from": slot["from"],
                 "strict": strict, "reply_mode": slot["reply_mode"], "via": slot["via"],
-                "corr": corr, "latency": round(time.time() - t0, 2)}
+                "corr": corr, "latency": round(time.monotonic() - t0, 2)}
 
     def _do_reply(self, token, text, from_name):
         # token: <asker>@<device>~<corr> (full) or a bare <corr> for a local ask.
