@@ -146,7 +146,8 @@ Ordinary asks still accept plain mail as a best-effort answer to the oldest
 ordinary request. A successful JSON result includes `strict`, `reply_mode`
 (`explicit` or `natural`) and `via` (the incoming link, or `null` locally).
 An explicit reply to an ordinary ask can still come from another sender.
-Late replies remain in the inbox.
+Use a positive, finite timeout in seconds. The reply deadline includes time
+spent on delivery. Late replies remain in the inbox.
 
 An agent without a socket pulls: `com8 wait NAME --unread`
 hands over the mail the identity has not been given yet, or waits for the next

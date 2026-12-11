@@ -240,9 +240,35 @@ class StrictAsk(unittest.TestCase):
             return drop(corr)
 
         app._drop_ask = reply_before_drop
-        result = app._do_ask("bob", "question", "alice", timeout=0, strict=True)
+        result = self.ask()
         self.assertEqual(result["err"], "timeout")
         self.assertEqual(app.mail["alice"][-1]["corr"], result["corr"])
+
+    def test_slow_dispatch_does_not_extend_the_reply_deadline(self):
+        app = self.app
+        with patch.object(com8.time, "monotonic", return_value=100) as clock:
+            def answer(full):
+                clock.return_value = 101
+                self.assertFalse(app._do_reply(full, "too late", "bob")["resolved"])
+            self.on_question(answer)
+            result = self.ask()
+        self.assertEqual((result["err"], result["waited"]), ("timeout", 1))
+        self.assertEqual(app.mail["alice"][-1]["corr"], result["corr"])
+
+    def test_invalid_timeout_never_dispatches_or_falls_back_to_default(self):
+        for seconds in (0, -1, "NaN", "Inf", "oops", None, True, 1e20):
+            for op in ("ask", "ask-strict"):
+                result = self.app.op({"op": op, "to": "bob", "from": "alice",
+                                      "text": "no dispatch", "timeout": seconds})
+                self.assertEqual(result, {"ok": False, "err": "invalid ask timeout"})
+            out = io.StringIO()
+            with patch.object(com8, "_call") as request, contextlib.redirect_stdout(out):
+                code = com8.cli_call(["ask", "--strict", "bob", "--timeout", str(seconds),
+                                      "--json", "--", "no dispatch"])
+            request.assert_not_called()
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out.getvalue()), result)
+        self.assertFalse(self.app.mail)
 
     def test_timeout_and_send_failure_clear_slots_but_keep_late_mail(self):
         app = self.app

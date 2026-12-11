@@ -568,6 +568,17 @@ _FROM_NAME_RE = re.compile(r'<cross-session-message\b[^>]*\bfrom-name="([^"]*)"'
 
 # ---- the daemon ----------------------------------------------------------------
 
+def _ask_timeout(value):
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    # Reserve space for the client's socket grace period.
+    if not isinstance(value, bool) and 0 < seconds <= threading.TIMEOUT_MAX - 15:
+        return seconds
+    return None
+
+
 class Com8:
     def __init__(self):
         self.root = state_root()
@@ -1471,8 +1482,8 @@ class Com8:
                 " | or with the com8_reply tool: token = the token after \"com8 reply\","
                 " from = \"%s\", message = your answer]" % (text, token, replier, replier))
 
-    def _register_ask(self, corr, asker, target, explicit=False):
-        slot = {"ev": threading.Event(), "reply": None, "from": None,
+    def _register_ask(self, corr, asker, target, deadline, explicit=False):
+        slot = {"ev": threading.Event(), "reply": None, "from": None, "deadline": deadline,
                 "asker": asker, "target": target, "explicit": explicit}
         with self.pending_mu:
             self.pending[corr] = slot
@@ -1493,8 +1504,7 @@ class Com8:
     def _finish_ask(slot, text, frm, mode, via):
         # Caller holds pending_mu through the check and publication. Neither
         # a concurrent reply nor a timeout can replace the first answer.
-        if not slot or slot["ev"].is_set() or (
-                "deadline" in slot and time.monotonic() >= slot["deadline"]):
+        if not slot or slot["ev"].is_set() or time.monotonic() >= slot["deadline"]:
             return False
         slot.update(reply=text, reply_mode=mode, via=via)
         slot["from"] = frm
@@ -1531,6 +1541,9 @@ class Com8:
             return self._finish_ask(slot, text, frm, "natural", via)
 
     def _do_ask(self, to, text, from_name, timeout, consult_route=None, strict=False):
+        timeout = _ask_timeout(timeout)
+        if timeout is None:
+            return {"ok": False, "err": "invalid ask timeout"}
         if not text:
             return {"ok": False, "err": "empty message"}
         asker = from_name or "asker"
@@ -1549,16 +1562,15 @@ class Com8:
         token = self._ask_token(asker, corr)
         wrapped = self._reply_hint(text, token, to.split("@", 1)[0])
         strict = strict or bool(consult_route)
-        slot = self._register_ask(corr, asker, to.split("@", 1)[0], explicit=strict)
+        # Count synchronous delivery against the same budget as waiting.
+        t0 = time.monotonic()
+        slot = self._register_ask(corr, asker, to.split("@", 1)[0], t0 + timeout, explicit=strict)
         try:
             r = self._do_send(to, wrapped, asker, consult_route=consult_route,
                               strict_slot=slot if strict else None)
             if not r.get("ok"):
                 return {"ok": False, "err": "send failed: %s" % r.get("err"), "corr": corr}
-            with self.pending_mu:
-                t0 = time.monotonic()
-                slot["deadline"] = t0 + timeout
-            slot["ev"].wait(timeout)
+            slot["ev"].wait(max(0, slot["deadline"] - time.monotonic()))
         finally:
             self._drop_ask(corr)
         # The deadline applies even if dropping the slot is delayed. A reply
@@ -4680,7 +4692,7 @@ class Com8:
         if op in ("ask", "ask-strict"):
             return self._do_ask(req.get("to", ""), req.get("text", ""),
                                 req.get("from") or "asker",
-                                float(req.get("timeout") or 240), strict=op == "ask-strict")
+                                req.get("timeout", 240), strict=op == "ask-strict")
         if op == "reply":
             return self._do_reply(req.get("token", ""), req.get("text", ""),
                                   req.get("from") or "")
@@ -7610,7 +7622,7 @@ def cli_call(argv):
             if a == "--from" and i + 1 < len(args):
                 frm = args[i + 1]; i += 2; continue
             if a == "--timeout" and i + 1 < len(args):
-                timeout = float(args[i + 1]); i += 2; continue
+                timeout = _ask_timeout(args[i + 1]); i += 2; continue
             if a == "--strict":
                 strict = True; i += 1; continue
             if a == "--json":
@@ -7623,8 +7635,11 @@ def cli_call(argv):
             return 1
         # The blocking ask holds the control connection; give the socket slack.
         # A separate op lets older daemons refuse strict asks before sending.
-        r = _call({"op": "ask-strict" if strict else "ask", "to": rest[0], "text": " ".join(rest[1:]),
-                   "from": frm, "timeout": timeout}, timeout=timeout + 15)
+        if timeout is None:
+            r = {"ok": False, "err": "invalid ask timeout"}
+        else:
+            r = _call({"op": "ask-strict" if strict else "ask", "to": rest[0], "text": " ".join(rest[1:]),
+                       "from": frm, "timeout": timeout}, timeout=timeout + 15)
         if want_json:
             print(json.dumps(r))
         elif r.get("ok"):
