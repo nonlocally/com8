@@ -153,8 +153,10 @@ device `desk`, call `com8_ask_strict` with these arguments.
 ```
 
 Check `ok`, `strict` and `correlated` are true, `reply_mode` is `explicit`,
-`target` is `reviewer@desk`, `from` is `reviewer` and `via` is null. For a
-remote task, pin the link in the target and require that link in `via`.
+`target` is `reviewer@desk`, `from` is `reviewer`, `local_device` is
+`desk` and `via` is null. For a remote task, pin the link in the target
+and require that link in `via`. For qualified targets the named command
+reads `local_device` from the daemon before delivery.
 A fleet reply can qualify the sender with the link name.
 
 The worker must send a nonempty answer

@@ -19,7 +19,7 @@ const { TOOLS } = await import(new URL("./serve.mjs", pathToFileURL(entry)));
 const strictTool = TOOLS.find((t) => t.name === "com8_ask_strict");
 const check = (target, from, via, changes = {}) => {
   const row = { ok: true, strict: true, correlated: true, reply_mode: "explicit",
-    target, from, via, corr: "request", reply: "answer", ...changes };
+    target, from, via, local_device: "Home", corr: "request", reply: "answer", ...changes };
   const out = JSON.stringify(row);
   assert.equal(strictTool.result(out, { target }), out);
 };
@@ -27,9 +27,13 @@ check("bob@Home", "bob", null);
 check("bob", "bob", "east");
 check("bob@east", "bob", "east");
 check("bob@lab", "bob@lab", "lab");
-for (const change of [{ via: "west" }, { from: "bob@west" }, { from: "alice" }, { target: "alice" },
+for (const change of [{ via: "west" }, { via: null }, { local_device: "east" }, { local_device: undefined },
+  { from: "bob@west" }, { from: "alice" }, { target: "alice" }, { corr: "bad id" },
   { strict: 1 }, { correlated: false }, { reply_mode: "natural" }, { via: undefined }, { corr: "" }, { reply: " " }]) {
   assert.throws(() => check("bob@east", "bob", "east", change), /No verified strict reply/);
+}
+for (const via of ["@@", "east/other", " upper "]) {
+  assert.throws(() => check("bob", "bob", via), /No verified strict reply/);
 }
 assert.equal(strictTool.argv({ target: "bob", from: "alice", message: "literal", strict: false })[1], "ask-strict");
 console.log("PASS: the named tool requires the strict CLI operation and rejects unverified route or reply fields");
@@ -127,11 +131,11 @@ try {
     const result = await tool(name, args);
     assert(!result.refused, result.text);
   };
-  for (const [name, options, message] of [
-    ["com8_ask_strict", {}, "--strict"],
-    ["com8_ask", { strict: true }, "--timeout"],
+  for (const [name, options, message, target] of [
+    ["com8_ask_strict", {}, "--strict", "bob@fixture"],
+    ["com8_ask", { strict: true }, "--timeout", "bob"],
   ]) {
-    const strict = tool(name, { target: "bob", from: "alice", message, timeout: 15, ...options });
+    const strict = tool(name, { target, from: "alice", message, timeout: 15, ...options });
     let request;
     for (let i = 0; i < 50 && !request; i++) {
       const mail = await tool("com8_inbox", { name: "bob" });
@@ -155,7 +159,8 @@ try {
     assert.equal(verified.reply_mode, "explicit");
     assert.equal(verified.strict, true);
     assert.equal(verified.correlated, true);
-    assert.equal(verified.target, "bob");
+    assert.equal(verified.target, target);
+    if (target.includes("@")) assert.equal(verified.local_device, "fixture");
     assert.equal(verified.via, null);
     assert(request.endsWith("~" + verified.corr));
     console.log("PASS: " + name + " ignores plain mail, partial tokens and the wrong declared sender");
