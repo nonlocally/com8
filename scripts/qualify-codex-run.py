@@ -164,7 +164,7 @@ def check_mailbox_reply(entry, sent, relay, hub, sender, worker, expected):
         require(type(record.get("correlation_version")) is int and record["correlation_version"] == 1,
                 "missing or invalid broker correlation version")
     require(sent.get("target") == worker and sent.get("id") and sent.get("conversation_id")
-            and sent.get("in_reply_to") is None and relay.get("target") == sender
+            and "in_reply_to" in sent and sent["in_reply_to"] is None and relay.get("target") == sender
             and relay.get("id") and relay["id"] != sent["id"]
             and relay.get("in_reply_to") == sent["id"]
             and relay.get("conversation_id") == sent["conversation_id"],
@@ -293,12 +293,9 @@ def qualify(cli, root, seconds, worker_reply=False, seat=None):
             elapsed("resume", begin)
             begin = time.monotonic()
             relay = bus("reply", sent["id"], "--from", worker, "--", answer["reply"])
-        while True:
-            inbox = bus("inbox", sender, "--json")
+        for inbox in poll_bus(bus, begin, "mailbox delivery timed out", "inbox", sender, "--json"):
             if inbox["messages"]:
                 break
-            require(time.monotonic() - begin < 60, "mailbox delivery timed out")
-            time.sleep(0.25)
         require(inbox["acked_seq"] == 0 and len(inbox["messages"]) == 1, "unexpected mailbox state")
         check_mailbox_reply(inbox["messages"][0], sent, relay, hub, sender, worker, expected)
         elapsed("mailbox" if worker_reply else "controller_relay", begin)
@@ -312,6 +309,18 @@ def qualify(cli, root, seconds, worker_reply=False, seat=None):
             raise Failure("fixture bus did not stop")
 
 
+def poll_bus(bus, begin, timeout_message, *args):
+    """A poll started within the window can still return too late."""
+    deadline = begin + 60
+    while time.monotonic() < deadline:
+        result = bus(*args)
+        if time.monotonic() >= deadline:
+            break
+        yield result
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+    raise Failure(timeout_message)
+
+
 def wait_for_queue(bus, sent, worker, begin):
     """Require each receipt, including interim states, to describe the original send."""
     # Only send reports the target. Both send and receipt must name the same
@@ -322,8 +331,7 @@ def wait_for_queue(bus, sent, worker, begin):
             and "in_reply_to" in sent and sent["in_reply_to"] is None
             and type(sent.get("correlation_version")) is int and sent["correlation_version"] == 1,
             "invalid outbound send receipt")
-    while True:
-        receipt = bus("receipt", sent["id"])
+    for receipt in poll_bus(bus, begin, "queue acceptance timed out", "receipt", sent["id"]):
         require(receipt.get("id") == sent["id"] and receipt.get("conversation_id") == sent["conversation_id"]
                 and "in_reply_to" in receipt and receipt["in_reply_to"] == sent["in_reply_to"]
                 and type(receipt.get("correlation_version")) is int
@@ -331,9 +339,7 @@ def wait_for_queue(bus, sent, worker, begin):
                 "queue receipt does not match the original send")
         if receipt.get("status") == "queued":
             return
-        require(receipt.get("status") in ("accepted", "leased") and time.monotonic() - begin < 60,
-                "delivery failed or timed out before queue acceptance")
-        time.sleep(0.25)
+        require(receipt.get("status") in ("accepted", "leased"), "delivery failed before queue acceptance")
 
 
 def main():

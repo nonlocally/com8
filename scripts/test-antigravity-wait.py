@@ -21,7 +21,8 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 support = runpy.run_path(str(ROOT / "scripts/qualify-installed.py"))
 require = support["require"]
-check_reply = runpy.run_path(str(ROOT / "scripts/qualify-codex-run.py"))["check_mailbox_reply"]
+evidence = runpy.run_path(str(ROOT / "scripts/qualify-codex-run.py"))
+check_reply = evidence["check_mailbox_reply"]
 
 
 def locked(path, hub, agent):
@@ -51,7 +52,7 @@ def until(check, reason, timeout=10):
 
 
 def call(client, tool, **args):
-    result = json.loads(client.call(tool, args))
+    result = evidence["evidence_json"](client.call(tool, args))
     require(result["ok"] is True, tool + " failed")
     return result
 

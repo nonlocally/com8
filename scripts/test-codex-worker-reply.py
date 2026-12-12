@@ -44,6 +44,23 @@ class QueueReceipt(unittest.TestCase):
                 self.wait(bus, self.sent)
                 self.assertEqual(bus.call_args_list, [call("receipt", self.sent["id"])] * len(states))
 
+    def test_late_success_is_not_evidence_of_timely_delivery(self):
+        for args in (("receipt", self.sent["id"]), ("inbox", "a_controller", "--json")):
+            with self.subTest(args=args), patch.object(time, "monotonic", return_value=59.9) as clock:
+                def delayed(*args):
+                    clock.return_value = 60.1
+                    return self.queued if args[0] == "receipt" else {"messages": [self.queued]}
+                with self.assertRaisesRegex(gate["Failure"], "timed out"):
+                    next(gate["poll_bus"](delayed, 0, "timed out", *args))
+
+    def test_no_poll_after_deadline(self):
+        bus = Mock(side_effect=[dict(self.root, status="leased"), self.queued])
+        with patch.object(time, "monotonic", return_value=59.85) as clock, \
+                patch.object(time, "sleep", side_effect=lambda _: setattr(clock, "return_value", 60.1)), \
+                self.assertRaisesRegex(gate["Failure"], "timed out"):
+            gate["wait_for_queue"](bus, self.sent, self.worker, 0)
+        bus.assert_called_once_with("receipt", self.sent["id"])
+
     def test_send_must_identify_an_accepted_root_message(self):
         for sent in self.invalid(self.sent, id=["", 123], conversation_id=[" ", True],
                                  target=["a_other"], status=["failed"]):
@@ -216,6 +233,9 @@ class WorkerReply(unittest.TestCase):
             with self.subTest(missing=key), self.assertRaises(gate["Failure"]):
                 verify()
             row[key] = old
+        del sent["in_reply_to"]
+        with self.subTest(missing="send receipt parent"), self.assertRaises(gate["Failure"]):
+            verify()
 
 
 if __name__ == "__main__":
