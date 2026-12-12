@@ -21,6 +21,9 @@ class Responses(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.respond(request)
+
+    def respond(self, request):
         calls = self.server.calls
         calls.append([request.get("model"), (request.get("reasoning") or {}).get("effort")])
         index = len(calls)
@@ -28,7 +31,7 @@ class Responses(BaseHTTPRequestHandler):
         response = dict(id=f"resp_{index}", object="response", model="fixture-response",
                         reasoning={"effort": "low"})
         item = dict(id=f"msg_{index}", type="message", role="assistant", phase="final_answer",
-                    content=[dict(type="output_text", text=f"synthetic-{index}")])
+                    content=[dict(type="output_text", text=self.answer(index))])
         events = [dict(type="response.created", response=dict(response, status="in_progress")),
                   dict(type="response.output_item.done", output_index=0, item=item),
                   dict(type="response.completed", response=dict(response, status="completed", output=[item]))]
@@ -38,6 +41,18 @@ class Responses(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def answer(self, index):
+        return f"synthetic-{index}"
+
+
+def offline_flags(port):
+    config = ['model_provider="offline"', 'model_providers.offline.name="Offline"',
+              f'model_providers.offline.base_url="http://127.0.0.1:{port}/v1"',
+              'model_providers.offline.wire_api="responses"',
+              'model_providers.offline.request_max_retries=0', 'model_providers.offline.stream_max_retries=0',
+              'analytics.enabled=false', 'check_for_update_on_startup=false']
+    return [part for setting in config for part in ("-c", setting)]
 
 
 def require(ok, message):
@@ -59,13 +74,8 @@ def replay(root, server, cli):
     codex = ["/usr/bin/sandbox-exec", "-p", policy, str(Path(shutil.which("codex")).absolute())]
     version = subprocess.check_output([*codex, "--version"], env=env, cwd=project, text=True,
                                       stderr=subprocess.DEVNULL, timeout=15).strip()
-    config = ['model_provider="offline"', 'model_providers.offline.name="Offline"',
-              f'model_providers.offline.base_url="http://127.0.0.1:{port}/v1"',
-              'model_providers.offline.wire_api="responses"',
-              'model_providers.offline.request_max_retries=0', 'model_providers.offline.stream_max_retries=0',
-              'analytics.enabled=false', 'check_for_update_on_startup=false']
     # Add only fixture routing. COM8 supplies all model, effort and resume options.
-    prefix = shlex.join([*codex, "exec", *(part for setting in config for part in ("-c", setting))])
+    prefix = shlex.join([*codex, "exec", *offline_flags(port)])
     events = root / "events"
     shim = tools / "codex"
     shim.write_text('#!/bin/bash\nset -euo pipefail\ntest "$1" = exec\nshift\n'

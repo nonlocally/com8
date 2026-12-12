@@ -5,6 +5,54 @@ extracted-artifact checks. It does not use provider accounts. A green CI run
 therefore does not establish actual Claude/Codex messaging, desktop wake, remote
 enrollment, or migration from a previous installed release.
 
+## Recover a bounded child across installed clients
+
+On macOS with `sandbox-exec`, Node.js, Python, Codex CLI and Claude Code
+available locally, use a checksum-verified standalone release directory.
+
+```sh
+python3 -IB scripts/qualify-installed-child.py /path/to/com8-VERSION
+```
+
+This optional check runs real client executables against scripted local
+responses. It creates a private home, installs the copied release with
+`setup --codex --claude --no-service`, moves the installer copy away and
+checks installed application files against the release manifest. The
+clients load their registered plugins without a plugin directory argument
+or MCP server override. Network access for the clients and their children
+is limited to the temporary loopback endpoint. No provider login is needed.
+
+1. A controller uses the [Codex app-server API](https://learn.chatgpt.com/docs/app-server)
+   to discover `codex_run` on a new ephemeral thread and start a bounded
+   read-only Codex child. The fixture holds the child's HTTP response
+   and ends only its own first app-server process. The associated MCP
+   server may still be running.
+2. A second app-server process and thread must observe `running`. An
+   identical request must return that state. A changed effort and an
+   early handoff must fail. Only then does the fixture generate the answer.
+   The controller recovers it by ID, transfers ownership once, checks
+   that a second handoff and further native resume fail, and reads the
+   unchanged answer. The fixture never starts the returned terminal.
+3. A fresh Claude Code client must recover that answer through the installed
+   `codex_result` tool. A separate Claude Code client starts a different child
+   using `codex_run`. Each client exposes just the expected tool to the
+   scripted Messages endpoint. Its call, arguments, receipt and completion
+   must agree with the local event stream. A third Codex controller reads
+   the second answer, repeats the identical request and checks both answers.
+
+The pass condition includes two launches, two local Responses requests,
+the expected final user input and model and effort on each, and unchanged
+installed files. The child executable shim adds local endpoint settings
+and counts calls. As with the [model selection replay](CODEX-RUN.md#choose-a-model-and-reasoning-effort),
+these observations cover the requests. No inference takes place. The
+controller code and the Messages fixture choose the tools. This check
+does not establish independent model judgment, automatic wake or recovery
+after loss of the state directory.
+
+`python3 -IB scripts/test-installed-child.py` runs the receipt checks with
+in-memory examples on the ordinary regression path. It runs without either
+provider client and makes no installation.
+
 ## Artifact-to-provider check
 
 Use the reviewed extracted runtime and an already authenticated **isolated**
