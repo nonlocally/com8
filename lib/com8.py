@@ -515,6 +515,16 @@ def probe_many(paths, timeout=0.35):
     return dict(zip(paths, _probe_pool().map(lambda path: probe(path, timeout), paths)))
 
 
+def _decode_seat_reply(line):
+    """A send cannot safely infer success from contradictory fields."""
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate field in seat receipt")
+        return fields
+    return json.loads(line.decode("utf-8"), object_pairs_hook=unique_fields)
+
+
 def _atomic_write(path, data):
     # Unique temp name: concurrent writers must not clobber each other's
     # in-flight temp file (interleaved persists could drop the newest state).
@@ -808,7 +818,16 @@ class Com8:
                     continue
             return p
 
+    # One daemon per process. Serialize from snapshot through replace so an
+    # older writer cannot restore relay consent after a disarm. Keep disk I/O
+    # outside mu, which other operations need while waiting for the filesystem.
+    _identity_writes = threading.Lock()
+
     def _persist_identities(self):
+        with self._identity_writes:
+            self._write_identity_snapshot()
+
+    def _write_identity_snapshot(self):
         with self.mu:
             data = {n: {"claimed_at": e["claimed_at"],
                         "kind": e.get("kind", "local"),
@@ -827,11 +846,11 @@ class Com8:
                         "supervision": e.get("supervision"),
                         "session": e.get("session")}
                     for n, e in self.identities.items()}
-        # A name that became live supersedes its parked copy; round-trip the rest.
-        for n in [n for n in self._parked_idents if n in data]:
-            self._parked_idents.pop(n, None)
-        for n, e in self._parked_idents.items():
-            data.setdefault(n, e)
+            # A name that became live supersedes its parked copy; round-trip the rest.
+            for n in [n for n in self._parked_idents if n in data]:
+                self._parked_idents.pop(n, None)
+            for n, e in self._parked_idents.items():
+                data.setdefault(n, e)
         _atomic_write(self.path("identities.json"), json.dumps(data, indent=1))
 
     def _plant(self, name):
@@ -1765,7 +1784,17 @@ class Com8:
             try:
                 ack = self._send_envelope_result(endpoint, env, timeout=to)
             except (OSError, ValueError) as e:
+                if sub == "send":
+                    return com8_seat.submission_unknown()
                 return {"ok": False, "err": "seat op to %s failed: %s" % (dev, e)}
+            if sub == "send":
+                if not isinstance(ack, dict):
+                    return com8_seat.submission_unknown()
+                if ack.get("ok") is False and "ack" not in ack and "result" not in ack:
+                    return com8_seat.submission_result(ack)  # e.g. link refused seat control
+                if ack.get("ok") is not True or ack.get("ack") != env["msg_id"] or ack.get("err"):
+                    return com8_seat.submission_unknown()
+                return com8_seat.submission_result(ack.get("result"))
             if not ack.get("ok"):
                 return {"ok": False, "err": ack.get("err") or "remote refused"}
             res = ack.get("result") or {}
@@ -3425,10 +3454,10 @@ class Com8:
         with self.claim_mu:
             with self.mu:
                 ent = self.identities.pop(name, None)
+                parked = self._parked_idents.pop(name, None)
             # A PARKED record (failed to re-bind at load) is releasable too —
             # otherwise it is immortal: re-parked and re-persisted every boot
             # with no verb that can ever delete it.
-            parked = self._parked_idents.pop(name, None)
             if not ent and parked is not None:
                 self._persist_identities()
                 self.log("released parked identity:", name)
@@ -4412,7 +4441,7 @@ class Com8:
         """The mail↔seat last mile: type held mail into the identity's bound
         seat. Only an IDLE pane is typed into — a busy agent is never poked
         mid-stream; mail holds for the next tick. The cursor advances only
-        after a confirmed submit or a quarantine (as on the socket path);
+        after apparent composer clearance or a quarantine;
         `notice` is the push's, see `_count_delivered`. Caller holds the
         per-name deliver lock."""
         with self.mu:
@@ -4454,9 +4483,18 @@ class Com8:
                 self.log("seat deliver to", name, "failed (hold):", e)
                 break
             if not (isinstance(res, dict) and res.get("ok")):
-                # Staged but not confirmed submitted (composer still holds it):
-                # hold the whole rest and retry next tick — never advance the
-                # cursor past mail we cannot prove landed.
+                # An ambiguous literal write may already have started work.
+                # Leave the cursor untouched and disarm only this exact relay.
+                # A fresh binding installed during send owns its own decision.
+                if isinstance(res, dict) and (res.get("sent") or res.get("submission") == "unknown"):
+                    with self.mu:
+                        if (self.identities.get(name) is not ent or ent.get("seat") != seat
+                                or ent.get("relay_pane") is not guard or ent.get("seat_relay") is not True):
+                            return
+                        ent.update(seat_relay=False, relay_pane=None)
+                    self._persist_identities()
+                    self.log("seat submission unknown for", name, "- relay off, check unread mail before rebinding")
+                    return
                 self.log("seat submit unconfirmed for", name, "- holding")
                 break
             self._count_delivered(name, i + 1, notice)
@@ -4555,6 +4593,8 @@ class Com8:
         line = raw.split(b"\n", 1)[0].strip()
         if not line:
             raise OSError("no ack")
+        if env.get("kind") == "seat" and env.get("sub") == "send":
+            return _decode_seat_reply(line)
         return json.loads(line.decode("utf-8", "replace"))
 
     def _send_envelope(self, endpoint, env):
@@ -7096,6 +7136,7 @@ def _shell_command(comm):
 
 def _call(req, timeout=10.0):
     path = os.path.join(state_root(), "com8.sock")
+    seat_send = req.get("op") == "seat" and req.get("sub") == "send"
     # Carry the control credential if one exists (harmless when the daemon isn't
     # enforcing it; required once a fleet link is active). Local file read —
     # the 0700 state dir means only this uid can see it.
@@ -7113,7 +7154,7 @@ def _call(req, timeout=10.0):
         s.connect(path)
     except OSError:
         sys.stderr.write("com8 not running (no listener at %s)\n" % path)
-        sys.exit(2)
+        sys.exit(1 if seat_send else 2)
     buf = b""
     try:
         s.sendall((json.dumps(req) + "\n").encode("utf-8"))
@@ -7131,19 +7172,29 @@ def _call(req, timeout=10.0):
         # fleet or one unresponsive pane can do that now that agents/status
         # measure every seat through tmux. An error the caller can print beats
         # a traceback out of a CLI.
+        if seat_send:
+            return com8_seat.submission_unknown()
         return {"ok": False, "err": "com8 did not answer in %gs (op %s)"
                                     % (timeout, req.get("op"))}
     except OSError as e:
+        if seat_send:
+            return com8_seat.submission_unknown()
         return {"ok": False, "err": "com8 connection failed: %s" % e}
     finally:
         s.close()
     line = buf.split(b"\n", 1)[0].strip()
     if not line:
+        if seat_send:
+            return com8_seat.submission_unknown()
         sys.stderr.write("no reply from com8\n")
         sys.exit(2)
     try:
+        if seat_send:
+            return _decode_seat_reply(line)
         return json.loads(line.decode("utf-8", "replace"))
     except ValueError:
+        if seat_send:
+            return com8_seat.submission_unknown()
         return {"ok": False, "err": "unparseable reply from com8: %s"
                                     % line[:200].decode("utf-8", "replace")}
 
@@ -8185,12 +8236,12 @@ def cli_call(argv):
                 sys.stderr.write("usage: communicate com8 seat send <seat> [--] <text...>\n")
                 return 1
             req.update({"seat": sargs[0], "text": " ".join(text_args)})
-            r = _call(req)
+            r = com8_seat.submission_result(_call(req))
             if r.get("ok"):
                 print("sent")
                 return 0
             sys.stderr.write(_err_text(r, "failed") + "\n")
-            return 2 if r.get("sent") else 1
+            return 2 if r.get("submission") == "unknown" else 1
         if sub == "read":
             raw = "--raw" in sargs
             lines = 40

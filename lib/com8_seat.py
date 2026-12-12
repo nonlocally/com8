@@ -12,11 +12,9 @@ disciplines, ported from a behavioral study of that tool, not its code:
     signals that actually survive answer-streaming (the CLI title spinner
     animates while working; claude reports its version as pane_current_command,
     codex reports "codex"; the idle footer and the "esc to interrupt" hint);
-  * the send discipline — sanitize, stage literally with `send-keys -l`, submit
-    with a SEPARATE retried Enter (a welded C-m gets absorbed into a paste and
-    never submits; re-sending the TEXT could duplicate a submitted prompt, so we
-    never do), and verify by the composer's `[Pasted Content` marker, returning
-    an explicit "unconfirmed" instead of lying about delivery.
+  * the send discipline — sanitize, stage literally with `send-keys -l`, send
+    a separate Enter once, then observe without typing. A terminal capture
+    can suggest the input cleared but cannot prove provider acceptance.
 
 tmux is the source of truth for a seat's existence and screen; the daemon keeps
 only light metadata (spawn cmd, bound identity). All state is queried live.
@@ -92,6 +90,34 @@ class SeatUnavailable(SeatError):
     handler still catches it.)"""
 
 
+def submission_unknown(*, staged=False):
+    # A lost acknowledgement can precede or follow execution. Only assert
+    # literal staging when tmux actually acknowledged it.
+    result = {"ok": False, "confirmed": False, "submission": "unknown",
+              "err": "Submission unknown. Input may already be running. "
+                     "Check the seat and task result before retrying. Do not resend automatically."}
+    if staged:
+        result["sent"] = True
+    return result
+
+
+def submission_result(result):
+    """Normalize post-dispatch receipts, including older daemons' staged errors."""
+    if not isinstance(result, dict):
+        return submission_unknown()
+    staged = result.get("sent") is True
+    if "submission" not in result:
+        if (result.get("ok") is True and staged and result.get("confirmed", True) is True
+                and not result.get("err")):
+            return result
+        err = result.get("err")
+        if (result.get("ok") is False and result.get("sent", False) is False
+                and "confirmed" not in result and isinstance(err, str) and err.strip()
+                and err != "staged but not submitted (composer still holds the text)"):
+            return result  # explicit refusal before staging
+    return submission_unknown(staged=staged)
+
+
 class SeatDriver:
     def __init__(self, session=None, log=None, *, socket_path=None, ambient=False):
         self.session = session or os.environ.get("COM8_SEAT_SESSION", "com8-seats")
@@ -111,7 +137,7 @@ class SeatDriver:
         try:
             r = subprocess.run(self._base + list(args), capture_output=True,
                                text=True, timeout=timeout)
-        except (subprocess.TimeoutExpired, OSError) as e:
+        except (subprocess.TimeoutExpired, OSError, UnicodeError) as e:
             # Distinguishable on purpose: nothing here says anything about the
             # SEAT, only about our ability to reach tmux.
             raise SeatUnavailable("tmux did not answer: %s" % e)
@@ -338,6 +364,32 @@ class SeatDriver:
                 "tmux_server": self.server(observe=st not in ("dead", "unknown"))}
 
     # -- send discipline -------------------------------------------------------
+    @staticmethod
+    def _looks_clear(lines, probe):
+        """One post-Enter snapshot. A prompt glyph can also be history."""
+        if not any(line.strip() for line in lines):
+            return False
+        bottom = "\n".join(lines)
+        if _PERM_ASK.search(bottom) and _AFFORD.search(bottom):
+            return False
+        bare_prompt = False
+        for line in lines:
+            row = line.strip()
+            if not row:
+                continue
+            prompt = row.startswith(("❯", ">", "›"))
+            continuation = bare_prompt and line[0].isspace()
+            bare_prompt = prompt and not row[1:].strip()
+            if _PASTE_MARKER in row and (continuation or re.search(r"[❯›>]", row)):
+                return False
+            if not (prompt or continuation):
+                continue
+            text = row[1:].strip() if prompt else row
+            # A wrapped prompt can contain less than the 60-character probe.
+            if probe and text and (probe in text or probe.startswith(text)):
+                return False
+        return True
+
     def send(self, seat, text):
         if not self._pane_exists(seat):
             raise self._missing(seat)
@@ -348,46 +400,28 @@ class SeatDriver:
         # exit copy-mode if the pane is scrolled back
         if self._field(seat, "#{pane_in_mode}") == "1":
             self._tmux("send-keys", "-t", seat, "-X", "cancel")
-        self._tmux("send-keys", "-t", seat, "-l", "--", msg, check=True)
+        try:
+            self._tmux("send-keys", "-t", seat, "-l", "--", msg, check=True)
+        except (SeatUnavailable, UnicodeError):
+            # A timeout can lose the acknowledgement after the literal write.
+            return submission_unknown()
         time.sleep(0.3)
-        # Submit with a SEPARATE Enter, retried with growing delays; verify by
-        # the composer actually CLEARING (neither the paste marker nor the
-        # staged text still visible on the prompt line — a booting CLI can eat
-        # an early Enter). Never re-send the text (would duplicate a prompt).
-        probe = msg[:60]
-        for attempt in range(5):
-            self._tmux("send-keys", "-t", seat, "Enter")
-            time.sleep(0.4 + 0.4 * attempt)
-            if self._has_paste_marker(seat):
-                continue
-            if not self._composer_holds(seat, probe):
-                return {"ok": True, "sent": True}
-        # Still staged: report unconfirmed rather than claim success.
-        return {"ok": False, "sent": True, "confirmed": False,
-                "err": "staged but not submitted (composer still holds the text)"}
-
-    def _composer_holds(self, seat, probe):
-        """True if the staged text still sits on a prompt line near the bottom
-        (an unsubmitted composer). Echoed history lines don't match: we only
-        look at the last few rows and require a prompt glyph before the text."""
-        if not probe:
-            return False
-        tail = self._capture(seat, 8)
-        for ln in tail:
-            s = ln.strip()
-            if (s.startswith(("❯", ">", "›")) and probe in s):
-                return True
-        return False
-
-    def _has_paste_marker(self, seat):
-        # Only a marker on a COMPOSER line (prompt-glyph row) means the text is
-        # still staged. A rendered "[Pasted Content #n]" placeholder in the
-        # transcript/scrollback after a successful submit must not trigger more
-        # Enters, so we require the prompt glyph on the same row.
-        for ln in self._capture(seat, 8):
-            if _PASTE_MARKER in ln and re.search(r"[❯›>]", ln):
-                return True
-        return False
+        try:
+            if self._tmux("send-keys", "-t", seat, "Enter").returncode:
+                return submission_unknown(staged=True)
+            # Keep the observation window, never retry Enter. A second key
+            # could now select a tool approval or submit somebody else's draft.
+            probe = msg.strip()[:60]
+            for delay in (0.4, 0.8, 1.2, 1.6, 2.0):
+                time.sleep(delay)
+                tail = self._capture(seat, 8)
+                if not tail:
+                    return submission_unknown(staged=True)
+                if self._looks_clear(tail, probe):
+                    return {"ok": True, "sent": True}
+        except (SeatError, UnicodeError):
+            pass
+        return submission_unknown(staged=True)
 
     # -- spawn / read / wait / respond / interrupt -----------------------------
     def spawn(self, cmd, cwd=None, window_name=None):

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Check relay ownership and ordered delivery in memory, without a tmux server."""
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
 import threading
 import unittest
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import com8
@@ -49,6 +50,76 @@ class RelayOwner(unittest.TestCase):
         for args, text in zip(self.drv.send.call_args_list, ("first", "second")):
             self.assertIn("from @writer] " + text, args.args[1])
         self.assertEqual(self.app._count_delivered.call_args_list, [call("reader", 1, 2), call("reader", 2, None)])
+
+    def test_uncertain_submission_disarms_only_the_current_relay_and_retains_mail(self):
+        self.app._persist_identities.reset_mock()
+        self.drv.send.return_value = {"ok": False, "sent": True, "confirmed": False}
+        self.drain()
+        self.app._persist_identities.assert_called_once_with()
+        self.assertFalse(self.ent["seat_relay"])
+        self.assertIsNone(self.ent["relay_pane"])
+        self.assertEqual(self.ent["seat"], "%7")
+        self.app.identities["reader"] = self.ent = json.loads(json.dumps(self.ent))
+        self.drain()
+        self.drv.send.assert_called_once()
+        self.app._count_delivered.assert_not_called()
+
+    def test_older_snapshot_cannot_restore_relay_consent(self):
+        app = self.app
+        app._parked_idents = {}
+        self.ent["claimed_at"] = 1.0
+        app.path = lambda name: name
+        persist = com8.Com8._persist_identities.__get__(app)
+        first, release, disarmed = threading.Event(), threading.Event(), threading.Event()
+        writes = []
+
+        def write(path, data):
+            enabled = json.loads(data)["reader"]["seat_relay"]
+            if enabled:
+                first.set()
+                self.assertTrue(release.wait(5))
+            writes.append(enabled)
+
+        def save_disarm():
+            disarmed.set()
+            persist()
+
+        app._persist_identities = save_disarm
+        self.drv.send.return_value = com8_seat.submission_unknown()
+        with patch.object(com8, "_atomic_write", write), ThreadPoolExecutor(2) as pool:
+            prior = pool.submit(persist)
+            try:
+                self.assertTrue(first.wait(5))
+                drain = pool.submit(self.drain)
+                self.assertTrue(disarmed.wait(5))
+                self.assertFalse(self.ent["seat_relay"])
+            finally:
+                release.set()
+            prior.result(timeout=5)
+            drain.result(timeout=5)
+        self.assertEqual(writes, [True, False])
+        self.app._count_delivered.assert_not_called()
+
+    def test_failure_before_staging_can_be_retried(self):
+        self.drv.send.side_effect = [{"ok": False}, {"ok": True}, {"ok": True}]
+        self.drain()
+        self.assertTrue(self.ent["seat_relay"])
+        self.app._count_delivered.assert_not_called()
+        self.drain()
+        self.assertEqual(self.drv.send.call_count, 3)
+        self.assertEqual(self.app._count_delivered.call_count, 2)
+
+    def test_rebinding_during_an_uncertain_send_preserves_the_new_opt_in(self):
+        original = self.ent["relay_pane"]
+        def rebind(seat, text):
+            self.assertTrue(self.app._do_seat_bind(seat, "reader", relay=True)["ok"])
+            return {"ok": False, "sent": True, "confirmed": False}
+        self.drv.send.side_effect = rebind
+        self.drain()
+        self.assertTrue(self.ent["seat_relay"])
+        self.assertIsNot(self.ent["relay_pane"], original)
+        self.drv.send.assert_called_once()
+        self.app._count_delivered.assert_not_called()
 
     def test_missing_or_mismatched_saved_guard_does_not_authorize_typing(self):
         for guard in (None, {}, dict(self.pane, seat="%8"), dict(self.pane, pane_pid=None)):

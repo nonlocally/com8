@@ -425,3 +425,28 @@ shell command or put command arguments after `--`; arguments after this separato
 belong to the program, including its own `--json`. Unknown COM8 options fail
 before creating a seat. JSON output describes the launch and selected server;
 use `com8 seat state %ID` and the provider's native route to verify readiness.
+
+## Checking terminal input
+
+`com8 seat send %ID -- TEXT` can execute commands. The updated daemon stages
+literal input once, presses Enter at most once, then only observes the terminal.
+This applies to all seats, including shells. Update the daemon driving the pane
+to get this behavior. A new CLI can translate an older daemon's staged error
+but cannot prevent that daemon from pressing Enter again.
+
+| Exit | What to do |
+| --- | --- |
+| 0, `sent` | COM8 saw no sign of the staged input in a terminal sample. Check the actual result before assuming the task ran. |
+| 1 | Check the reported error, such as a missing seat or a refused link. |
+| 2, `Submission unknown` | The task may already be running. Inspect `com8 seat read %ID` and independent task output. Never automatically repeat the text or Enter. |
+
+An echoed prompt can look like a draft even while a tool runs. A late screen
+update, unreadable capture or lost reply can also leave submission uncertain.
+COM8 has no verified Antigravity composer boundary. The MCP tool
+`com8_seat_send` reports this uncertainty as an error with the same warning.
+
+For opt-in keyboard relay, uncertainty disables that binding's relay and
+leaves the message unread. Check `com8 inbox NAME` against the task result.
+The receiving agent can reconcile unread mail with `com8 wait NAME --unread`,
+which acknowledges the delivered batch. Re-enabling `seat bind --relay`
+before reconciling unread mail can repeat work.

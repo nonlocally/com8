@@ -271,8 +271,17 @@ reported exact socket when inspecting externally, and keep COM8's server
 selection unchanged. Put program flags inside the quoted command or after `--`;
 `--json` outside the command selects COM8 JSON output.
 Ordinary shell input can execute commands. Do not deliver agent messages into a
-shell just because native messaging is unavailable. Keyboard relay requires the
+shell just because native messaging is unavailable. With the updated daemon,
+`seat send` stages text once and presses Enter at most once. A `sent` response
+is a screen observation. Check the task result for confirmation. On
+`Submission unknown` (exit 2 or MCP error) the work may already be running.
+Inspect the seat and result before any retry. Never automatically repeat the
+text or Enter. Older daemons can still repeat Enter.
+
+Keyboard relay requires the
 existing explicit `seat bind --relay` opt-in and agent-surface checks.
+An uncertain keyboard submission disables that relay and leaves mail unread.
+Reconcile the inbox against actual work before turning relay back on.
 Relay holds mail if the original server or pane process changes or an older
 binding lacks that information. Verify the current pane before renewing any
 authorized opt-in. Restart can leave a busy or unverified old pane running.
