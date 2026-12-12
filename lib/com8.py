@@ -1848,10 +1848,18 @@ class Com8:
     def _do_seat_bind(self, seat, name, relay=False, *, expected=None, supervision=None):
         if not seat or not name:
             return {"ok": False, "err": "seat bind needs <seat> <name>"}
+        overlap = {"ok": False, "err": "relay opt-in overlapped a keyboard send. "
+                   "Check the task result and unread mail before opting in again."}
         with self.mu:
             ent = self.identities.get(name)
             if not ent or ent.get("kind") != "local":
                 return {"ok": False, "err": "claim %s first (local identity)" % name}
+            # A slow pane measurement can span a whole attempt, even one
+            # which leaves the binding looking exactly as it started.
+            epochs = self.__dict__.setdefault("_relay_epochs", {})
+            epoch = epochs.get(name, 0)
+            if relay and epoch % 2:
+                return overlap
             owner, before = expected if expected else (ent, self._binding_snapshot(ent))
         try:
             pane = self._seat_drv().pane_identity(seat)
@@ -1861,6 +1869,8 @@ class Com8:
                 or (supervision is not None and not self._matches_pane(supervision, pane))):
             return {"ok": False, "err": "cannot verify the live pane and server; binding unchanged"}
         with self.mu:
+            if relay and epochs.get(name, 0) != epoch:
+                return overlap
             if (ent is not owner or self.identities.get(name) is not owner
                     or self._binding_snapshot(ent) != before or seat in self.retiring
                     or (expected is None and name in self.spawning)):
@@ -4448,16 +4458,24 @@ class Com8:
         per-name deliver lock."""
         with self.mu:
             seat, guard = ent.get("seat"), ent.get("relay_pane")
+            epochs = self.__dict__.setdefault("_relay_epochs", {})
         if (not re.fullmatch(r"%[0-9]+", str(seat)) or not isinstance(guard, dict)
                 or guard.get("seat") != seat):
             return  # A legacy opt-in without a measured pane cannot authorize typing.
 
-        def still_bound():
+        def still_bound(*, reserve=False):
             with self.mu:
-                return (self.identities.get(name) is ent and ent.get("kind") == "local"
-                        and name not in self.spawning and seat not in self.retiring and ent.get("seat") == seat
-                        and ent.get("seat_relay") is True and ent.get("relay_pane") is guard
-                        and "adoption" not in (ent.get("supervision") or {}))
+                epoch = epochs.get(name, 0)
+                if (epoch % 2 or self.identities.get(name) is not ent or ent.get("kind") != "local"
+                        or name in self.spawning or seat in self.retiring or ent.get("seat") != seat
+                        or ent.get("seat_relay") is not True or ent.get("relay_pane") is not guard
+                        or "adoption" in (ent.get("supervision") or {})):
+                    return False
+                # Odd while the keyboard result or cursor write is pending.
+                # The counter belongs to the name across pane changes.
+                if reserve:
+                    epochs[name] = epoch + 1
+                return True
 
         if not still_bound():
             return
@@ -4469,7 +4487,7 @@ class Com8:
                 # an approval prompt. Recheck the pane and binding after the
                 # slow observations, without holding mu across tmux calls.
                 drv = self._seat_drv()
-                if (not drv.is_agent_seat(seat) or drv.state(seat) != "idle"
+                if (drv.state(seat) != "idle" or not drv.is_agent_seat(seat)
                         or not self._same_spawn_pane(guard) or not still_bound()):
                     return
                 if self._needs_quarantine(obj):
@@ -4480,28 +4498,48 @@ class Com8:
                     self._count_delivered(name, i + 1, notice)
                     notice = None
                     continue
-                res = drv.send(seat, self._seat_wrap(obj, name))
+                message = self._seat_wrap(obj, name)
             except Exception as e:
                 self.log("seat deliver to", name, "failed (hold):", e)
                 break
-            if not (isinstance(res, dict) and res.get("ok")):
-                # An ambiguous literal write may already have started work.
-                # Leave the cursor untouched and disarm only this exact relay.
-                # A fresh binding installed during send owns its own decision.
-                if isinstance(res, dict) and (res.get("sent") or res.get("submission") == "unknown"):
-                    with self.mu:
-                        if (self.identities.get(name) is not ent or ent.get("seat") != seat
-                                or ent.get("relay_pane") is not guard or ent.get("seat_relay") is not True):
-                            return
-                        ent.update(seat_relay=False, relay_pane=None)
+            if not still_bound(reserve=True):
+                return
+            try:
+                try:
+                    res = drv.send(seat, message)
+                    if isinstance(res, dict) and res.get("ok") is True:
+                        # A failed cursor update after typing is also unsafe
+                        # to repeat, even if the screen appeared clear.
+                        self._count_delivered(name, i + 1, notice)
+                        notice = None
+                        typed += 1
+                        continue
+                    if (isinstance(res, dict) and res.get("ok") is False
+                            and not res.get("sent") and res.get("submission") != "unknown"):
+                        self.log("seat refused input for", name, "- holding")
+                        break
+                except com8_seat.SeatError as e:
+                    # The driver reports post-staging uncertainty in-band.
+                    self.log("seat refused input for", name, "- holding:", e)
+                    break
+                except Exception as e:
+                    self.log("keyboard send or cursor update failed for", name, type(e).__name__)
+                # Keep unread mail. A non-relay bind may have replaced this
+                # binding during the write. Never change that replacement.
+                with self.mu:
+                    if (self.identities.get(name) is not ent or ent.get("seat") != seat
+                            or ent.get("relay_pane") is not guard or ent.get("seat_relay") is not True):
+                        return
+                    ent.update(seat_relay=False, relay_pane=None)
+                try:
                     self._persist_identities()
-                    self.log("seat submission unknown for", name, "- relay off, check unread mail before rebinding")
-                    return
-                self.log("seat submit unconfirmed for", name, "- holding")
-                break
-            self._count_delivered(name, i + 1, notice)
-            notice = None
-            typed += 1
+                except OSError:
+                    self.log("could not save relay pause for", name, "- verify before daemon restart")
+                self.log("seat submission unknown for", name, "- relay off, check unread mail before rebinding")
+                return
+            finally:
+                with self.mu:
+                    epochs[name] += 1
         if typed:
             self.log("typed", typed, "message(s) into seat", seat, "for", name)
 

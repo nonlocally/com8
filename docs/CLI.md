@@ -428,8 +428,9 @@ use `com8 seat state %ID` and the provider's native route to verify readiness.
 
 ## Checking terminal input
 
-`com8 seat send %ID -- TEXT` can execute commands. The updated daemon stages
-literal input once, presses Enter at most once, then only observes the terminal.
+`com8 seat send %ID -- TEXT` can execute commands. For each send attempt the
+updated daemon stages literal input once, presses Enter at most once, then
+only observes the terminal. Calling it again starts another attempt.
 This applies to all seats, including shells. Update the daemon driving the pane
 to get this behavior. A new CLI can translate an older daemon's staged error
 but cannot prevent that daemon from pressing Enter again.
@@ -455,8 +456,20 @@ keypress evidence at all.
 COM8 has no verified Antigravity composer boundary. The MCP tool
 `com8_seat_send` reports this uncertainty as an error with the same warning.
 
-For opt-in keyboard relay, uncertainty disables that binding's relay and
-leaves the message unread. Check `com8 inbox NAME` against the task result.
-The receiving agent can reconcile unread mail with `com8 wait NAME --unread`,
-which acknowledges the delivered batch. Re-enabling `seat bind --relay`
-before reconciling unread mail can repeat work.
+### Rebinding a keyboard relay
+
+Before typing mail, the relay checks for an idle supported client with a
+visibly empty prompt. A draft, menu or unrecognized prompt holds the mail
+without typing. The relay can try again once the prompt is clear.
+
+The daemon refuses `seat bind %ID NAME --relay` if the opt-in overlaps a
+keyboard send for that name, even when the requested pane is different.
+Binding without `--relay` remains possible. It cannot recall keys already sent.
+
+An uncertain keyboard send or failed cursor update pauses that relay and
+leaves mail unread. Compare `com8 inbox NAME` with the actual task result.
+The recipient can use `com8 wait NAME --unread` to collect and acknowledge
+the unread batch. A later explicit opt-in can type any mail still unread,
+including the same task. Reconcile it first. A crash or failed save can
+also leave older state on disk. Verify the binding and cursor before restarting
+after a storage error.

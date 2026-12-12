@@ -244,13 +244,14 @@ class SeatDriver:
                 or cmd in ("node", "claude"))
 
     def is_agent_seat(self, seat):
-        """True only if the pane's foreground is an agent CLI. The mail→seat
-        relay gates on this: typing into a bare shell would turn mail-send
-        into command execution. A dead/unreachable pane is not an agent."""
+        """Keyboard relay requires an agent CLI and a visibly empty prompt.
+        A static title alone also describes drafts and permission menus."""
         if not self._pane_exists(seat):
             return False
         try:
-            return self._cmd_is_agent(self._field(seat, "#{pane_current_command}"))
+            return (self._cmd_is_agent(self._field(seat, "#{pane_current_command}"))
+                    and self._field(seat, "#{pane_in_mode}") == "0"
+                    and self._looks_clear(self._capture(seat, None), ""))
         except Exception:
             return False
 

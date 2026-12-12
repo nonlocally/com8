@@ -109,17 +109,178 @@ class RelayOwner(unittest.TestCase):
         self.assertEqual(self.drv.send.call_count, 3)
         self.assertEqual(self.app._count_delivered.call_count, 2)
 
-    def test_rebinding_during_an_uncertain_send_preserves_the_new_opt_in(self):
-        original = self.ent["relay_pane"]
+    def test_overlapping_opt_in_cannot_repeat_an_uncertain_send_on_another_tick(self):
+        app = self.app
+        started, release = threading.Event(), threading.Event()
+        self.drv.pane_identity.side_effect = lambda seat: dict(self.pane, seat=seat)
+
+        def pending(seat, text):
+            started.set()
+            release.wait(5)
+            return com8_seat.submission_unknown(entered=True)
+
+        self.drv.send.side_effect = pending
+        with ThreadPoolExecutor(1) as pool:
+            drain = pool.submit(self.drain)
+            try:
+                self.assertTrue(started.wait(5))
+                for target in ("%7", "%8"):
+                    result = app._do_seat_bind(target, "reader", relay=True)
+                    self.assertFalse(result["ok"])
+                    self.assertIn("overlapped", result["err"])
+                app.identities["other"] = {"kind": "local"}
+                self.assertTrue(app._do_seat_bind("%9", "other", relay=True)["ok"])
+            finally:
+                release.set()
+            drain.result(timeout=5)
+        app.identities["reader"] = self.ent = json.loads(json.dumps(self.ent))
+        self.assertFalse(self.ent["seat_relay"])
+        self.assertEqual(self.ent["seat"], "%7")
+        self.assertIsNone(app._pull_route_refusal("reader"))
+        self.drain()
+        self.drv.send.assert_called_once()
+        app._count_delivered.assert_not_called()
+        # A later explicit opt-in is a separate decision.
+        self.assertTrue(app._do_seat_bind("%8", "reader", relay=True)["ok"])
+
+    def test_disable_or_move_without_relay_during_dispatch_is_preserved(self):
+        self.drv.pane_identity.side_effect = lambda seat: dict(self.pane, seat=seat)
+        results = []
+
         def rebind(seat, text):
-            self.assertTrue(self.app._do_seat_bind(seat, "reader", relay=True)["ok"])
-            return {"ok": False, "sent": True, "confirmed": False}
+            results.append(self.app._do_seat_bind("%8", "reader", relay=False))
+            results.append(self.app._do_seat_bind("%8", "reader", relay=True))
+            return com8_seat.submission_unknown()
+
         self.drv.send.side_effect = rebind
         self.drain()
-        self.assertTrue(self.ent["seat_relay"])
-        self.assertIsNot(self.ent["relay_pane"], original)
+        self.drain()
+        self.assertEqual([r["ok"] for r in results], [True, False])
+        self.assertEqual(self.ent["seat"], "%8")
+        self.assertFalse(self.ent["seat_relay"])
         self.drv.send.assert_called_once()
         self.app._count_delivered.assert_not_called()
+
+    def test_pending_opt_in_expires_even_when_binding_looks_unchanged_again(self):
+        app = self.app
+        self.assertTrue(app._do_seat_bind("%7", "reader", relay=False)["ok"])
+        original = app._binding_snapshot(self.ent)
+        started, finish = threading.Event(), threading.Event()
+
+        def measure(seat):
+            if seat == "%8":
+                started.set()
+                finish.wait(5)
+            return dict(self.pane, seat=seat)
+
+        self.drv.pane_identity.side_effect = measure
+        self.drv.send.return_value = com8_seat.submission_unknown()
+        with ThreadPoolExecutor(1) as pool:
+            delayed = pool.submit(app._do_seat_bind, "%8", "reader", relay=True)
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertTrue(app._do_seat_bind("%7", "reader", relay=True)["ok"])
+                self.drain()
+                self.assertEqual(app._binding_snapshot(self.ent), original)
+            finally:
+                finish.set()
+            result = delayed.result(timeout=5)
+        self.assertFalse(result["ok"])
+        self.assertIn("overlapped", result["err"])
+        self.drain()
+        self.drv.send.assert_called_once()
+        self.app._count_delivered.assert_not_called()
+
+    def test_opt_in_stays_closed_through_cursor_update(self):
+        results = []
+        self.app._count_delivered.side_effect = lambda *args: results.append(
+            self.app._do_seat_bind("%7", "reader", relay=True))
+        self.drain()
+        self.assertEqual([r["ok"] for r in results], [False, False])
+        self.assertTrue(self.app._do_seat_bind("%7", "reader", relay=True)["ok"])
+
+    def test_cursor_error_after_typing_pauses_the_relay(self):
+        self.app._persist_identities.reset_mock()
+        self.app._count_delivered.side_effect = OSError("could not save cursor")
+        self.drain()
+        self.drain()
+        self.drv.send.assert_called_once()
+        self.app._count_delivered.assert_called_once_with("reader", 1, 2)
+        self.app._persist_identities.assert_called_once_with()
+        self.assertFalse(self.ent["seat_relay"])
+        self.assertIsNone(self.app._pull_route_refusal("reader"))
+
+    def test_unsaved_pause_blocks_another_tick_in_this_daemon(self):
+        self.drv.send.return_value = com8_seat.submission_unknown(entered=True)
+        self.app._persist_identities.side_effect = OSError("no space")
+        self.drain()
+        self.drain()
+        self.drv.send.assert_called_once()
+        self.app._count_delivered.assert_not_called()
+        self.assertFalse(self.ent["seat_relay"])
+        self.assertTrue(any("before daemon restart" in str(line) for line in self.app.log.call_args_list))
+
+    def replay_viewport(self, text, before, after, command="codex"):
+        """Use the real preflight, capture slicing, input driver and relay wrapper."""
+        app = self.app
+        drv = app._seat = com8_seat.SeatDriver()
+        drv.pane_identity = Mock(return_value=copy.deepcopy(self.pane))
+        drv.state = Mock(return_value="idle")
+        drv._pane_exists = Mock(return_value=True)
+        fields = {"#{pane_in_mode}": "0", "#{pane_current_command}": command}
+        drv._field = lambda seat, key: fields[key]
+        self.assertTrue(app._do_seat_bind("%7", "reader", relay=True)["ok"])
+        app._count_delivered.reset_mock()
+        self.rows = [json.dumps({"from_name": "writer", "text": text})]
+        keys = []
+
+        def tmux(*args, **kwargs):
+            if args[0] == "capture-pane":
+                frame = after(keys[0][-1]) if keys else before
+                return Mock(returncode=0, stdout="\n".join(frame[-22:]) + "\n")
+            keys.append(args[3:])
+            return Mock(returncode=0)
+
+        drv._tmux = tmux
+        with patch.object(com8_seat.time, "sleep"), patch.object(com8_seat.subprocess, "run",
+                                                               side_effect=AssertionError("no live tmux")):
+            self.drain()
+            if not app._count_delivered.called:
+                self.drain()
+        return keys
+
+    def test_idle_with_existing_input_or_permission_menu_gets_no_keys(self):
+        blank = ["›", "  ? for shortcuts"]
+        for before in (["Requesting permission for:", "❯ 1. Allow once"], ["Starting..."],
+                       ["› existing draft", "  ? for shortcuts"], ["›", "  continuation", "  ? for shortcuts"],
+                       ["› unfinished"] + ["  more"] * 12 + ["  ? for shortcuts"], []):
+            with self.subTest(before=before):
+                self.assertEqual(self.replay_viewport("new", before, lambda _: blank), [])
+                self.app._count_delivered.assert_not_called()
+                self.assertTrue(self.ent["seat_relay"])
+        self.assertEqual(self.replay_viewport("new", blank, lambda _: blank, "agy"), [])
+        self.app._count_delivered.assert_not_called()
+
+    def test_one_attempt_in_a_30_by_22_pane_keeps_uncertain_mail_unread(self):
+        blank = ["›", "  ? for shortcuts"]
+
+        def held(message):
+            line = "› " + message
+            return [line[i:i + 30] for i in range(0, len(line), 30)] + ["  ? for shortcuts"]
+
+        for repeats in (1, 6):
+            text = ("Find a common phase threshold and include three controls. " * repeats).strip()
+            wrapper = self.app._seat_wrap({"from_name": "writer", "text": text}, "reader")
+            for after in (held, lambda _: ["Starting..."],
+                          lambda _: ["Requesting permission for:", "❯ 1. Allow once"]):
+                keys = self.replay_viewport(text, blank, after)
+                self.assertEqual(keys, [("-l", "--", wrapper), ("Enter",)])
+                self.app._count_delivered.assert_not_called()
+                self.assertFalse(self.ent["seat_relay"])
+            keys = self.replay_viewport(text, blank, lambda _: blank)
+            self.assertEqual(keys, [("-l", "--", wrapper), ("Enter",)])
+            self.app._count_delivered.assert_called_once_with("reader", 1, 2)
+            self.assertTrue(self.ent["seat_relay"])
 
     def test_missing_or_mismatched_saved_guard_does_not_authorize_typing(self):
         for guard in (None, {}, dict(self.pane, seat="%8"), dict(self.pane, pane_pid=None)):

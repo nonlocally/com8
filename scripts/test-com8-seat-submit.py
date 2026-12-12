@@ -88,6 +88,11 @@ class Submit(unittest.TestCase):
         self.unknown(self.send([DRAFT] + [menu] * 4))
 
     def test_full_viewport_includes_wrapped_draft_above_last_eight_rows(self):
+        for repeats in (1, 6):
+            text = ("Find a common phase threshold and include three controls. " * repeats).strip()
+            line = "› " + text
+            frame = [line[i:i + 30] for i in range(0, len(line), 30)] + ["  ? for shortcuts"]
+            self.unknown(self.send([frame[-22:]] * 5, message=text, literal=text))
         text = " ".join("item-%03d" % i for i in range(72))
         for width in (18, 38, 65):
             draft = [("  " if i else "❯ ") + text[i:i + width] for i in range(0, len(text), width)]
