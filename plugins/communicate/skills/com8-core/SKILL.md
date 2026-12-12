@@ -273,13 +273,13 @@ selection unchanged. Put program flags inside the quoted command or after `--`;
 Ordinary shell input can execute commands. Do not deliver agent messages into a
 shell just because native messaging is unavailable. With the updated daemon,
 `seat send` stages text once and presses Enter at most once. A `sent` response
-is a screen observation. Check the task result for confirmation. On
+with the updated daemon means tmux accepted one Enter and two consecutive
+observations looked clear. Check the task result for confirmation. On
 `Submission unknown` (exit 2 or MCP error) the work may already be running.
 Inspect the seat and result before any retry. Never automatically repeat the
 text or Enter. Older daemons can still repeat Enter.
 
-Keyboard relay requires the
-existing explicit `seat bind --relay` opt-in and agent-surface checks.
+Keyboard relay requires explicit `seat bind --relay` opt-in and agent-surface checks.
 An uncertain keyboard submission disables that relay and leaves mail unread.
 Reconcile the inbox against actual work before turning relay back on.
 Relay holds mail if the original server or pane process changes or an older

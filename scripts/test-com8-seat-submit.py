@@ -19,28 +19,47 @@ TASK = "Inspect the example and report one test only."
 DRAFT = ["> " + TASK, "─" * 30]
 CLEAR = ["Submitted a tool call", "─" * 30, ">", "─" * 30]
 PASTE = ["> [Pasted Content #1]"]
+OBSERVED = {"ok": True, "sent": True, "enter_acknowledged": True, "delivery_verified": False}
 
 
 class Submit(unittest.TestCase):
-    def send(self, frames, *, enter=0, staging=None, message=TASK):
+    def send(self, frames, *, enter=0, staging=None, message=TASK, literal=TASK, command_name="agy"):
         driver = com8_seat.SeatDriver()
         driver._pane_exists = Mock(return_value=True)
-        driver._field = Mock(return_value="0")
+        fields = {"#{pane_in_mode}": "0", "#{pane_current_command}": command_name}
+        driver._field = lambda seat, field: fields[field]
         keys = []
+        self.elapsed, self.captures = 0, 0
+        replay = None if callable(frames) else iter(frames)
+
+        def advance(delay):
+            self.elapsed = round(self.elapsed + delay, 3)
+
         def command(*args, **kwargs):
+            if args[0] == "capture-pane":
+                # Exercise the actual viewport selection in SeatDriver._capture.
+                self.assertEqual(args, ("capture-pane", "-p", "-t", "%7"))
+                self.captures += 1
+                frame = frames(self.elapsed) if replay is None else next(replay)
+                if isinstance(frame, Exception):
+                    raise frame
+                return SimpleNamespace(returncode=0, stdout="\n".join(frame) + "\n")
             self.assertEqual(args[:3], ("send-keys", "-t", "%7"))
             keys.append(args[3:])
             if staging:
                 raise staging
             return SimpleNamespace(returncode=enter if args[-1] == "Enter" else 0)
         driver._tmux = command
-        driver._capture = Mock(side_effect=frames)
-        with patch.object(com8_seat.time, "sleep") as sleep, \
+        with patch.object(com8_seat.time, "sleep", advance), \
                 patch.object(com8_seat.subprocess, "run", side_effect=AssertionError("no live tmux")):
             result = driver.send("%7", message)
-        self.assertEqual(keys, [("-l", "--", TASK)] + ([] if staging else [("Enter",)]))
-        self.assertLessEqual(sum(call.args[0] for call in sleep.call_args_list), 6.31)
-        self.captures = driver._capture.call_count
+        self.assertEqual(keys, [("-l", "--", literal)] + ([] if staging else [("Enter",)]))
+        self.assertLessEqual(self.elapsed, 6.3)
+        if not staging and not enter:
+            self.assertIs(result["enter_acknowledged"], True)
+            self.assertIs(result["delivery_verified"], False)
+        else:
+            self.assertNotIn("enter_acknowledged", result)
         return result
 
     def unknown(self, reply):
@@ -68,15 +87,49 @@ class Submit(unittest.TestCase):
         menu = ["Do you want to proceed?", "❯ 1. Yes", "  2. No"]
         self.unknown(self.send([DRAFT] + [menu] * 4))
 
+    def test_full_viewport_includes_wrapped_draft_above_last_eight_rows(self):
+        text = " ".join("item-%03d" % i for i in range(72))
+        for width in (18, 38, 65):
+            draft = [("  " if i else "❯ ") + text[i:i + width] for i in range(0, len(text), width)]
+            self.assertGreater(len(draft), 8)
+            self.unknown(self.send([draft + CLEAR] * 5, message=text, literal=text))
+
+    def test_banner_is_not_clear_even_if_draft_takes_several_seconds(self):
+        for banner in (["Welcome to Antigravity", "Loading workspace…"],
+                       ["Starting…"], ["Loading 80%"], ["Loading 80 %"], ["$", "Unrecognized banner"],
+                       ["Loading ####"], [">", "Loading workspace…"], ["Current $"]):
+            for render in (1.0, 2.0, 4.8, 7.0):
+                with self.subTest(banner=banner, render=render):
+                    self.unknown(self.send(lambda t: banner if t < render else DRAFT))
+                    self.assertEqual(self.elapsed, 6.3)
+
+    def test_clipped_draft_containing_shell_echo_or_stale_prompt(self):
+        for marker in "$%#":
+            text = TASK * 90 + "copy " + marker + " " + (TASK * 2)[:60]
+            rows = ["  " + text[-80:]] + ["  continuation"] * 12
+            for tail in ([], [">", "Opus 5.5"]):
+                self.unknown(self.send([rows + tail] * 5, message=text, literal=text))
+
+    def test_permission_wording_even_with_a_clear_prompt_and_wrapped_details(self):
+        for details in ([], ["  arguments"] * 12):
+            menu = ["Requesting permission for:", *details, "❯ 1. Allow once"]
+            for rows in (menu, CLEAR + menu):
+                self.unknown(self.send([rows] * 5))
+                self.unknown(self.send([CLEAR] + [rows] * 4))
+
     def test_alternating_paste_and_prompt_never_make_one_clear_frame(self):
         self.unknown(self.send([DRAFT, PASTE, DRAFT, PASTE, DRAFT]))
         self.assertEqual(self.captures, 5)
 
-    def test_clear_inside_window_and_just_after_deadline(self):
-        self.assertTrue(self.send([DRAFT] * 4 + [CLEAR])["ok"])
+    def test_two_consecutive_clear_observations_within_original_window(self):
+        self.assertEqual(self.send([DRAFT] * 3 + [CLEAR] * 2), OBSERVED)
         self.assertEqual(self.captures, 5)
+        self.unknown(self.send([CLEAR, DRAFT, CLEAR, DRAFT, CLEAR]))
+        self.unknown(self.send([DRAFT] * 4 + [CLEAR]))
         self.unknown(self.send([DRAFT] * 5 + [CLEAR]))
         self.assertEqual(self.captures, 5)
+        self.assertEqual(self.send([CLEAR, ["More output", *CLEAR]]), OBSERVED)
+        self.assertEqual(self.elapsed, 1.5)
 
     def test_missing_captures_and_lost_acknowledgements(self):
         for failed in ([], com8_seat.SeatUnavailable("unavailable"),
@@ -96,14 +149,20 @@ class Submit(unittest.TestCase):
 
     def test_shell_output_and_literal_sanitization(self):
         raw = TASK.replace(" ", "\n", 1) + "\x1b"
-        self.assertEqual(self.send(["shell output\n$ ".splitlines()], message=raw),
-                         {"ok": True, "sent": True})
-        self.assertEqual(self.captures, 1)
+        for frame in (["shell output", "$ "], ["Welcome to shell", "host % "],
+                      ["bash-3.2$ " + TASK], ["host# " + TASK, "done", "host# "]):
+            self.assertEqual(self.send([frame] * 2, message=raw, command_name="bash"), OBSERVED)
+            self.assertEqual(self.captures, 2)
+        self.unknown(self.send([["$ " + TASK, "> "]] * 5, command_name="bash"))
         self.assertFalse(com8_seat.SeatDriver._cmd_is_agent("agy"))
 
     def test_cli_treats_old_uncertain_receipts_as_unknown(self):
         old = {"ok": False, "sent": True, "confirmed": False, "err": "staged but not submitted"}
         for reply, code in ((old, 2), (com8_seat.submission_unknown(), 2),
+                            (OBSERVED, 0), (dict(OBSERVED, enter_acknowledged=1), 2),
+                            (dict(OBSERVED, delivery_verified=True), 2),
+                            (dict(OBSERVED, confirmed=True), 2),
+                            (com8_seat.submission_unknown(entered=True), 2),
                             ({"ok": True, "sent": True, "confirmed": False}, 2),
                             ({"ok": True, "sent": True, "err": {}}, 2),
                             ({"ok": True, "sent": False}, 2), ({"ok": True}, 2),
@@ -114,9 +173,16 @@ class Submit(unittest.TestCase):
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 self.assertEqual(com8.cli_call(["seat", "send", "%7", "--", TASK]), code)
             call.assert_called_once_with({"op": "seat", "sub": "send", "seat": "%7", "text": TASK})
-            self.assertEqual(out.getvalue(), "" if code else "sent\n")
+            good = "sent (tmux acknowledged one Enter, delivery unverified)\n" if reply == OBSERVED else "sent\n"
+            self.assertEqual(out.getvalue(), "" if code else good)
             if code == 2:
                 self.assertEqual(err.getvalue().strip(), com8_seat.submission_unknown()["err"])
+
+    def test_adopt_preserves_uncertainty_after_lost_staging_ack(self):
+        with patch.object(com8_seat, "adopt_pane", return_value=com8_seat.submission_unknown()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(com8.cli_call(["adopt", "reader", "--pane", "%7"]), 2)
+        self.assertIn("Submission unknown", err.getvalue())
 
     def test_lost_control_reply_after_request_is_not_a_safe_retry(self):
         for response in (socket.timeout(), ConnectionResetError(), b"", b"{\n", b"[]\n", b'{"ok":1}\n',
@@ -169,6 +235,8 @@ class Submit(unittest.TestCase):
         for extra in ({"sent": False}, {"confirmed": False}, {"submission": "unknown"}, {"err": {}}):
             self.unknown(send(lambda mid: {"ok": True, "ack": mid, "result": success, **extra}))
         self.assertEqual(send(lambda mid: {"ok": True, "ack": mid, "result": success}), success)
+        for receipt in (OBSERVED, com8_seat.submission_unknown(entered=True)):
+            self.assertEqual(send(lambda mid: {"ok": True, "ack": mid, "result": receipt}), receipt)
         self.assertEqual(send(lambda mid: refused), refused)
 
 

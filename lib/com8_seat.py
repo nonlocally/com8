@@ -90,14 +90,16 @@ class SeatUnavailable(SeatError):
     handler still catches it.)"""
 
 
-def submission_unknown(*, staged=False):
+def submission_unknown(*, staged=False, entered=False):
     # A lost acknowledgement can precede or follow execution. Only assert
     # literal staging when tmux actually acknowledged it.
     result = {"ok": False, "confirmed": False, "submission": "unknown",
               "err": "Submission unknown. Input may already be running. "
                      "Check the seat and task result before retrying. Do not resend automatically."}
-    if staged:
+    if staged or entered:
         result["sent"] = True
+    if entered:
+        result.update(enter_acknowledged=True, delivery_verified=False)
     return result
 
 
@@ -106,6 +108,16 @@ def submission_result(result):
     if not isinstance(result, dict):
         return submission_unknown()
     staged = result.get("sent") is True
+    # Legacy "sent" conveys neither how many Enters the daemon tried nor
+    # whether the application received the input. Never infer either fact.
+    if "enter_acknowledged" in result or "delivery_verified" in result:
+        if (not staged or result.get("enter_acknowledged") is not True
+                or result.get("delivery_verified") is not False):
+            return submission_unknown(staged=staged)
+        if result.get("ok") is False and result.get("submission") == "unknown":
+            return submission_unknown(entered=True)
+        if "confirmed" in result:
+            return submission_unknown(staged=staged)
     if "submission" not in result:
         if (result.get("ok") is True and staged and result.get("confirmed", True) is True
                 and "err" not in result):
@@ -364,22 +376,35 @@ class SeatDriver:
                 "tmux_server": self.server(observe=st not in ("dead", "unknown"))}
 
     # -- send discipline -------------------------------------------------------
-    @staticmethod
-    def _looks_clear(lines, probe):
-        """One post-Enter snapshot. A prompt glyph can also be history."""
-        if not any(line.strip() for line in lines):
+    @classmethod
+    def _looks_clear(cls, lines, probe, *, shell=False):
+        """Look for a clear prompt or shell echo in one full visible frame."""
+        screen = "\n".join(lines)
+        # This extra wording only inhibits a send result. It does not expand
+        # the set of menus that respond() can drive.
+        if _AFFORD.search(screen) and (
+                _PERM_ASK.search(screen) or re.search(r"\brequesting\s+permission\s+for\s*:", screen, re.I)):
             return False
-        bottom = "\n".join(lines)
-        if _PERM_ASK.search(bottom) and _AFFORD.search(bottom):
-            return False
+        # A progress bar ending in # or % and a clipped draft containing
+        # "$ command" are not shell evidence in an interactive client.
+        last = screen.rstrip().rsplit("\n", 1)[-1]
+        if shell and last.strip() == ">":
+            return False  # possible shell continuation prompt
+        shell_clear = shell and last.endswith(("$", "#", "%")) and not re.search(r"\d\s*%$", last)
         bare_prompt = False
-        for line in lines:
+        prompt_index = None
+        for index, line in enumerate(lines):
             row = line.strip()
             if not row:
                 continue
             prompt = row.startswith(("❯", ">", "›"))
             continuation = bare_prompt and line[0].isspace()
             bare_prompt = prompt and not row[1:].strip()
+            if prompt:
+                prompt_index = index if bare_prompt else None
+            # A command can still be running without a fresh shell prompt.
+            if shell and probe and any(marker + " " + probe in row for marker in "$%#"):
+                shell_clear = True
             if _PASTE_MARKER in row and (continuation or re.search(r"[❯›>]", row)):
                 return False
             if not (prompt or continuation):
@@ -388,7 +413,15 @@ class SeatDriver:
             # A wrapped prompt can contain less than the 60-character probe.
             if probe and text and (probe in text or probe.startswith(text)):
                 return False
-        return True
+        if shell:
+            return shell_clear
+        # A bare glyph above a startup banner may belong to earlier history.
+        # Require the last prompt to be empty and at the bottom or closed by
+        # a rule or a known footer. A banner alone never qualifies.
+        if prompt_index is None:
+            return False
+        below = [line.strip() for line in lines[prompt_index + 1:] if line.strip()]
+        return not below or bool(re.fullmatch(r"─{3,}", below[0])) or cls._claude_footer(below)
 
     def send(self, seat, text):
         if not self._pane_exists(seat):
@@ -400,28 +433,38 @@ class SeatDriver:
         # exit copy-mode if the pane is scrolled back
         if self._field(seat, "#{pane_in_mode}") == "1":
             self._tmux("send-keys", "-t", seat, "-X", "cancel")
+        # Once a shell starts a long command it may leave the foreground.
+        shell = self._field(seat, "#{pane_current_command}") in _SHELLS
         try:
             self._tmux("send-keys", "-t", seat, "-l", "--", msg, check=True)
         except (SeatUnavailable, UnicodeError):
             # A timeout can lose the acknowledgement after the literal write.
             return submission_unknown()
         time.sleep(0.3)
+        entered = False
         try:
             if self._tmux("send-keys", "-t", seat, "Enter").returncode:
                 return submission_unknown(staged=True)
+            entered = True
             # Keep the observation window, never retry Enter. A second key
             # could now select a tool approval or submit somebody else's draft.
             probe = msg.strip()[:60]
+            previous_clear = False
             for delay in (0.4, 0.8, 1.2, 1.6, 2.0):
                 time.sleep(delay)
-                tail = self._capture(seat, 8)
-                if not tail:
-                    return submission_unknown(staged=True)
-                if self._looks_clear(tail, probe):
-                    return {"ok": True, "sent": True}
+                # A wrapped draft or menu can begin well above the last
+                # eight rows. Use the viewport, never saved scrollback.
+                frame = self._capture(seat, None)
+                if not frame:
+                    return submission_unknown(entered=True)
+                clear = self._looks_clear(frame, probe, shell=shell)
+                if clear and previous_clear:
+                    return {"ok": True, "sent": True, "enter_acknowledged": True,
+                            "delivery_verified": False}
+                previous_clear = clear
         except (SeatError, UnicodeError):
             pass
-        return submission_unknown(staged=True)
+        return submission_unknown(staged=True, entered=entered)
 
     # -- spawn / read / wait / respond / interrupt -----------------------------
     def spawn(self, cmd, cwd=None, window_name=None):

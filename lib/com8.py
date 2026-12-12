@@ -1793,7 +1793,8 @@ class Com8:
                 if ack.get("ok") is False and "ack" not in ack and "result" not in ack:
                     return com8_seat.submission_result(ack)  # e.g. link refused seat control
                 if (ack.get("ok") is not True or ack.get("ack") != env["msg_id"]
-                        or any(key in ack for key in ("err", "sent", "confirmed", "submission"))):
+                        or any(key in ack for key in ("err", "sent", "confirmed", "submission",
+                                                      "enter_acknowledged", "delivery_verified"))):
                     return com8_seat.submission_unknown()
                 return com8_seat.submission_result(ack.get("result"))
             if not ack.get("ok"):
@@ -8239,7 +8240,8 @@ def cli_call(argv):
             req.update({"seat": sargs[0], "text": " ".join(text_args)})
             r = com8_seat.submission_result(_call(req))
             if r.get("ok"):
-                print("sent")
+                print("sent (tmux acknowledged one Enter, delivery unverified)"
+                      if r.get("enter_acknowledged") else "sent")
                 return 0
             sys.stderr.write(_err_text(r, "failed") + "\n")
             return 2 if r.get("submission") == "unknown" else 1
@@ -8430,7 +8432,7 @@ def cli_call(argv):
                 print("session in %s adopted '%s' (its sidecar confirms)" % (options.pane, options.name))
                 return 0
             sys.stderr.write(_err_text(result, "adoption unconfirmed") + "\n")
-            return 2 if result.get("sent") else 1
+            return 2 if result.get("sent") or result.get("submission") == "unknown" else 1
         return _cli_adopt(args)
     if op == "connect":
         return _cli_connect(args)

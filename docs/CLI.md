@@ -436,12 +436,22 @@ but cannot prevent that daemon from pressing Enter again.
 
 | Exit | What to do |
 | --- | --- |
-| 0, `sent` | COM8 saw no sign of the staged input in a terminal sample. Check the actual result before assuming the task ran. |
+| 0, `sent` | Check the actual task result. With the updated daemon, tmux acknowledged one Enter and two consecutive observations looked clear. Older daemons can return a bare `sent` after a single observation. |
 | 1 | Check the reported error, such as a missing seat or a refused link. |
 | 2, `Submission unknown` | The task may already be running. Inspect `com8 seat read %ID` and independent task output. Never automatically repeat the text or Enter. |
 
-An echoed prompt can look like a draft even while a tool runs. A late screen
-update, unreadable capture or lost reply can also leave submission uncertain.
+The updated daemon samples the full visible pane after Enter. It looks for
+an empty prompt and checks for a wrapped draft, paste marker or permission
+menu. It counts shell prompts and command echoes only when it observed a
+known shell before staging. It schedules up to 6.3 seconds of waits including
+staging. A startup banner alone or a single clear frame at the deadline leaves
+submission uncertain. A custom prompt may go unrecognized. An echoed prompt
+can also look like a draft even while a tool runs.
+
+The daemon can report `enter_acknowledged: true` with `delivery_verified: false`
+even on exit 2. This records tmux accepting the key. Only independent task
+evidence can establish what the application did. A lost reply may leave no
+keypress evidence at all.
 COM8 has no verified Antigravity composer boundary. The MCP tool
 `com8_seat_send` reports this uncertainty as an error with the same warning.
 
