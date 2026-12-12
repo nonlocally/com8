@@ -61,9 +61,11 @@ integer `correlation_version` 1.
 * **Idle client.** The first turn includes the reply instructions. Before
   sending B the fixture attaches an interactive `codex resume --no-daemon`
   to the seeded thread and checks the pane, client and idle composer twice.
-  After dispatch the controller only observes. A pass requires a distinct
-  turn with the queued message as its only user input, a successful tool
-  call and a completed answer. Observation allows 30 seconds for a new
+  After dispatch the controller only observes. The new root turn must
+  report `turn_attribution.turn_trigger` as `queue`. The queued message
+  must be its only user input. The check matches the assistant responses
+  to the completed items, including the final answer after the successful
+  tool call. Observation allows 30 seconds for a new
   turn and 90 seconds from queue acceptance for the completed transcript.
 * **Headless control.** After queue acceptance the controller explicitly
   resumes the thread with the reply instructions. This checks the worker's
@@ -77,8 +79,9 @@ remain untested.
 
 ## Offline checks and limits
 
-- `scripts/test-codex-idle.py` checks framed input, turn order, tool
-  evidence and attribution. `scripts/test-codex-seat-handoff.py` uses a
+- `scripts/test-codex-idle.py` checks queue attribution, framed input, turn
+  order, tool evidence and agreement between transcript records.
+  `scripts/test-codex-seat-handoff.py` uses a
   deterministic worker to compare held mail with an active unread wait.
 - `scripts/test-com8-consult-routing.py` uses a real Unix socket with
   a simulated Claude receiver. It checks held mail, a correlated reply

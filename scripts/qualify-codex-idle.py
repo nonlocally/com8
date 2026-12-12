@@ -48,77 +48,137 @@ def check_input(text, sent, sender, hub, expected):
             "unexpected challenge body, boundary or return address")
 
 
-def idle_receipt(rows, thread, sent, sender, hub, expected, completed_reply, prior_turn):
+def queue_turn(rows, prior, previous):
+    """Codex 0.177.1 records exactly what triggered an attached session's turn."""
+    require(rows and rows[0]["type"] == rows[-1]["type"] == "event_msg", "unbounded turn")
+    start, end = rows[0]["payload"], rows[-1]["payload"]
+    turn, origin = start.get("turn_id"), start.get("turn_attribution")
+    require(start.get("type") == "task_started" and end.get("type") == "task_complete"
+            and isinstance(turn, str) and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", turn)
+            and turn != prior and start.get("root_turn_id") == turn == end.get("root_turn_id")
+            and isinstance(origin, dict) and origin.get("turn_trigger") == "queue"
+            and origin.get("turn_id") == origin.get("root_turn_id") == turn
+            and "parent_turn_id" in origin and origin["parent_turn_id"] is None,
+            "expected one distinct queue-triggered root turn")
+    sequence = [previous, *rows] if previous is not None else rows
+    if any("ordinal" in row for row in sequence):
+        first = sequence[0].get("ordinal")
+        require(type(first) is int and first >= 0 and all(type(row.get("ordinal")) is int and
+                row["ordinal"] == first + i for i, row in enumerate(sequence)), "discontinuous rollout")
+    return turn
+
+
+def one_text(record, kinds):
+    content = record.get("content")
+    require(isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
+            and content[0].get("type") in kinds and isinstance(content[0].get("text"), str),
+            "expected a single text part")
+    return content[0]["text"]
+
+
+def idle_receipt(rows, thread, sent, sender, hub, expected, completed_reply, prior_turn, previous=None):
     """Check the supported Codex rollout schema. Unknown turn evidence is unqualified."""
-    starts = [e for e in events(rows) if e.get("type") == "task_started"]
-    require(len(starts) == 1 and starts[0].get("turn_id") and starts[0]["turn_id"] != prior_turn,
-            "expected one distinct follow-up turn")
-    turn = starts[0]["turn_id"]
+    turn = queue_turn(rows, prior_turn, previous)
     phase, message, call = "waiting", None, None
     dispatches, pending = set(), None
+    completed, assistant = set(), None
+    markers = expected.split()
     for row in rows:
         kind, p = row["type"], row["payload"]
-        require(p.get("thread_id", thread) == thread and p.get("turn_id", turn) == turn,
-                "unexpected thread or turn")
+        for record in (row, p, p.get("item", {}), p.get("turn_attribution", {})):
+            require(isinstance(record, dict) and record.get("thread_id", thread) == thread
+                    and record.get("turn_id", turn) == record.get("root_turn_id", turn) == turn
+                    and record.get("turn_trigger", "queue") == "queue" and record.get("parent_turn_id") is None,
+                    "conflicting thread, turn or trigger")
         event = p.get("type")
+        require(p.get("status", "completed") == "completed" and not p.get("error"), "unsuccessful rollout event")
+        # Each completed AgentMessage in this rollout format has one raw response.
+        if assistant is not None:
+            require(kind == "response_item" and event == "message" and p.get("role") == "assistant"
+                    and p.get("status") == "completed" and p.get("phase") == assistant["phase"]
+                    and p.get("id") == assistant["id"]
+                    and one_text(p, ("output_text",)) == one_text(assistant, ("Text", "text")),
+                    "missing or conflicting assistant response")
+            assistant = None
+            continue
+        if phase in ("waiting", "started") and message is None and not (event == "message" and p.get("role") == "user"):
+            require(not any(marker in json.dumps(p) for marker in markers), "marker disclosed in client context")
         if kind == "response_item":
             if event == "message" and p.get("role") == "user":
-                require(phase == "started" and message is None and len(p["content"]) == 1
-                        and p["content"][0]["type"] == "input_text", "additional follow-up input")
-                message = p["content"][0]["text"]
+                require(phase == "started" and message is None, "additional follow-up input")
+                message = one_text(p, ("input_text",))
                 check_input(message, sent, sender, hub, expected)
             elif event in ("custom_tool_call", "custom_tool_call_output"):
                 # Codex can use separate discovery and invocation wrappers.
                 key = p.get("call_id")
                 if event == "custom_tool_call":
                     require(phase == "received" and p.get("name") == "exec" and pending is None
-                            and isinstance(key, str) and key and key not in dispatches and len(dispatches) < 2,
+                            and isinstance(key, str) and key.strip() and key not in dispatches and len(dispatches) < 2,
                             "unexpected dispatcher")
                     dispatches.add(key)
                     pending = key
                 else:
                     require(pending and key == pending, "unmatched dispatcher result")
+                    if phase == "received":
+                        require(markers[0] not in json.dumps(p), "discovery supplied the remembered value")
                     pending = None
+            elif event == "reasoning":
+                require(phase in ("received", "replied"), "misplaced reasoning")
             else:
-                require(event in ("additional_tools", "reasoning") or
-                        (event == "message" and p.get("role") in ("developer", "assistant")),
-                        "unexpected response item")
+                require(phase == "started" and message is None and p.get("role") == "developer"
+                        and event in ("additional_tools", "message"), "unexpected response item")
         elif kind == "event_msg":
             if event == "task_started":
+                require(phase == "waiting", "duplicate turn start")
                 phase = "started"
             elif event == "item_completed":
                 require(p.get("thread_id") == thread and p.get("turn_id") == turn, "unbound follow-up item")
                 item = p["item"]
+                key = item.get("id")
+                require(isinstance(key, str) and key.strip() and key not in completed
+                        and item.get("status", "completed") == "completed" and not item.get("error"),
+                        "invalid or duplicate completed item")
+                completed.add(key)
                 if item["type"] == "UserMessage":
-                    require(phase == "started" and message and len(item["content"]) == 1
-                            and item["content"][0].get("text") == message, "unexpected submitted input")
+                    require(phase == "started" and message and one_text(item, ("text",)) == message,
+                            "unexpected submitted input")
                     phase = "received"
                 elif item["type"] == "McpToolCall":
                     require(phase == "received" and (not dispatches or pending) and item.get("server") == gate["SERVER"]
-                            and item.get("tool") == "bus_reply" and item.get("id")
+                            and item.get("tool") == "bus_reply"
                             and item.get("arguments") == {"id": sent["id"], "from": "self",
                                                           "hub": hub, "message": expected},
                             "unexpected worker tool call")
                     call = item
                     phase = "replied"
-                elif item["type"] == "AgentMessage" and item.get("phase") == "final_answer":
-                    require(phase == "replied" and pending is None and len(item["content"]) == 1
-                            and item["content"][0].get("text") == "DONE", "wrong final answer")
-                    phase = "answered"
+                elif item["type"] == "AgentMessage":
+                    assistant = item
+                    if item.get("phase") == "final_answer":
+                        require(phase == "replied" and pending is None and one_text(item, ("Text", "text")) == "DONE",
+                                "wrong final answer")
+                        phase = "answered"
+                    else:
+                        require(phase in ("received", "replied") and item.get("phase") == "commentary",
+                                "unexpected agent message")
                 else:
-                    require(phase in ("received", "replied") and (item["type"] == "Reasoning" or
-                            (item["type"] == "AgentMessage" and item.get("phase") == "commentary")),
+                    require(phase in ("received", "replied") and item["type"] == "Reasoning",
                             "unrecognized completed item")
             elif event == "task_complete":
                 require(phase == "answered" and p.get("turn_id") == turn and p.get("last_agent_message") == "DONE",
                         "incomplete worker reply")
                 phase = "complete"
             else:
-                require(event == "token_count", "unexpected follow-up event")
+                require(event == "token_count" and phase in ("received", "replied", "answered"),
+                        "unexpected follow-up event")
+        elif kind in ("turn_context", "world_state"):
+            require(phase == "started" and message is None, "misplaced client context")
         else:
-            require(kind in ("turn_context", "world_state", "token_usage_record"), "unexpected rollout record")
+            require(kind == "token_usage_record" and phase in ("received", "replied", "answered"),
+                    "unexpected rollout record")
     require(phase == "complete", "incomplete follow-up")
-    return completed_reply(call, sent, sender)
+    receipt = completed_reply(call, sent, sender)
+    require(receipt["id"] != sent["id"], "reply cannot be its own parent")
+    return receipt
 
 
 class IdleSeat:
@@ -256,8 +316,9 @@ class IdleSeat:
                 self.report["new_turn"] = True
             if "task_complete" in kinds:
                 receipt = idle_receipt(delta, self.thread, sent, sender, hub, expected,
-                                       completed_reply, self.prior_turn)
+                                       completed_reply, self.prior_turn, self.prefix[-1])
                 self.report["only_followup_input"] = "queued bus message"
+                self.report["turn_trigger"] = "queue"
                 return receipt
             time.sleep(.3)
         self.report["new_turn"] = started
