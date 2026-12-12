@@ -126,6 +126,8 @@ KEYBOARD_TO = """
 import json
 typed = %r
 class Keyboard:
+    def pane_identity(self, seat):
+        return {"seat": seat, "pane_pid": 310, "tmux_server": {"pid": 300, "socket_path": "/fixture/tmux"}}
     def is_agent_seat(self, seat):
         return True
     def state(self, seat):
@@ -754,6 +756,7 @@ class ClaimSessionTest(unittest.TestCase):
         self.assertEqual(self.identity("alice")["route"]["session"]["pid"], native.pid)
 
     def test_spawning_or_seating_a_worker_under_the_name_ends_the_binding(self):
+        self.start_changed_daemon(KEYBOARD_TO % str(self.temp / "typed.jsonl"))
         session = Session(self, "a")
         self.assertEqual(session.claim_through_mcp("worker")["rc"], 0)
         self.send("worker", "while the session holds the name")

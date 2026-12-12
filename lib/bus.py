@@ -830,7 +830,8 @@ def identity(target="self", session=None, kind=None, name=None):
         if (thread != os.environ.get("CODEX_THREAD_ID") and thread not in idx and
                 not next((home / "sessions").glob("**/*%s.jsonl" % thread), None)):
             raise BusError("Codex thread does not exist locally; registration never creates a replacement")
-        binary = shutil.which("codex")
+        from codex_path import local_codex
+        binary = local_codex()
         if not binary:
             raise BusError("codex CLI is required for an existing-session queue adapter")
         check = subprocess.run([binary, "queue", "--help"], capture_output=True, text=True, timeout=10)
@@ -2115,14 +2116,15 @@ def mailbox_append(record, envelope):
             conv_id = envelope.get("conversation_id") if isinstance(envelope.get("conversation_id"), str) else ""
             raw_msg = envelope.get("message")
             message_text = raw_msg if isinstance(raw_msg, str) else str(raw_msg if raw_msg is not None else "")
-            return {
+            entry = {
                 "seq": seq_num,
                 "received_at": now,
                 "kind": "dm",
                 "msg_id": msg_id,
-                "bus": str(envelope.get("bus") or ""),
+                "bus": envelope.get("bus") if isinstance(envelope.get("bus"), str) else "",
                 "hub": hub,
                 "agent_id": agent_id,
+                "target": envelope.get("target"),
                 "conversation_id": conv_id,
                 "sender": dict(sender),
                 "message": message_text,
@@ -2130,6 +2132,13 @@ def mailbox_append(record, envelope):
                 "verified_device_id": verified_device_id,
                 "is_event_guest": is_guest,
             }
+            # Shared with nl-bus. Only an absent key means an older envelope.
+            # Preserve null and invalid types so matchers can reject them.
+            # reply_to identifies this delivery and cannot supply its parent.
+            for field in ("correlation_version", "in_reply_to"):
+                if field in envelope:
+                    entry[field] = envelope[field]
+            return entry
 
         def _append_entry_durable(entry_obj):
             line_bytes = (json.dumps(entry_obj, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")

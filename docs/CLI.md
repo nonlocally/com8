@@ -14,7 +14,8 @@ a substitute agent or target another route silently.
 | `com8 model run CONNECTION --cli claude` | Launch the client with that model, preserving ordinary defaults. |
 | `com8 send NAME MESSAGE` | Durable mail. |
 | `com8 inbox NAME` | Stored JSONL inbox; reading does not imply acknowledgement. |
-| `com8 ask NAME QUESTION --timeout SEC` | Existing durable request/reply path. |
+| `com8 ask [--strict] NAME --from ASKER --timeout SEC --json -- QUESTION` | Wait for a durable reply. Use `--strict` to require the supplied token, expected sender and return route. |
+| `com8 ask-strict NAME --from ASKER --timeout SEC --json -- QUESTION` | Require a strict reply using a command that an older CLI will refuse. |
 | `com8 seat ls` | Execution endpoints for the configured seat driver. |
 | `com8 seat ls --json` | Seats plus the configured tmux selector and observed server socket/PID. |
 | `com8 seat spawn --json -- 'bash --norc --noprofile'` | Start a seat and return its pane ID and server coordinates. |
@@ -28,6 +29,8 @@ a substitute agent or target another route silently.
 | `com8 bus reply MSG_ID [--from AGENT] -- ANSWER` | Reply within an existing bus conversation (`--from` accepts registered Claude, Codex, or mailbox agent names/IDs). |
 | `com8 bus retire [TARGET]` | Leave every bus, stop worker heartbeats/polling, clear any mailbox summary entry, and release registration quota. |
 | `com8 bus worker install\|uninstall\|status [--dry-run]` | Manage the supervised outbound bus worker (macOS `com.communicate.bus-worker` LaunchAgent or Linux `com8-bus-worker.service` systemd user unit). |
+| `com8 native codex run --request-id ID --dir DIR [--resume PRIOR_ID] --stdin` | Run a local read-only task and [save its attributed answer](CODEX-RUN.md). |
+| `com8 native codex result --request-id ID` | Retrieve the saved status and answer without launching a worker. |
 | `com8 native agents` | Existing native socket/SSH routing table. |
 | `com8 native route NAME MESSAGE` | Native session route. |
 | `com8 profile preview --terminal --mesh` | Preview optional configuration. |
@@ -79,6 +82,18 @@ qualification limits. These commands require release 0.5 or later
 - **Submitted:** a provider socket, queue or terminal accepted input; retain any
   uncertainty about consumption.
 - **Replied:** a response correlated to the request arrived.
+
+When sending from a bus mailbox, save the hub, bus, mailbox ID, worker ID and
+send receipt. After a disconnect, run `com8 bus --hub URL inbox MAILBOX_ID --all --json`
+to read retained mail without advancing the cursor. Verify the hub and bus.
+The local `agent_id` and broker `target` must both identify the receiving mailbox.
+Match `sender.id` to the worker ID in the send receipt's `target`. Require the
+integer `correlation_version` 1 on both records, the receipt's `conversation_id`,
+and `in_reply_to` equal to the receipt's `id`. Deduplicate by `msg_id`. The
+mailbox preserves missing fields, nulls and malformed versions separately.
+Leave these unverified, including boolean and floating-point values that
+some languages compare equal to 1. Save the result
+before acknowledging it because compaction can remove acknowledged mail.
 
 A session with a socket has its mail pushed, and the identity's read cursor moves
 when the socket accepts it. A Claude Code session is pushed a name's mail when it
@@ -133,6 +148,58 @@ a reply is never dropped, and a session that asked may see the answer twice. A
 delivered ask ends with how to answer:
 `communicate com8 reply TOKEN "<answer>" --from NAME`, and the `com8_reply` MCP
 tool with its arguments `token`, `from` and `message`.
+
+For assignments, use `com8 ask-strict` or MCP `com8_ask_strict`. Both
+require a correlated reply without an extra option. Before sending, check
+the connected server's `tools/list` for the exact name `com8_ask_strict`.
+If absent, stop. Several builds report version `0.7.1`, and older servers
+can discard `strict: true` on `com8_ask` and deliver an ordinary question.
+Never retry a required match through that tool. The distinct command also
+lets an older CLI or daemon refuse before dispatch. Updated clients still
+accept `com8 ask --strict` and the `strict` option on `com8_ask`.
+
+Confirm the intended device with `com8_status` and the identity with
+`com8_agents`. For example, to pin a task to `reviewer` on the local
+device `desk`, call `com8_ask_strict` with these arguments.
+
+```json
+{"target":"reviewer@desk","from":"controller","message":"Review this result","timeout":90}
+```
+
+Check `ok`, `strict` and `correlated` are true, `reply_mode` is `explicit`,
+`target` is `reviewer@desk`, `from` is `reviewer`, `local_device` is
+`desk` and `via` is null. For a remote task, pin the link in the target
+and require that link in `via`. For qualified targets the named command
+reads `local_device` from the daemon before delivery.
+A fleet reply can qualify the sender with the link name.
+
+The worker must send a nonempty answer
+with the full return token and its expected name. For a linked device, the
+arrival link, destination and correlation ID must match the original request.
+The remote name `unknown` is reserved because older peers use it for missing
+senders. Sender names are self-reported. These checks do not authenticate
+the author. Claude and Codex consultations use the same strict matching.
+A bare name can resolve to a known proxy. For a strict ask addressed to
+`name@this-device`, a proxy to a different device is refused before sending.
+
+Ordinary asks still accept plain mail as a best-effort answer to the oldest
+unanswered ordinary request whose deadline has not passed. Linked peers
+that both support question markers keep incoming questions out of that
+fallback. An older peer may send a question as plain
+mail. A successful JSON result includes the original `target`, declared
+`from`, `via` (the incoming link, or `null` locally), `strict`, `reply_mode`
+(`explicit` or `natural`) and `correlated`. Plain mail and explicit replies
+that fail the full match have `correlated: false`. The outgoing `corr`
+identifies the question even in that case. For a required match, check
+that `strict` and `correlated` are both true and confirm the target.
+Treat results from older daemons without those fields as unverified.
+Use a positive, finite timeout in seconds. The reply deadline includes time
+spent on delivery. Late replies remain in the inbox.
+
+Pass `--from NAME` and `--timeout SEC` as separate arguments. The flags
+`--strict` and `--json` take no values. The CLI rejects missing values and
+forms such as `--strict=true` before sending. Put literal question text after
+`--` to preserve words that look like options.
 
 An agent without a socket pulls: `com8 wait NAME --unread`
 hands over the mail the identity has not been given yet, or waits for the next
@@ -217,12 +284,19 @@ arrives unread and is handed over. A session that holds such a name is pushed
 all of its mail, as before, and mail it was pushed is not announced later as
 older mail.
 
-The daemon refuses a pull for a name not claimed on this device as a local
-identity (a proxy included), for a boxed identity, for one whose seat has the
-keyboard relay on, for a name whose session record names a running process
-with a socket file, and for a name bound to a live session by its `com8_claim`:
-their mail goes elsewhere. The check is repeated while a pull waits and ends it. A name whose session is down for a moment is not refused, and
-the mail held for that session can be pulled in the gap.
+Only a locally claimed identity can pull mail. The daemon refuses
+`wait --unread` while a launch is in progress, a container or keyboard
+relay owns delivery, or a live session receives mail through its native
+name or `com8_claim`. The daemon repeats these checks while a pull waits.
+
+For an ordinary session, a pull can take held mail while the session is
+offline. A managed Claude launch keeps its route even when the session
+record disappears. The daemon refuses the whole pull and leaves the cursor
+unchanged, including when a managed route appears during a session check.
+Use `com8 inbox NAME` for inspection. Once the original route is verified
+and ready again, queued mail drains in order. A plain wait skips pinned
+questions. After release and reclaim, a pull can receive a quarantine
+marker and later mail. Only its acknowledgement advances the cursor.
 
 One caller at a time pulls for a name. A second caller is refused: at once when
 the holder ends its wait in the ordinary way, and otherwise after about 12 to 17
@@ -260,6 +334,77 @@ the exact session. Screen capture is execution observation, not an agent reply.
 Native filesystem/SSH trust, broker membership, and remote seat control are separate
 capabilities. A bus invitation does not authorize arbitrary shell control. A pane
 is not a container; select isolation explicitly when needed.
+
+## Verify a new worker
+
+For a built-in `--cli claude` or `--cli codex` launch, the CLI resolves the
+executable on its own PATH before sending the command to the daemon. This
+avoids selecting another installed version on an older tmux server. An
+explicit `COM8_CLAUDE_CMD`, `COM8_CODEX_CMD`, model connection or raw
+command owns its executable selection. Codex still needs its exact native
+thread ID for queue delivery.
+
+`com8 spawn reviewer --cli claude --cwd "$PWD" --json` passes the name at
+launch. Automatic adoption observes the seat without typing into it. Use
+a Claude client that supports `--name`. A custom Claude command must set
+its own matching name. Older daemons reject the new verified launch
+operations. Use a matching CLI and daemon and leave active workers intact.
+
+Check `adopted` and `adoption.status` in the JSON result. A seat can start
+successfully while the client is still on a trust or login screen. A
+`verified` observation requires an empty composer and a single live Claude
+endpoint in the launched pane's process tree. The result includes the PID
+and session ID observed at verification. Recheck the current route before
+sending work. Only a correlated answer demonstrates that the worker
+handled the request.
+
+The daemon holds mail during launch and while it cannot confirm the route.
+`blocked` covers login and approval menus. `timeout` means the client did
+not become ready within the boot window. For either, inspect the returned
+seat on the recorded tmux server. When the prompt clears or work finishes,
+run `com8 spawn reviewer --recheck --json` with the original name. This
+observes the same pane without starting a client or sending keys. A
+successful check lets the daemon drain held mail. A Claude worker started
+by an explicit `restart` also needs a recheck. Restart binds a live replacement
+and records its server and pane process together. It retires the previous pane
+only when idle, still owned and on the same server as the replacement.
+A saved record without a pane PID or complete server identity leaves the
+old pane running. The CLI refuses a daemon without guarded restart support.
+If the bind fails, inspect the returned pane before retrying. An unbound
+replacement may still be running.
+
+Manual `seat bind` requires a live pane ID on the configured server and
+refuses a pane already bound to another name. Binding keeps the saved restart
+command but gives restart no authority to retire the manually selected pane.
+Keyboard relay consent applies to the measured server and pane process.
+Older relay records without those observations hold mail until the owner
+checks the pane and explicitly binds it again with `--relay`.
+
+`wrong_session`, `changed` and `ambiguous` require investigation. Inspect
+`com8 status --json` and the saved messages with `com8 inbox NAME` before
+retrying. Rebinding a pane cannot confirm a Claude launch. An explicit
+`com8 adopt NAME --pane %ID` can rename a session through its empty
+composer and is separate from launch verification.
+
+A Claude `fan` group includes only verified members. A later `consult`
+can recheck a blocked consultant and refuses a different command, model
+connection or previously verified conversation. Claude and Codex consultations
+require a nonempty answer with the full reply token and expected sender name.
+Names are self-reported. A Codex seat still needs a delivery path. For
+either provider, the CLI refuses a daemon without full-token support.
+
+A queued native Claude question stays pinned to its original route. While
+the managed session is unavailable or blocked, mail waits. When a verified
+replacement takes over, COM8 archives the stale question and continues
+with later mail. A replacement relay or a pull after reclaim can also
+quarantine a native question. Look for `consult_state: "quarantined"` and
+the original message ID in `com8 inbox NAME`. The complete record stays
+on that device under `$COM8_STATE/mail/NAME/quarantine/` in the file named
+by `consult_archive`. The archive does not count as a delivered answer.
+If a write left an incomplete JSON object, COM8 saves the fragment in
+the same directory. A `mail_state: "damaged"` marker names the file in
+`archive`. Automatic delivery withholds the fragment because the missing
+part might contain the route pin.
 
 ## Terminal server coordinates
 

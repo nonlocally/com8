@@ -39,6 +39,9 @@ checkout-hook suppression, failure cleanup, and development provenance.
 
 ## Qualification
 
+See the [combined candidate notes](RELEASE-CANDIDATE.md) for the worker,
+seat and reply changes. Qualify all three together from the same archive.
+
 1. Run affected native/bus/durable/seat suites and integration tests.
 2. Validate manifests, skills and CLI/MCP from the packed runtime.
 3. Exercise fresh/repeat setup, upgrade, failed activation, rollback, selective

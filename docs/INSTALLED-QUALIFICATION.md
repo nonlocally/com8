@@ -22,6 +22,24 @@ uninstall/reinstall preserving mail, and profile preview/install/repeat/uninstal
 reinstall preserving user edits and private overlays. Provider, network, Git,
 package-manager, service-manager and tmux commands are blocked; attempts fail the
 run. No user services or current terminal sessions are changed.
+
+Use the runner from the candidate revision. The candidate must support the
+combined [worker, seat and reply changes](RELEASE-CANDIDATE.md). The runner
+checks the installed payload even when a previous release reports the same
+version. Only the candidate has to pass the new capability checks.
+
+- A private writer delivers synthetic Bus envelopes and a fresh installed CLI
+  reads them back. The test includes duplicate delivery, an unrelated target,
+  another sender with the same name, another parent or conversation, and
+  absent, null and malformed versions. Reading must leave the cursor untouched.
+- The installed MCP server must expose `codex_run`, `codex_result`,
+  `com8_ask_strict` and the boolean `strict` option on `com8_ask`.
+  The runner calls the dedicated tool without a flag and pins the target to
+  the fixture device. A real local strict ask must ignore
+  ordinary mail, a bare ID and a wrong sender before accepting the full reply
+  from the requested identity. The installed CLI must also refuse to recheck
+  an identity with no recorded Claude launch without starting a new client.
+
 Fresh login and non-login Bash startup must resolve helpers from the installed
 profile; fresh zsh is checked to remain unchanged. Profile configuration and
 ownership/backups must be private to the owner.
