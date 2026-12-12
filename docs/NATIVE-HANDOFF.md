@@ -75,12 +75,13 @@ or handoff, COM8 checks that the directory still matches. Editing files
 within it is fine. Replacing it with another directory, a file or a link
 prevents the operation. A workspace mismatch before submission leaves the
 request ID available for retry after restoring the original directory.
-If the directory changes during execution, COM8 keeps any verified answer
-and marks ownership uncertain.
+If the directory no longer matches after execution, COM8 keeps any
+verified answer and marks ownership uncertain.
 
-These checks cannot detect inode reuse or prevent a change between
-validation and launch. Keep the directory in place during transfer and
-recheck the project before using the separate terminal.
+These checks can miss inode reuse or a temporary replacement restored
+between observations. They cannot prevent a change between validation
+and launch. Keep the directory in place during transfer and recheck the
+project before using the separate terminal.
 
 Codex additionally compares the identity, size and timestamps of the one
 matching local session file. An external edit can invalidate the checkpoint
