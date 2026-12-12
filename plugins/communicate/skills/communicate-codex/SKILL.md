@@ -32,8 +32,13 @@ This path requires a signed-in local Codex CLI supporting `--ignore-user-config`
 Local native commands and new Codex bus registrations search `COMM_CODEX_PATH`
 first, then the caller's `PATH`, then the usual local and standalone install
 directories. Existing registrations retain the executable they probed.
-It skips the user's configuration. If a specific model or profile is required,
-use a route that supports that selection.
+It skips the user's configuration. Pass a Codex model ID as `model` and
+a supported reasoning level as `effort` when needed. Both are optional.
+Check the active MCP schema first. Older servers can silently ignore new
+fields. Compare `requested_model` and `requested_effort` with the choices
+you sent. They record the request only. The CLI equivalents are `--model`
+and `--effort`. Repeat desired choices on each resume and preserve them
+when replaying an ID. Named profiles and connections require another route.
 
 ```sh
 communicate codex run --request-id review-1 --dir "$PWD" --timeout 120 --stdin <<'TASK'

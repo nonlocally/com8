@@ -34,6 +34,7 @@ version. Only the candidate has to pass the new capability checks.
   absent, null and malformed versions. Reading must leave the cursor untouched.
 - The installed MCP server must expose `codex_run`, `codex_result`, `agy_run`, `agy_result`,
   `com8_ask_strict` and the boolean `strict` option on `com8_ask`.
+  The `codex_run` schema must advertise optional `model` and `effort` inputs.
   The runner calls the dedicated tool without a flag and pins the target to
   the fixture device. A real local strict ask must ignore
   ordinary mail, a bare ID and a wrong sender before accepting the full reply
