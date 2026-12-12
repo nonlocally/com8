@@ -230,6 +230,11 @@ const busTarget = z.string().min(1).max(256).regex(/^[^-\x00-\x1f\x7f][^\x00-\x1
 const codexThread = z.string().regex(/^[A-Za-z0-9._-]+$/, "a codex thread name uses letters, digits and . _ - only");
 const nativeRequestId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/, "use 1–64 letters, digits, _ or -, starting with a letter or digit");
 const nativeProvider = z.enum(["codex", "agy"]);
+// Reject text that would change when Node encodes argv or stdin as UTF-8.
+// A replacement character in a directory can select a different workspace.
+const nativeTextRefusal = (args) => Object.values(args).some(
+  (v) => typeof v === "string" && !v.isWellFormed()
+) ? "Native turn arguments must contain well-formed Unicode." : null;
 const codexTurn = {
   request_id: nativeRequestId.describe("unique ID for this task, including each follow-up"),
   dir: z.string().startsWith("/").describe("absolute local project directory"),
@@ -258,6 +263,7 @@ function nativeTurn(provider, action) {
   return {
     // Keep the original agy_run input contract. New calls reject unknown fields.
     schema: !submit && provider === "agy" ? shape : z.object(shape).strict(),
+    refusal: nativeTextRefusal,
     argv: (a) => [provider, action, "--request-id", a.request_id, "--dir", a.dir,
       ...(a.resume ? ["--resume", a.resume] : []), ...(a.model ? ["--model", a.model] : []),
       ...(a.effort ? ["--effort", a.effort] : []), "--timeout", String(a.timeout ?? 120),

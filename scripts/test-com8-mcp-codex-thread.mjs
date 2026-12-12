@@ -139,7 +139,7 @@ try {
 
   const project = path.join(temp, "project");
   mkdirSync(project);
-  const task = { request_id: "review_1", dir: project, message: "--resume 'quotes' $(pwd)\nline two Ω\n" };
+  const task = { request_id: "review_1", dir: project, message: "--resume 'quotes' $(pwd)\nline two Ω 🔬\n" };
   const invoke = (name, args) => rpc("tools/call", { name, arguments: args });
   const getJSON = async (name, args) => {
     const { error, result } = await invoke(name, args);
@@ -176,6 +176,20 @@ try {
     const rejected = await invoke("codex_run", { ...task, ...invalid });
     assert(rejected.error || rejected.result.isError, JSON.stringify(invalid));
     assert.equal(listing(), before, "invalid task must not change state");
+  }
+  // UTF-8 encoding would silently turn a lone UTF-16 surrogate into U+FFFD.
+  // Such a directory can really exist, so rejection must precede CLI launch.
+  const replacement = path.join(temp, "replacement-\uFFFD");
+  mkdirSync(replacement);
+  for (const name of ["codex_run", "agy_run", "codex_submit", "agy_submit"]) {
+    for (const bad of [{ message: "task\uD801" }, { model: "x\uDFFF" },
+      { dir: path.join(temp, "replacement-\uD800") }]) {
+      const before = listing();
+      const args = { ...task, model: "fixture", request_id: "ill_formed", ...bad };
+      const answer = await invoke(name, args);
+      assert(answer.error || answer.result.isError, name + " accepted non-Unicode input");
+      assert.equal(listing(), before, "invalid Unicode reserved a request");
+    }
   }
   const first = await getJSON("codex_run", task);
   assert.equal(first.status, "completed");
