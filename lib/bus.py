@@ -205,11 +205,15 @@ def attribution(result):
             if key in result}
 
 
-def state_dir():
+def state_path():
     base = (os.environ.get("COMM_STATE")
             or os.environ.get("COMMUNICATE_STATE_DIR")
             or str(Path(os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")) / "communicate"))
-    root = Path(base) / "bus"
+    return Path(base) / "bus"
+
+
+def state_dir():
+    root = state_path()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.is_symlink() or root.stat().st_uid != os.getuid():
         raise BusError("bus state directory must be owned by this user")
@@ -1699,6 +1703,13 @@ def codex_dispatch(root, record, message_id, team):
             if (st.st_uid != os.getuid() or st.st_mode & 0o077 or
                     not (stat.S_ISDIR(st.st_mode) if item == root else stat.S_ISREG(st.st_mode))):
                 return None
+        # SQLite mode=ro can create auxiliary files for a WAL database.
+        # Only read the normal rollback-journal format used by this worker.
+        # https://www.sqlite.org/fileformat.html (header offsets 18 and 19)
+        with path.open("rb") as raw:
+            header = raw.read(20)
+        if header[:16] != b"SQLite format 3\0" or header[18:] != b"\x01\x01":
+            return None
         with contextlib.closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
             row = db.execute("""SELECT c.binding,c.submission,c.digest,c.at FROM codex_dispatch_v1 c
                 JOIN delivered d USING(hub,id) WHERE c.hub=? AND c.id=? AND d.status='queued'
@@ -4197,14 +4208,12 @@ def run_command(args):
             raise BusError("--wait must be a finite nonnegative number of seconds")
         # state_dir() would initialize or chmod state. Read the exact configured
         # path instead. The observer looks up only an existing opt-in dispatch.
-        root = os.environ.get("COMM_STATE") or str(
-            Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "communicate")
         sys.path.insert(0, str(LIB))
         try:
             import codex_reader
         finally:
             del sys.path[0]
-        scope = codex_reader.Scope(Path(root).absolute() / "bus", args.hub, args.bus, args.target, args.id)
+        scope = codex_reader.Scope(state_path().absolute(), args.hub, args.bus, args.target, args.id)
         return codex_reader.status(scope, codex_dispatch, args.wait)
     # Before anything else runs, so a refused name starts no broker and sends nothing.
     if cmd == "connect" and args.device is not None:

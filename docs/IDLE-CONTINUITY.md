@@ -119,7 +119,10 @@ the delivery receipt. No message text or prompt is added to this record.
 These fields stay off the hub. Lookup expires after 48 hours, with
 cleanup during worker pruning. A crash after normal delivery recording
 can leave no observation. Re-registration, retirement or a different
-Codex home can invalidate a link. Check ownership before reopening.
+Codex home can invalidate a link. A receipt database converted to
+write-ahead logging gives no observation, since even a read-only open
+can create [SQLite auxiliary files](https://www.sqlite.org/wal.html#read_only_databases).
+Check ownership before reopening.
 
 ### Repeat without a provider account
 

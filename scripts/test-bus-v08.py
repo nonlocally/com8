@@ -1052,6 +1052,19 @@ class CodexReaderTests(unittest.TestCase):
         self.assertIsNone(lookup())
         self.assertIsNone(lookup(self.reader()))
 
+    def test_reader_declines_wal_without_creating_sidecars(self):
+        state, record = self.prepare_dispatch()
+        db = self.journal(state)
+        result = bus.deliver(record, self.envelope, _observe=True)
+        bus._journal_delivery(db, self.url, "m_test", *result)
+        self.assertIsNotNone(bus.codex_dispatch(state, record, "m_test", "one"))
+        self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        db.close()
+        prior = set(state.iterdir())
+        with mock.patch.object(sqlite3, "connect", side_effect=AssertionError("opened WAL database")):
+            self.assertIsNone(bus.codex_dispatch(state, record, "m_test", "one"))
+        self.assertEqual(set(state.iterdir()), prior)
+
     def test_dispatch_follows_deletion_but_not_ack_time(self):
         state, record = self.prepare_dispatch()
         db = self.journal(state)
