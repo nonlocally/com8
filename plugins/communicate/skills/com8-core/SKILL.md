@@ -75,10 +75,26 @@ pulls its mail.
    Keep that server selection; do not replace it with the caller's ambient pane.
    Missing tmux/provider tools or provider sign-in are setup issues to report,
    not reasons to claim a model is running.
-3. For Claude, inspect the spawn result's `adopted` flag and the identity's
-   reported `route`, `seat` and `surface`. A usable native route is live and
+   Built-in selectors pin the executable found by the caller. Custom commands
+   and model connections select their own clients. A custom Claude command must
+   set the matching name at launch.
+3. For Claude, inspect `adopted`, `adoption.status` and the identity's
+   reported `route`, `seat` and `surface`. Automatic verification observes the
+   composer, pane ancestry and live endpoint without sending keys. Check the
+   returned PID and session ID before relying on the route. A usable native route is live and
    unambiguous; `ok:true` from spawning alone is insufficient. If adoption is
    incomplete, inspect that returned seat for startup, trust or login prompts.
+   The daemon holds mail for unverified Claude launches. Once a blocked
+   or timed-out worker is ready, use `com8_spawn` with its original name,
+   `cli: "claude"` and `recheck: true` only, or use
+   `com8 spawn NAME --recheck --json`. A recheck never launches a client.
+   Check for held mail before resending. A restarted Claude worker also
+   needs this check before the daemon will push mail to it.
+   A question marked `consult_state: "quarantined"` in `com8 inbox NAME`
+   was held back from a replacement. Its `consult_archive` identifies the
+   saved record under that mailbox's local `quarantine/` directory. Confirm
+   the intended session before asking again. Claude and Codex consultations
+   require the full reply token and the expected sender name.
    Resolve only actions already authorized; do not substitute another session
    or automatically enable keyboard relay. Codex spawning does not bind
    its durable name to a queue. Establish the exact thread belonging to the
@@ -185,7 +201,13 @@ that older mail at its first pull: `earlier` says how many such messages there
 are, and `com8 inbox NAME` shows them. Keep one such wait running per name: a
 second is refused. A pull is also refused for a name not claimed here and for an
 identity whose mail is pushed to a session (the one that claimed it included), a
-container or a seat. A pull that says the daemon predates it took nothing:
+container or a seat. During a managed Claude session gap the whole pull
+is refused and the cursor stays put. Inspect with `com8 inbox NAME` and
+recheck the original seat when ready. After reclaim, a pull can return
+a quarantine marker for an earlier session's question. A damaged record
+also yields a marker. Neither marker is an answer.
+
+A pull that says the daemon predates it took nothing:
 restart the daemon (`com8 stop`, then `com8 start`) and pull again. For a name
 with no record of what it has read, mail from before the restart is then counted
 in `earlier`, and `com8 inbox NAME` shows it.
@@ -217,6 +239,10 @@ selection unchanged. Put program flags inside the quoted command or after `--`;
 Ordinary shell input can execute commands. Do not deliver agent messages into a
 shell just because native messaging is unavailable. Keyboard relay requires the
 existing explicit `seat bind --relay` opt-in and agent-surface checks.
+Relay holds mail if the original server or pane process changes or an older
+binding lacks that information. Verify the current pane before renewing any
+authorized opt-in. Restart can leave a busy or unverified old pane running.
+Inspect both panes before retrying a failed handover.
 
 `com8 seat interrupt` sends Escape; `seat kill` terminates a pane. `com8 release`
 releases a durable claim, and `com8 stop` stops the daemon. These are distinct

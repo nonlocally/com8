@@ -49,6 +49,7 @@ class InterfaceTests(unittest.TestCase):
         self.driver = mock.Mock()
         self.driver._field.return_value = "100"
         self.driver.state.return_value = "idle"
+        self.driver.claude_composer.return_value = "ready"
         self.driver.send.return_value = {"ok": True}
         process = subprocess.CompletedProcess([], 0, "100 1\n101 100\n102 101\n900 1\n", "")
         self.addCleanup(mock.patch.stopall)
@@ -82,6 +83,12 @@ class InterfaceTests(unittest.TestCase):
     def test_busy_agent_receives_nothing(self):
         self.driver.state.return_value = "busy"
         with self.assertRaisesRegex(com8_seat.SeatError, "busy"):
+            self.adopt()
+        self.driver.send.assert_not_called()
+
+    def test_false_idle_cannot_receive_rename(self):
+        self.driver.claude_composer.return_value = "unknown"
+        with self.assertRaisesRegex(com8_seat.SeatError, "composer"):
             self.adopt()
         self.driver.send.assert_not_called()
 

@@ -30,6 +30,8 @@ class Rig(com8.Com8):
 
     def __init__(self, identities, spawn_ok=True, surfaces=None, kill_ok=True):
         self.mu = threading.RLock()
+        self.spawning, self.retiring = set(), set()
+        self._seat = self
         self.identities = identities
         self.surfaces = surfaces or {}
         self.spawn_ok = spawn_ok
@@ -47,28 +49,27 @@ class Rig(com8.Com8):
     def _measure_surface(self, seat):
         return self.surfaces.get(seat)
 
+    def pane_identity(self, seat):
+        return {"seat": seat, "pane_pid": 678 if seat == "%99" else 345,
+                "tmux_server": {"pid": 100, "socket_path": "/fixture"}}
+
+    def retire(self, previous, replacement):
+        self.killed.append(previous["seat"])
+        return self.kill_ok
+
     def _do_seat(self, sub, req):
         if sub == "spawn":
             self.spawned.append(req)
             if not self.spawn_ok:
                 return {"ok": False, "err": "no such directory"}
-            return {"ok": True, "seat": "%99"}
-        if sub == "kill":
-            self.killed.append(req.get("seat"))
-            if not self.kill_ok:
-                return {"ok": False, "err": "device not linked"}
-            return {"ok": True}
+            return dict(self.pane_identity("%99"), ok=True)
         return {"ok": False, "err": "unexpected op %s" % sub}
-
-    def _do_seat_bind(self, seat, name):
-        with self.mu:
-            self.identities[name]["seat"] = seat
-        return {"ok": True}
 
 
 def ident(seat, cwd="/tmp", spawned_at=100.0):
     return {"kind": "local", "seat": seat,
-            "supervision": {"cmd": "bash", "cli": None, "cwd": cwd,
+            "supervision": {"cmd": "bash", "cli": None, "cwd": cwd, "pane_pid": 345,
+                            "tmux_server": {"pid": 100, "socket_path": "/fixture"},
                             "spawned_at": spawned_at}}
 
 
@@ -127,6 +128,17 @@ if res.get("ok") and not r.killed and r.identities["b"]["seat"] == "%1":
 else:
     bad("recycled seat: res=%s killed=%s" % (res, r.killed))
 
+# A live pane number alone does not identify the original process.
+for field, value in (("pane_pid", None), ("pane_pid", 567), ("tmux_server", None)):
+    original = ident("%1")
+    original["supervision"][field] = value
+    r = Rig({"a": original}, surfaces={"%1": live("%1")})
+    res = r._do_restart("a")
+    if res.get("ok") and not r.killed:
+        ok("restart leaves a live pane alone with stale or missing %s" % field)
+    else:
+        bad("unexpected retirement for %s: %s" % (field, r.killed))
+
 # 6. No supervision record => nothing to restart, and nothing killed.
 r = Rig({"a": {"kind": "local", "seat": "%1"}}, surfaces={"%1": live("%1")})
 res = r._do_restart("a")
@@ -135,10 +147,7 @@ if not res.get("ok") and not r.killed and not r.spawned:
 else:
     bad("no supervision: res=%s killed=%s spawned=%s" % (res, r.killed, r.spawned))
 
-# 7. previous_killed must report what _do_seat("kill", ...) actually did, not
-#    whether the call raised. _do_seat returns {"ok": False, ...} on failure
-#    (e.g. a device-qualified seat that is no longer linked) rather than
-#    raising, so a bare try/except around the call cannot see the failure.
+# 7. previous_killed must report the outcome of the guarded retirement.
 #    A failed retirement of the OLD seat must not fail a restart whose NEW
 #    seat came up fine -- but it must not be reported as a kill that happened.
 r = Rig({"a": ident("%1")}, surfaces={"%1": live("%1")}, kill_ok=False)
