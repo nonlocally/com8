@@ -74,6 +74,19 @@ class Retire(unittest.TestCase):
         for pane in (self.old, self.new):
             self.assertEqual(self.driver.pane_identity(pane["seat"]), pane)
 
+    def test_listing_in_a_non_utf8_locale(self):
+        # The server and observer run with LC_ALL=C. A hidden reader still
+        # occupies a seat even if this client has no terminal attached.
+        title = "review | α β"
+        self.driver._tmux("-u", "select-pane", "-t", self.new["seat"], "-T", title, check=True)
+        result = self.driver.ls()
+        self.assertEqual(result["tmux_server"]["pid"], self.pid)
+        seats = {entry["seat"]: entry for entry in result["seats"]}
+        self.assertEqual(set(seats), {self.old["seat"], self.new["seat"]})
+        self.assertEqual(seats[self.new["seat"]]["title"], title)
+        self.assertEqual(self.driver.pane_identity(self.old["seat"]), self.old)
+        self.assertEqual(self.driver.pane_identity(self.new["seat"]), self.new)
+
     def test_only_observed_original_retires(self):
         for invalid in ("", "fixture", "0", "fixture:0.0", "%99999", None):
             self.assertIsNone(self.driver.pane_identity(invalid))
