@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """An interrupted MCP write must not launch a native provider or reserve an ID."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -83,6 +84,14 @@ class DisconnectTest(unittest.TestCase):
         if action == "submit":
             self.assertEqual((code, receipt["status"]), (0, "reserved"))
         wait_for(root / "launched")
+        # A submitter may exit before the failing stub does. Drain this exact
+        # writer before removing its state and check the eventual outcome.
+        records = root / "state" / (provider + "-runs")
+        with (records / "once.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            final = json.loads((records / "once.json").read_bytes())
+        self.assertEqual(final["status"], "failed")
+        self.assertIn("status 97", final["error"])
 
     def transfer(self, root, tool, args, env, interrupted):
         with subprocess.Popen([shutil.which("node"), ENTRY, "serve"], cwd=root, env=env,
