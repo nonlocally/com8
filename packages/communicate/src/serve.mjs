@@ -214,6 +214,7 @@ For a durable task result, require com8_ask_strict in tools/list. If unavailable
 When asked to register yourself on the bus, discover bus agents or open its dashboard, inspect bus_status first; it never starts services. Use the configured hub unless the user selected another. COM8's hosted hub at https://bus.nonlocally.org is an option alongside local and self-hosted operation. An explicit request for that hub requires enrollment there: inspect bus_status with its hub URL and use that same hub for registration/discovery/sends. If unconfigured, redeem the user-supplied personal invitation or shared event code through CLI connect --invite-stdin, or request one if absent; then register this exact session on the granted bus. Event codes intentionally support sharing with participants; keep the returned device credential private. Never silently substitute a local broker. Installation, provider login, browser sign-in and Tailscale reachability do not enroll a device. For unspecified scope without a configured hub, follow the user's stated local/shared intent or clarify it. Existing CLI connect/use commands handle enrollment and selection; see communicate-bus.
 Register the exact existing Claude socket or CODEX_THREAD_ID, or for Antigravity / headless sessions without a native socket, register with kind: "mailbox" (or "antigravity") and an explicit name or session and receive mail via bus_wait / bus_inbox / bus_ack. If MCP lacks native session context, run the equivalent CLI in this session's shell; never guess the newest session or create a replacement. General permits an unpublished exact local sender on an enrolled device to initiate to a published recipient. Private buses require explicit membership; joining one does not also join general. Preserve the originating hub, recipient ID and reply command; bus_reply keeps the original participants and fixed 24-hour window. Names, email addresses and device labels do not establish account ownership. Keep invitations, credentials and dashboard fragment tokens private.
 For a bounded local read-only Codex task, use codex_run with a unique request_id and absolute dir. Recover the result with codex_result using that same ID. To continue the exact thread, set resume to the completed request ID and choose a new request_id. If asked to register this worker, inspect bus_status then pass kind=codex and session=the returned thread_id to bus_register on the requested bus.
+For a local Antigravity consultation, agy_run can start or explicitly resume an agy conversation in plan mode. It requests terminal restrictions and uses the local provider’s configured tools. Recover a saved answer with agy_result. Keep a provider result distinct from a Bus reply or wake.
 For a new durable worker, inspect com8_status and com8_agents; start the local daemon when needed, then com8_spawn in the intended project. When the user selects GLM or another configured model, inspect com8_model_list and pass the exact connection as model_connection; this powers the coding client itself and does not change its ordinary subscription defaults. com8_model_doctor checks catalog access, not successful inference. Never fall back to another model or ask for API keys in messages; private connection setup uses the CLI's hidden prompt, key file or stdin. Its seat driver creates the configured tmux session (default server com8, session com8-seats). Verify Claude adoption and a live, unambiguous native route. A spawned Codex durable name is not automatically a queue binding: establish its exact thread before using the native/bus queue. Missing tools, login or routing are blockers, not successful execution. Use com8_ask_strict with a claimed task sender and the supplied reply token for a verified durable recipient. Return its actual answer; follow com8-core for details.
 A stored message, queue receipt and model reply are different results. Queueing does not prove consumption or desktop wake. Report held, refused, unavailable or timed-out delivery without blind retries. A process restart does not prove restored conversation state; legacy natural-reply fallback is not explicit correlation. Terminal input is separate permission to execute commands; remote seat control and keyboard relay require their existing grants. Claim release, process termination and deletion of saved data remain distinct. Terminal/mesh profiles are optional; the bus dashboard, graph and human inbox remain available.`;
 const identityName = z.string().regex(/^[a-z0-9][a-z0-9._-]*$/);
@@ -225,7 +226,7 @@ const busTarget = z.string().min(1).max(256).regex(/^[^-\x00-\x1f\x7f][^\x00-\x1
 // A codex thread names a file in the codex state folder; lib/codex.sh refuses
 // anything else too, wherever it is called from. This makes the error early.
 const codexThread = z.string().regex(/^[A-Za-z0-9._-]+$/, "a codex thread name uses letters, digits and . _ - only");
-const codexRequestId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/, "use 1–64 letters, digits, _ or -, starting with a letter or digit");
+const nativeRequestId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/, "use 1–64 letters, digits, _ or -, starting with a letter or digit");
 // A reply token is <asker>@<device>~<corr> as the asking daemon wrote it (or a
 // bare corr). Its asker names a mailbox, so it is an identity name; the daemon
 // refuses anything else too. This makes the error early.
@@ -336,18 +337,34 @@ export const TOOLS = [
 
   { name: "codex_run", desc: "Run one local Codex task in a read-only sandbox. Returns JSON with request_id, status and, on completion, thread_id and reply. Repeating an identical request returns its saved status. Resume requires the same directory and exact previous thread. No tmux seat or bus registration.",
     schema: {
-      request_id: codexRequestId.describe("unique ID for this task, including each follow-up"),
+      request_id: nativeRequestId.describe("unique ID for this task, including each follow-up"),
       dir: z.string().startsWith("/").describe("absolute local project directory"),
       message: z.string().min(1),
-      resume: codexRequestId.optional().describe("request_id of a completed task to continue"),
+      resume: nativeRequestId.optional().describe("request_id of a completed task to continue"),
       timeout: z.number().int().min(1).max(1800).optional().describe("seconds to wait (default 120)"),
     },
     argv: (a) => ["codex", "run", "--request-id", a.request_id, "--dir", a.dir,
-      ...(a.resume ? ["--resume", a.resume] : []), "--timeout", String(a.timeout ?? 120), "--stdin"],
+      ...(a.resume ? ["--resume", a.resume] : []), "--timeout", String(a.timeout ?? 120), "--stdin", "--stdin-bytes", String(Buffer.byteLength(a.message, "utf8"))],
     stdin: (a) => a.message, timeoutMs: (a) => ((a.timeout ?? 120) + 30) * 1000 },
   { name: "codex_result", desc: "Read a saved codex_run status or reply by request ID after a disconnect. Never launches a worker.",
-    schema: { request_id: codexRequestId }, argv: (a) => ["codex", "result", "--request-id", a.request_id] },
+    schema: { request_id: nativeRequestId }, argv: (a) => ["codex", "result", "--request-id", a.request_id] },
   { name: "com8_ask_strict", desc: "Require an explicit reply to a durable task using the exact token, declared sender and return route. Check target, from and via. Names are self-reported. Never fall back to an ordinary ask.", ...askTool(true) },
+  { name: "agy_run", desc: "Run one Antigravity CLI turn in plan mode with the provider's configured tools and permissions. Use a trusted local project. Returns JSON with request_id, status and, on completion, conversation_id, model, num_turns and reply. An identical retry recovers the saved status. Resume by the latest successful request ID for this conversation in the same directory. No seat, registration or automatic wake.",
+    schema: {
+      request_id: nativeRequestId.describe("unique ID for this task, including each follow-up"),
+      dir: z.string().startsWith("/").describe("absolute local project directory"),
+      message: z.string().min(1),
+      resume: nativeRequestId.optional().describe("request_id of the latest successful turn in this Antigravity conversation"),
+      model: z.string().regex(/^[^-\s]\S*$/).optional().describe("model ID from agy models"),
+      effort: z.enum(["none", "low", "medium", "high", "xhigh", "max"]).optional(),
+      timeout: z.number().int().min(1).max(1800).optional().describe("seconds to wait (default 120)"),
+    },
+    argv: (a) => ["agy", "run", "--request-id", a.request_id, "--dir", a.dir,
+      ...(a.resume ? ["--resume", a.resume] : []), ...(a.model ? ["--model", a.model] : []),
+      ...(a.effort ? ["--effort", a.effort] : []), "--timeout", String(a.timeout ?? 120), "--stdin", "--stdin-bytes", String(Buffer.byteLength(a.message, "utf8"))],
+    stdin: (a) => a.message, timeoutMs: (a) => ((a.timeout ?? 120) + 30) * 1000 },
+  { name: "agy_result", desc: "Read an Antigravity turn by local request ID without starting or resuming a conversation.",
+    schema: { request_id: nativeRequestId }, argv: (a) => ["agy", "result", "--request-id", a.request_id] },
 ];
 
 export async function runServe(argv = []) {

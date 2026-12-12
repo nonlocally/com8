@@ -62,11 +62,13 @@ bash "$ROOT/scripts/test-codex-queue.sh"
 python3 -B "$ROOT/scripts/test-codex-local-path.py"
 python3 -B "$ROOT/scripts/test-codex-worker-reply.py"
 python3 -B "$ROOT/scripts/test-codex-run.py"
+python3 -B "$ROOT/scripts/test-agy-run.py"
 python3 -B "$ROOT/scripts/test-codex-seat-handoff.py"
 python3 -B "$ROOT/scripts/test-bus-mailbox-adapter.py"
 bash "$ROOT/scripts/test-bus.sh"
 node "$ROOT/scripts/test-com8-mcp-interface.mjs"
 node "$ROOT/scripts/test-com8-mcp-codex-thread.mjs"
+python3 -B "$ROOT/scripts/test-mcp-run-disconnect.py"
 node "$ROOT/scripts/test-com8-mcp-reply-token.mjs"
 npm --prefix "$ROOT/packages/communicate" test
 printf 'PASS: retained core, namespace, seat, bus and package regressions\n'

@@ -143,6 +143,21 @@ class RunTest(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertNotIn("secret", path.read_text())
 
+    def test_short_mcp_input_leaves_request_unused(self):
+        message = "prefix Ω and the rest".encode("utf-8")
+        command = self.cmd("retry", "")[:-2] + ["--stdin", "--stdin-bytes", str(len(message))]
+        for payload in (message[:9], message):
+            p = subprocess.run(command, env=self.env, input=payload, cwd=self.work,
+                               capture_output=True, timeout=10)
+            if payload != message:
+                self.assertNotEqual(p.returncode, 0)
+                self.assertEqual(json.loads(p.stdout)["error"], "incomplete task input")
+                self.assertFalse((self.records / "retry.json").exists())
+                self.assertFalse(self.calls())
+            else:
+                self.assertEqual(p.returncode, 0)
+                self.assertEqual(self.calls()[0][1], message.decode("utf-8"))
+
     def test_failed_or_ambiguous_is_never_an_answer(self):
         for mode in ("partial", "commentary", "nonzero", "failed", "duplicate-thread",
                      "ambiguous", "mixed", "foreign", "invalid", "foreign-item", "progress",

@@ -31,6 +31,8 @@ a substitute agent or target another route silently.
 | `com8 bus worker install\|uninstall\|status [--dry-run]` | Manage the supervised outbound bus worker (macOS `com.communicate.bus-worker` LaunchAgent or Linux `com8-bus-worker.service` systemd user unit). |
 | `com8 native codex run --request-id ID --dir DIR [--resume PRIOR_ID] --stdin` | Run a local read-only task and [save its attributed answer](CODEX-RUN.md). |
 | `com8 native codex result --request-id ID` | Retrieve the saved status and answer without launching a worker. |
+| `com8 native agy run --request-id ID --dir DIR [--resume PRIOR_ID] [--model MODEL] [--effort LEVEL] --stdin` | [Start or continue an Antigravity consultation](ANTIGRAVITY-RUN.md) in plan mode. |
+| `com8 native agy result --request-id ID` | Read an Antigravity status or reply without running a provider. |
 | `com8 native agents` | Existing native socket/SSH routing table. |
 | `com8 native route NAME MESSAGE` | Native session route. |
 | `com8 profile preview --terminal --mesh` | Preview optional configuration. |

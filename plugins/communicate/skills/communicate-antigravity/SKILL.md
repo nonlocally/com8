@@ -24,6 +24,21 @@ name claimed in `com8_*` is not a bus registration, and vice versa):
   `bus_inbox` and advance the cursor with `bus_ack`). Nothing wakes this
   session unless a wait is running.
 
+## Delegate a consultation
+
+When starting a separate local worker, check the connected server for
+`agy_run` and `agy_result`. Give `agy_run` a fresh `request_id`, absolute
+trusted project `dir` and `message`. For a requested model, pass its exact
+`model` ID and supported `effort`. This uses plan mode, requests terminal
+restrictions and keeps the provider’s configured tools. After a disconnect
+retrieve `agy_result` with that ID. Use only a completed reply.
+
+To continue a useful conversation, supply a fresh request ID and `resume`
+with the latest completed request ID in the same directory. Verify the same
+`conversation_id` and the next `num_turns`. An independent review starts
+without `resume`. A headless consultation has no automatic inbox or wake.
+Arrange a separate mailbox and verify a correlated reply for ongoing work.
+
 ## Join a bus (`bus.nonlocally.org` or local/self-hosted hub)
 
 1. Call `bus_status` first (passing `hub: "https://bus.nonlocally.org"` when
