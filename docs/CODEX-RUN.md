@@ -155,6 +155,7 @@ com8 native codex owner --request-id "$review"
 
 | What happened | What to do |
 | --- | --- |
+| `run --resume` returned `error_code` of `resume_busy` | Wait for the session lock to clear. If `result` still reports an unknown follow-up ID and `owner` reports `native` with `head_request_id` equal to `$review`, repeat the same command with the same `$followup` ID. |
 | The attempt returned `workspace changed, missing or unbound` before submission | That attempt reserved no ID and launched no provider. Restore the original directory. If `owner` is `native`, `workspace_bound` is true and `head_request_id` still matches `$review`, repeat the `run` command with the **same** `$followup` ID. A different directory at the old path does not qualify. |
 | The runner was interrupted or timed out after reserving the turn | The provider may have acted or may still be running. Read any `pending_request_id` with `result` and reconcile its effects. Restoring the directory or choosing another request ID cannot clear uncertain ownership. For further work, start a fresh thread without `--resume` and supply reviewed context. |
 | A completed answer is available but ownership is uncertain | Keep the answer. A lost checkpoint or interrupted ownership update can block further turns even when the reply was saved. |
@@ -195,7 +196,8 @@ Require an attributed answer before relying on a handoff. See [Buses](BUSES.md).
 - `python3 -B scripts/test-codex-local-path.py` checks which client receives
   each operation when multiple local clients are installed.
 - `python3 -B scripts/test-native-owner.py` checks same-ID retry after
-  directory restoration, interrupted attempts and saved-answer recovery.
+  lock contention and directory restoration, interrupted attempts and
+  saved-answer recovery.
 - `python3 -B scripts/test-codex-seat-handoff.py` starts an isolated tmux
   server and a deterministic worker. The request stays unread until the
   worker pulls it and replies with the supplied token. A second request
