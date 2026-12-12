@@ -24,7 +24,7 @@ def events(rows):
 
 
 def check_input(text, sent, sender, hub, expected):
-    """Require the sole user input to be the framed delivery of B alone."""
+    """Match the single user-role frame to the delivery of B alone."""
     seed, challenge = expected.split()
     lines = text.split("\n")
     mid, worker = sent["id"], sent["target"]
@@ -76,6 +76,26 @@ def one_text(record, kinds):
     return content[0]["text"]
 
 
+def check_disclosure(record, markers):
+    """Check literal values and adjacent text parts, including a split marker."""
+    def text_parts(value):
+        if isinstance(value, list):
+            for part in value:
+                yield from text_parts(part)
+        elif isinstance(value, dict):
+            for key, part in value.items():
+                if key == "text" and isinstance(part, str):
+                    yield part
+                else:
+                    yield from text_parts(part)
+
+    raw = json.dumps(record)
+    joined = "".join(text_parts(record))
+    for marker in markers:
+        value = marker.split("_", 1)[-1]
+        require(value not in raw and value not in joined, "marker disclosed in client or tool input")
+
+
 def idle_receipt(rows, thread, sent, sender, hub, expected, completed_reply, prior_turn, previous=None):
     """Check the supported Codex rollout schema. Unknown turn evidence is unqualified."""
     turn = queue_turn(rows, prior_turn, previous)
@@ -91,7 +111,17 @@ def idle_receipt(rows, thread, sent, sender, hub, expected, completed_reply, pri
                     and record.get("turn_trigger", "queue") == "queue" and record.get("parent_turn_id") is None,
                     "conflicting thread, turn or trigger")
         event = p.get("type")
-        require(p.get("status", "completed") == "completed" and not p.get("error"), "unsuccessful rollout event")
+        require(p.get("status", "completed") == "completed" and p.get("error") is None, "unsuccessful rollout event")
+        if "role" in p:
+            require(kind == "response_item" and event in ("message", "additional_tools"),
+                    "unexpected role-bearing record")
+        if phase == "received" and kind == "token_usage_record":
+            check_disclosure(p, markers[:1])
+        if pending is not None:
+            require(kind == "token_usage_record" or (kind == "event_msg" and event == "token_count")
+                    or (kind == "event_msg" and event == "item_completed" and p["item"]["type"] == "McpToolCall")
+                    or (kind == "response_item" and event == "custom_tool_call_output"),
+                    "unexpected event inside dispatcher")
         # Each completed AgentMessage in this rollout format has one raw response.
         if assistant is not None:
             require(kind == "response_item" and event == "message" and p.get("role") == "assistant"
@@ -101,8 +131,9 @@ def idle_receipt(rows, thread, sent, sender, hub, expected, completed_reply, pri
                     "missing or conflicting assistant response")
             assistant = None
             continue
-        if phase in ("waiting", "started") and message is None and not (event == "message" and p.get("role") == "user"):
-            require(not any(marker in json.dumps(p) for marker in markers), "marker disclosed in client context")
+        if phase in ("waiting", "started"):
+            user_frame = kind == "response_item" and event == "message" and p.get("role") == "user"
+            check_disclosure(p, markers[:1] if user_frame or message is not None else markers)
         if kind == "response_item":
             if event == "message" and p.get("role") == "user":
                 require(phase == "started" and message is None, "additional follow-up input")
@@ -120,7 +151,7 @@ def idle_receipt(rows, thread, sent, sender, hub, expected, completed_reply, pri
                 else:
                     require(pending and key == pending, "unmatched dispatcher result")
                     if phase == "received":
-                        require(markers[0] not in json.dumps(p), "discovery supplied the remembered value")
+                        check_disclosure(p, markers[:1])
                     pending = None
             elif event == "reasoning":
                 require(phase in ("received", "replied"), "misplaced reasoning")
@@ -136,7 +167,7 @@ def idle_receipt(rows, thread, sent, sender, hub, expected, completed_reply, pri
                 item = p["item"]
                 key = item.get("id")
                 require(isinstance(key, str) and key.strip() and key not in completed
-                        and item.get("status", "completed") == "completed" and not item.get("error"),
+                        and item.get("status", "completed") == "completed" and item.get("error") is None,
                         "invalid or duplicate completed item")
                 completed.add(key)
                 if item["type"] == "UserMessage":
@@ -176,9 +207,7 @@ def idle_receipt(rows, thread, sent, sender, hub, expected, completed_reply, pri
             require(kind == "token_usage_record" and phase in ("received", "replied", "answered"),
                     "unexpected rollout record")
     require(phase == "complete", "incomplete follow-up")
-    receipt = completed_reply(call, sent, sender)
-    require(receipt["id"] != sent["id"], "reply cannot be its own parent")
-    return receipt
+    return completed_reply(call, sent, sender)
 
 
 class IdleSeat:
@@ -245,7 +274,7 @@ class IdleSeat:
             require(self.daemon.poll() is None, "private daemon exited")
             raw = self.run(self.cli, "status", "--json", check=False)
             if raw:
-                daemon = json.loads(raw)["self"]
+                daemon = gate["evidence_json"](raw)["self"]
                 require(daemon["pid"] == self.daemon.pid and Path(daemon["source_file"]).resolve() == vendor / "lib/com8.py",
                         "daemon identity mismatch")
                 break
@@ -260,8 +289,8 @@ class IdleSeat:
         require(socket.name == self.server and self.work.parent.resolve() in socket.parents and int(pid) > 1,
                 "tmux server outside fixture")
         self.server_info = {"socket_path": str(socket), "pid": int(pid)}
-        launch = json.loads(self.run(self.cli, "spawn", "worker", "--cli", "codex",
-                                     "--cwd", str(self.work), "--json"))
+        launch = gate["evidence_json"](self.run(self.cli, "spawn", "worker", "--cli", "codex",
+                                                "--cwd", str(self.work), "--json"))
         self.seat = launch["seat"]
         require(launch["tmux_server"]["pid"] == int(pid) and
                 Path(launch["tmux_server"]["socket_path"]).resolve() == socket, "wrong tmux launch server")
@@ -289,7 +318,7 @@ class IdleSeat:
 
     def rows(self):
         lines = self.log.read_bytes().split(b"\n")
-        return [json.loads(line) for line in lines[:-1] if line]
+        return [gate["evidence_json"](line) for line in lines[:-1] if line]
 
     def identity(self):
         info = self.tmux("display-message", "-p", "-t", self.seat,
@@ -308,7 +337,7 @@ class IdleSeat:
         while time.monotonic() - begin < (90 if started else 30):
             self.verify()
             rows = self.rows()
-            require(rows[:len(self.prefix)] == self.prefix, "transcript changed under observation")
+            require(self.prefix and rows[:len(self.prefix)] == self.prefix, "missing or changed pre-dispatch transcript")
             delta = rows[len(self.prefix):]
             kinds = [event["type"] for event in events(delta)]
             if "task_started" in kinds and not started:
@@ -317,7 +346,7 @@ class IdleSeat:
             if "task_complete" in kinds:
                 receipt = idle_receipt(delta, self.thread, sent, sender, hub, expected,
                                        completed_reply, self.prior_turn, self.prefix[-1])
-                self.report["only_followup_input"] = "queued bus message"
+                self.report["user_role_frames"] = ["queued bus message"]
                 self.report["turn_trigger"] = "queue"
                 return receipt
             time.sleep(.3)

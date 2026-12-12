@@ -32,6 +32,24 @@ def require(condition, reason):
         raise Failure(reason)
 
 
+def evidence_json(raw):
+    """Do not let a later JSON field overwrite contradictory evidence."""
+    def unique(pairs):
+        record = dict(pairs)
+        require(len(record) == len(pairs), "duplicate JSON field in qualification evidence")
+        return record
+
+    def invalid(_):
+        raise Failure("invalid numeric value in qualification evidence")
+
+    try:
+        result = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid)
+    except (TypeError, ValueError, RecursionError):
+        raise Failure("invalid JSON in qualification evidence") from None
+    require(isinstance(result, dict), "expected a JSON object in qualification evidence")
+    return result
+
+
 SERVER = "com8_qualification"
 
 
@@ -68,7 +86,7 @@ def tool_receipt(lines, completed_turn, thread, hub, sent, sender, expected):
     for line in lines:
         if not line.strip():
             continue
-        event = json.loads(line)
+        event = evidence_json(line)
         kind = event["type"]
         if kind == "turn.started":
             active = True
@@ -94,10 +112,7 @@ def tool_receipt(lines, completed_turn, thread, hub, sent, sender, expected):
         if kind == "item.completed" or "arguments" in item:
             args = item.get("arguments")
             if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except (ValueError, RecursionError):
-                    raise Failure("invalid model reply arguments") from None
+                args = evidence_json(args)
             require(args == expected_args, "unexpected model reply arguments")
         if kind == "item.completed":
             call = item
@@ -106,16 +121,22 @@ def tool_receipt(lines, completed_turn, thread, hub, sent, sender, expected):
 
 
 def completed_reply(item, sent, sender):
-    result = item.get("result") or {}
-    content = result.get("content", [])
-    require(item.get("status") == "completed" and not item.get("error") and not result.get("isError")
-            and len(content) == 1 and content[0]["type"] == "text", "worker tool failed")
-    receipt = json.loads(content[0]["text"])
-    require(receipt.get("ok") is True and receipt.get("status") == "accepted" and receipt.get("id")
-            and receipt["target"] == sender and type(receipt.get("correlation_version")) is int
-            and receipt["correlation_version"] == 1
-            and receipt["conversation_id"] == sent["conversation_id"]
-            and receipt["in_reply_to"] == sent["id"], "mismatched worker tool receipt")
+    result = item.get("result")
+    require(item.get("status") == "completed" and item.get("error") is None
+            and isinstance(result, dict) and result.get("error") is None
+            and result.get("isError", False) is False and result.get("is_error", False) is False,
+            "worker tool failed")
+    content = result.get("content")
+    require(isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
+            and content[0].get("type") == "text" and isinstance(content[0].get("text"), str),
+            "invalid worker tool result")
+    receipt = evidence_json(content[0]["text"])
+    require(receipt.get("ok") is True and receipt.get("status") == "accepted"
+            and isinstance(receipt.get("id"), str) and receipt["id"].strip() and receipt["id"] != sent["id"]
+            and receipt.get("target") == sender and type(receipt.get("correlation_version")) is int
+            and receipt["correlation_version"] == 1 and receipt.get("error") is None
+            and receipt.get("conversation_id") == sent["conversation_id"]
+            and receipt.get("in_reply_to") == sent["id"], "mismatched worker tool receipt")
     return receipt
 
 
@@ -194,7 +215,7 @@ def qualify(cli, root, seconds, worker_reply=False, seat=None):
                               capture_output=True, text=True, timeout=timeout)
         op = args[2] if args[0] == "native" else args[3]
         require(proc.returncode == 0, op + " failed")
-        result = json.loads(proc.stdout)
+        result = evidence_json(proc.stdout)
         require(result.get("ok") is True, op + " did not succeed")
         return result
 
@@ -234,7 +255,7 @@ def qualify(cli, root, seconds, worker_reply=False, seat=None):
         scope = ["--bus", "run-check"]
         target = bus("register", "--kind", "codex", "--name", "worker", "--session", thread, *scope)
         worker = target["id"]
-        registrations = json.loads((state / "bus" / "registrations.json").read_text())
+        registrations = evidence_json((state / "bus" / "registrations.json").read_text())
         record = registrations[hub + "|codex:" + thread]
         require(record["id"] == worker and record["thread"] == thread and record["buses"] == ["run-check"]
                 and record.get("binary") == binary,

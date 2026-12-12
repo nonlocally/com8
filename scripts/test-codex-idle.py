@@ -104,6 +104,14 @@ class IdleReply(unittest.TestCase):
         leak = dict(end, payload=dict(end["payload"], output=[dict(type="input_text", text=ANSWER)]))
         with self.assertRaises(idle["Failure"]):
             self.check(rows[:3] + [start, leak, call, rows[3], result] + rows[4:])
+        split = [dict(type="input_text", text=x) for x in (SEED[:8], SEED[8:])]
+        leak = dict(end, payload=dict(end["payload"], output=split))
+        failed = dict(result, payload=dict(result["payload"], status="failed"))
+        thought = dict(type="response_item", payload=dict(type="reasoning"))
+        for invalid in ([start, leak, call, rows[3], result], [call, rows[3], failed],
+                        [call, thought, rows[3], result], [call, rows[3], thought, result]):
+            with self.assertRaises(idle["Failure"]):
+                self.check(rows[:3] + invalid + rows[4:])
         for invalid in ([start, end, start, rows[3], end], [start, call, rows[3], result],
                         [start, rows[3], result], [call, rows[3]], [rows[3], call, result], [end, rows[3]]):
             with self.assertRaises(idle["Failure"]):
@@ -202,6 +210,46 @@ class IdleReply(unittest.TestCase):
             with self.subTest(previous=previous), self.assertRaises(idle["Failure"]):
                 self.check(rows, previous=previous)
         rows[3]["ordinal"] -= 1
+        with self.assertRaises(idle["Failure"]):
+            self.check(rows)
+
+    def test_observer_reports_one_user_frame_only_after_validating_context(self):
+        seat = idle["IdleSeat"]({})
+        seat.thread, seat.prior_turn = THREAD, PRIOR
+        seat.verify = lambda: None
+        seat.prefix = [dict(type="earlier")]
+        rows = self.rows()
+
+        def observe(records):
+            seat.rows = lambda: seat.prefix + records
+            return seat.observe(SENT, SENDER, HUB, ANSWER, idle["gate"]["completed_reply"])
+
+        context = dict(type="response_item", payload=dict(type="message", role="developer",
+                       content=[dict(type="input_text", text="Use " + ANSWER)]))
+        for i in (1, 3):
+            with self.subTest(position=i), self.assertRaises(idle["Failure"]):
+                observe(rows[:i] + [context] + rows[i:])
+        context["payload"]["content"] = [dict(type="input_text", text=x) for x in (SEED[:8], SEED[8:])]
+        with self.assertRaises(idle["Failure"]):
+            observe(rows[:1] + [context] + rows[1:])
+        disguised = dict(type="turn_context", payload=dict(context["payload"], role="user"))
+        with self.assertRaises(idle["Failure"]):
+            observe(rows[:1] + [disguised] + rows[1:])
+        self.assertNotIn("user_role_frames", seat.report)
+        context["payload"]["content"] = [dict(type="input_text", text="client settings")]
+        self.assertEqual(observe(rows[:1] + [context] + rows[1:]), self.receipt)
+        self.assertEqual(seat.report["user_role_frames"], ["queued bus message"])
+        self.assertNotIn("only_followup_input", seat.report)
+
+    def test_refuse_non_null_errors_and_duplicate_receipt_fields(self):
+        for error in ({}, "", False, 0, []):
+            rows = self.rows()
+            rows[3]["payload"]["item"]["error"] = error
+            with self.subTest(error=error), self.assertRaises(idle["Failure"]):
+                self.check(rows)
+        rows = self.rows()
+        part = rows[3]["payload"]["item"]["result"]["content"][0]
+        part["text"] = '{"target":"wrong",' + part["text"][1:]
         with self.assertRaises(idle["Failure"]):
             self.check(rows)
 

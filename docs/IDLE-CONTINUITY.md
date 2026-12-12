@@ -62,11 +62,13 @@ integer `correlation_version` 1.
   sending B the fixture attaches an interactive `codex resume --no-daemon`
   to the seeded thread and checks the pane, client and idle composer twice.
   After dispatch the controller only observes. The new root turn must
-  report `turn_attribution.turn_trigger` as `queue`. The queued message
-  must be its only user input. The check matches the assistant responses
-  to the completed items, including the final answer after the successful
-  tool call. Observation allows 30 seconds for a new
-  turn and 90 seconds from queue acceptance for the completed transcript.
+  report `turn_attribution.turn_trigger` as `queue`. The one user-role
+  frame must match the queued message. Client context and tool discovery
+  can also appear. The check rejects the withheld value in those inputs
+  and matches each assistant response to its completed item, including
+  the final answer after the successful tool call. Observation allows
+  30 seconds for a new turn and 90 seconds from queue acceptance for
+  the completed transcript.
 * **Headless control.** After queue acceptance the controller explicitly
   resumes the thread with the reply instructions. This checks the worker's
   reply and memory with that intervention.

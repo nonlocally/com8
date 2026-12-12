@@ -87,6 +87,24 @@ class WorkerReply(unittest.TestCase):
                     with self.assertRaises(gate["Failure"]):
                         self.check_events(stream)
 
+    def test_unambiguous_worker_evidence(self):
+        for bad in ('{"target":"wrong","target":"right"}', '{"item":{"id":"x","id":"y"}}',
+                    '{"value":NaN}', '[]', 'null'):
+            with self.subTest(value=bad), self.assertRaises(gate["Failure"]):
+                gate["evidence_json"](bad)
+        self.assertEqual(self.check(), self.receipt)
+        tool = self.item
+        for key, value in (("isError", 0), ("isError", None), ("is_error", True), ("error", {})):
+            with self.subTest(key=key, value=value), self.assertRaises(gate["Failure"]):
+                gate["completed_reply"](dict(tool, result=dict(tool["result"], **{key: value})), SENT, "a_controller")
+        for error in ({}, "", False, []):
+            with self.subTest(error=error), self.assertRaises(gate["Failure"]):
+                gate["completed_reply"](dict(tool, error=error), SENT, "a_controller")
+        args = json.dumps(tool["arguments"])
+        tool["arguments"] = '{"message":"wrong",' + args[1:]
+        with self.assertRaises(gate["Failure"]):
+            self.check()
+
     def test_only_one_successful_tool_event_on_the_original_thread(self):
         self.assertEqual(self.check(), self.receipt)
         for change in (dict(copies=0), dict(copies=2), dict(phase="item.started")):
