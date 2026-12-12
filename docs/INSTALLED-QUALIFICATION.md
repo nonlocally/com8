@@ -70,6 +70,22 @@ remote network access, registry publication, or Homebrew's installation path.
 Those require their own environment-specific checks. The repository's focused
 profile tests cover isolated tmux behavior separately.
 
+## Check all worker routes in one archive
+
+Run this from the same checkout as the build. Supply an extracted release
+and keep its contents unchanged. The test needs Python, Node, Bash and tmux.
+
+```sh
+python3 -B scripts/test-packed-workers.py /path/to/com8-VERSION
+```
+
+The runner checks the manifest before and after testing. It points the MCP
+server, CLI and plugin launcher at the same package, with temporary homes,
+local brokers, private tmux fixtures and stand-in providers. It exercises
+the seat handoff, a waiting Antigravity mailbox, interrupted task input,
+the MCP tool list, both native continuation paths, reply tokens and the
+durable interface. Run the installation and rollback checks separately.
+
 ## Check an active Antigravity mailbox reader
 
 From a checkout, point the separate reader test at an extracted release.

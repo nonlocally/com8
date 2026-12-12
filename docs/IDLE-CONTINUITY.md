@@ -10,11 +10,12 @@ need to verify continuity.
 | Managed Claude Code seat | COM8 pushes to the verified live cross-session socket when the composer is ready. | Inspect the [launch result](CLI.md#verify-a-new-worker). After a menu clears, use `com8 spawn NAME --recheck --json` on that seat. Leave prompts and drafts alone. |
 | Codex bus registration for an exact thread | A compatible interactive client already open on that thread can read the native queue while idle. | Confirm the registration and client refer to the returned UUID. A `queued` receipt alone leaves consumption unknown. |
 | Completed headless Codex task | The controller starts a new turn by [resuming the saved request](CODEX-RUN.md#continue-an-exact-thread). | Read the saved result first. Use the original directory, a fresh `--request-id` and `--resume PRIOR_REQUEST_ID`. A completed process has no active reader. |
-| Headless Antigravity consultation ([candidate #95](https://github.com/nonlocally/com8/pull/95)) | The controller explicitly calls `agy_run` in the same directory with a fresh request ID and `resume` set to that conversation’s latest successful request ID. | Check that the server offers `agy_run` and `agy_result`. Recover the saved result by request ID. Verify the same `conversation_id` and a one-step increase in `num_turns`. |
+| [Headless Antigravity consultation](ANTIGRAVITY-RUN.md) | The controller explicitly calls `agy_run` in the same directory with a fresh request ID and `resume` set to that conversation’s latest successful request ID. | Check that the server offers `agy_run` and `agy_result`. Recover the saved result by request ID. Verify the same `conversation_id` and a one-step increase in `num_turns`. |
 | Local COM8 name eligible for pull, including a spawned Codex seat | A worker calls `com8 wait NAME --unread --timeout 60 --json` or `com8_wait` with `unread: true` after `com8_claim` through that MCP server. | Check the binding and unread count. A plain wait sees only new mail. Spawning a pane does not register a native Codex thread. Managed Claude seats keep their push route during outages. |
 | Antigravity or another bus mailbox | A running client handles the result of `bus_wait`. The Antigravity plugin requests background execution. | Use `bus_inbox` to peek. Register the mailbox in the consuming MCP session. For explicit acknowledgement use `no_ack: true` and then `bus_ack` through the processed sequence. |
 
 The [paired Antigravity check](https://github.com/nonlocally/com8/blob/071e256d2721ff19a239ef746b9610523154d399/scripts/qualify-agy-run.py)
+in [candidate #95](https://github.com/nonlocally/com8/pull/95)
 verified explicit continuation with CLI 1.5.29. Two conversations received
 the same follow-up. Only the conversation given the first marker recalled
 it. The check exercised no bus registration, mailbox wake or worker-authored
@@ -103,5 +104,7 @@ remain untested.
   [Claude provider check](SEAT-PROVIDER-QUALIFICATION.md) requires
   `--launch cli` to test native delivery without terminal forwarding.
 - `scripts/test-com8-mcp-interface.mjs` exercises mailbox registration,
-  wait cancellation, readback and acknowledgement. These checks do not
-  establish that an Antigravity model starts another turn.
+  wait cancellation, readback and acknowledgement. The [packaged mailbox
+  test](INSTALLED-QUALIFICATION.md#check-an-active-antigravity-mailbox-reader)
+  verifies that a waiting reader can receive a new challenge and send a
+  correlated reply. A live Antigravity model turn needs separate evidence.

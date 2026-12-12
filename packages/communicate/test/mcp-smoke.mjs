@@ -38,6 +38,7 @@ with open(os.path.join(os.environ["HOME"], "queued.jsonl"), "a") as f:
 
 // Override the entry point to test a packed artifact with the same protocol checks.
 const entry = process.env.COMM_MCP_TEST_ENTRY || path.join(pkgDir, "src", "cli.mjs");
+const cli = process.env.COM8_TEST_CLI || communicateCli;
 const descriptor = process.env.COMM_MCP_TEST_DESCRIPTOR
   ? JSON.parse(readFileSync(process.env.COMM_MCP_TEST_DESCRIPTOR)).mcpServers.communicate : null;
 // Real client hosts filter their MCP environment. Only the descriptor may carry
@@ -173,7 +174,7 @@ try {
   assert(replyQueued, "scoped MCP reply did not queue to original sender");
   assert((await jsonCall("bus_status")).hub === hub, "operation-specific hub changed the default connection");
   // The person at a terminal still gets the authenticated link, with a warning.
-  const printed = spawnSync(communicateCli, ["bus", "--hub", hub, "dashboard"], { env, encoding: "utf8", timeout: 30000 });
+  const printed = spawnSync(cli, ["bus", "--hub", hub, "dashboard"], { env, encoding: "utf8", timeout: 30000 });
   const credential = printed.stdout.match(/^http:\/\/127\.0\.0\.1:\d+\/#token=(\S+)\s*$/)?.[1];
   assert(printed.status === 0 && credential, "CLI dashboard must print the authenticated loopback URL");
   assert(/credential/i.test(printed.stderr), "CLI dashboard must warn that its link carries a credential");
@@ -215,7 +216,7 @@ try {
 } finally {
   child.kill();
   for (const { timer } of pending.values()) clearTimeout(timer);
-  spawnSync(communicateCli, ["bus", "stop"], { env, encoding: "utf8", timeout: 15000 });
+  spawnSync(cli, ["bus", "stop"], { env, encoding: "utf8", timeout: 15000 });
   if (!process.env.COMM_MCP_TEST_PINNED_HOME) rmSync(taskHome, { recursive: true, force: true });
 }
 process.exit(failed ? 1 : 0);
