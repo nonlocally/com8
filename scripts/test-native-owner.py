@@ -264,6 +264,49 @@ class OwnershipChecks:
         self.assertEqual(self.request("seed"), self.seed)
         self.assertEqual(len(self.fixture.calls()), 1)
 
+    def test_resume_while_answer_is_published_can_retry_same_id(self):
+        run, adapter, args = self.synthetic_resume()
+        args.request_id = "next"
+        followup = ("third", "continue", "--resume", "next")
+        save = run.__globals__["save"]
+        attempts = []
+
+        def publish(path, data):
+            save(path, data)
+            if path.name == "next.json" and data["status"] == "completed":
+                # A replacement controller sees the answer before the
+                # runner has published the next owner or released its lock.
+                self.assertEqual(self.request("next")["reply"], data["reply"])
+                attempts.append(self.request(*followup, mode="third", rc=1))
+
+        with patch.dict(os.environ, self.fixture.env, clear=True), \
+                patch.dict(run.__globals__, save=publish):
+            self.assertTrue(run(self.fixture.records, args, b"continue", adapter)["ok"])
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]["error_code"], "resume_busy")
+        self.assertEqual(attempts[0]["error"], "another run or handoff owns this session")
+        self.assertFalse((self.fixture.records / "third.json").exists())
+        self.assertEqual(self.request("third", rc=1)["error"], "unknown request ID")
+        self.assertEqual(len(self.fixture.calls()), 2)
+        self.check_owner("next", "native", "next")
+        answer = self.request(*followup, mode="third")
+        self.assertEqual(answer["status"], "completed")
+        self.assertEqual(self.request(*followup, mode="third"), answer)
+        self.check_owner("next", "native", "third")
+        self.assertEqual(len(self.fixture.calls()), 3)
+
+    def test_fresh_session_collision_after_launch_is_not_retryable(self):
+        # Both fake providers reuse the seed's UUID for a fresh run. The
+        # runner can only discover this collision once it has submitted work.
+        run, _, _ = self.synthetic_resume()
+        with run.__globals__["session_lock"](self.fixture.records, self.seed[self.session_key]):
+            failed = self.request("fresh", "start", rc=1)
+            self.assertEqual(failed["error"], "another run or handoff owns this session")
+            self.assertNotIn("error_code", failed)
+        self.assertEqual(self.request("fresh", rc=1), failed)
+        self.assertEqual(self.request("fresh", "start", rc=1), failed)
+        self.assertEqual(len(self.fixture.calls()), 2)
+
     def test_lost_head_update_preserves_the_completed_answer(self):
         run, adapter, args = self.synthetic_resume()
         response = {self.session_key: self.seed[self.session_key], "reply": "second answer"}

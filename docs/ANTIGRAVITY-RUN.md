@@ -47,7 +47,9 @@ and the receipt makes no claim about effective reasoning effort.
   in the same directory. Use a fresh request ID each time. COM8 serializes
   continuations and checks the precise UUID and the next turn number. A stale
   predecessor, a missing local pointer or a concurrent continuation fails.
-  Older answers remain readable.
+  Older answers remain readable. If `error_code` is `resume_busy`,
+  [check the result and ownership](NATIVE-HANDOFF.md#recover-after-a-disconnect)
+  before retrying the same follow-up ID.
 * [Transfer ownership](NATIVE-HANDOFF.md) before opening a terminal.
   Antigravity reports the turn count after submission. COM8 cannot detect
   uncoordinated external turns in advance. After a skipped turn, interruption
