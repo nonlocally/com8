@@ -22,10 +22,11 @@ class OwnershipChecks:
         self.base = [str(module["CLI"]), "native", self.provider]
         self.request = self.fixture.cli if self.provider == "codex" else self.fixture.request
         self.seed = self.request("seed", "start")
+        self.head = self.fixture.records / ("thread." + self.seed[self.session_key] + ".head")
 
     def ownership(self, action, key, *, refused=False):
         proc = subprocess.run([*self.base, action, "--request-id", key],
-                              env=self.fixture.env, cwd=self.fixture.work,
+                              env=self.fixture.env, cwd=self.fixture.root,
                               capture_output=True, encoding="utf-8", timeout=10)
         if refused is None:  # Either caller can win a simultaneous handoff.
             refused = proc.returncode != 0
@@ -107,6 +108,61 @@ class OwnershipChecks:
         self.assertEqual(self.ownership("handoff", "seed")["owner"], "terminal")
         self.assertEqual(len(self.fixture.calls()), 1)
 
+    def check_workspace_refused(self, before, key="retry"):
+        self.ownership("handoff", "seed", refused=True)
+        self.assertEqual(self.head.read_bytes(), before)
+        # Run outside the project so a regular file at its path reaches the
+        # CLI's preflight instead of failing in the test's chdir.
+        command = self.fixture.cmd if self.provider == "codex" else self.fixture.command
+        proc = subprocess.run(command(key, "continue", "--resume", "seed"),
+                              env=self.fixture.env, cwd=self.fixture.root,
+                              capture_output=True, encoding="utf-8", timeout=10)
+        self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
+        refusal = json.loads(proc.stdout)
+        self.assertEqual((refusal["request_id"], refusal["status"]), (key, "failed"))
+        self.assertIs(refusal["ok"], False)
+        self.assertEqual(self.head.read_bytes(), before)
+        self.assertEqual(len(self.fixture.calls()), 1)
+
+    def test_workspace_replacement_does_not_consume_a_resume(self):
+        before = self.head.read_bytes()
+        project = self.fixture.work
+        original = project.with_name("original")
+        project.rename(original)
+        project.mkdir()
+        self.check_workspace_refused(before)
+        project.rmdir()
+        project.write_text("no longer a directory")
+        self.check_workspace_refused(before)
+        project.unlink()
+        original.rename(project)
+        (project / "notes").write_text("ordinary project edits are allowed")
+        self.assertEqual(self.request("retry", "continue", "--resume", "seed")["status"], "completed")
+        self.assertEqual(self.ownership("handoff", "retry")["owner"], "terminal")
+        self.assertEqual(len(self.fixture.calls()), 2)
+
+    def test_legacy_head_without_workspace_identity_is_read_only(self):
+        record = json.loads(self.head.read_bytes())
+        info = self.fixture.work.stat()
+        self.assertEqual(record.pop("workspace_id"), [info.st_dev, info.st_ino])
+        self.assertIs(self.check_owner("seed", "native", "seed")["workspace_bound"], True)
+        self.head.write_text(json.dumps(record))
+        before = self.head.read_bytes()
+        self.assertIs(self.check_owner("seed", "native", "seed")["workspace_bound"], False)
+        self.check_workspace_refused(before)
+        self.assertEqual(self.request("seed"), self.seed)
+
+    def test_malformed_workspace_identity_is_not_a_legacy_head(self):
+        record = json.loads(self.head.read_bytes())
+        dev, ino = record["workspace_id"]
+        for i, value in enumerate(([True, ino], [dev, False], [float(dev), ino], [dev], None)):
+            with self.subTest(workspace_id=value):
+                self.head.write_text(json.dumps(dict(record, workspace_id=value)))
+                before = self.head.read_bytes()
+                self.ownership("owner", "seed", refused=True)
+                self.check_workspace_refused(before, "bad-" + str(i))
+        self.assertEqual(self.request("seed"), self.seed)
+
     def synthetic_resume(self):
         source = Path(__file__).resolve().parents[1] / "lib"
         impl = runpy.run_path(str(source / (self.provider + "_run.py")))
@@ -118,8 +174,7 @@ class OwnershipChecks:
 
     def test_failed_preflight_keeps_original_head_without_launching(self):
         run, adapter, args = self.synthetic_resume()
-        head = self.fixture.records / ("thread." + self.seed[self.session_key] + ".head")
-        before = head.read_bytes()
+        before = self.head.read_bytes()
         with patch.dict(os.environ, self.fixture.env, clear=True), \
                 patch.object(adapter, "checkpoint", side_effect=OSError("metadata unavailable")), \
                 patch.object(adapter, "invoke") as invoke:
@@ -128,8 +183,34 @@ class OwnershipChecks:
             with self.assertRaises(run.__globals__["RunError"]):
                 run.__globals__["ownership"](self.fixture.records, "seed", adapter, True)
             invoke.assert_not_called()
-        self.assertEqual(head.read_bytes(), before)
+        self.assertEqual(self.head.read_bytes(), before)
         self.assertEqual(self.request("valid", "next", "--resume", "seed")["status"], "completed")
+        self.assertEqual(len(self.fixture.calls()), 2)
+
+    def test_project_replaced_after_submission_cannot_become_the_next_owner(self):
+        run, adapter, args = self.synthetic_resume()
+        project = self.fixture.work
+        original = project.with_name("before-resume")
+        before = json.loads(self.head.read_bytes())["workspace_id"]
+        invoke = adapter.invoke
+
+        def replace_after_reply(*params):
+            response = invoke(*params)
+            project.rename(original)
+            project.mkdir()
+            return response
+
+        with patch.dict(os.environ, self.fixture.env, clear=True), \
+                patch.object(adapter, "invoke", side_effect=replace_after_reply):
+            saved = run(self.fixture.records, args, b"continue", adapter)
+        self.assertEqual(saved["status"], "completed")
+        self.assertEqual(self.request("abandoned")["reply"], saved["reply"])
+        self.assertEqual(json.loads(self.head.read_bytes())["workspace_id"], before)
+        self.check_owner("abandoned", "uncertain", "abandoned")
+        project.rmdir()
+        original.rename(project)
+        self.ownership("handoff", "abandoned", refused=True)
+        self.request("blocked", "again", "--resume", "abandoned", rc=1)
         self.assertEqual(len(self.fixture.calls()), 2)
 
     def check_missing_checkpoint(self, *, resume, fault):

@@ -255,6 +255,7 @@ def qualify(cli, root, seconds, worker_reply=False, seat=None):
             # tool set advance the provider outside the native runner.
             grant = call("native", "codex", "handoff", "--request-id", first)
             require(grant.get("status") == "transferred" and grant.get("owner") == "terminal"
+                    and grant.get("workspace_bound") is True
                     and grant.get("head_request_id") == grant.get("request_id") == first
                     and grant.get("thread_id") == thread and grant.get("dir") == str(work)
                     and grant.get("terminal_argv") == [

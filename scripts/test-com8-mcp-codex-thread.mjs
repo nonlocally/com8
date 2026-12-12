@@ -6,7 +6,7 @@
 // the same request IDs. No real providers, ssh or network run.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +22,8 @@ const threadId = "11111111-1111-4111-8111-111111111111";
 writeFileSync(path.join(bin, "codex"), `#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
+with open(Path.home() / "launches", "a") as log:
+    print("codex", file=log)
 if sys.argv[1:] == ["--version"]:
     print("codex-cli 0.0.0-fixture")
     raise SystemExit(0)
@@ -48,6 +50,8 @@ const conversationId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 writeFileSync(path.join(bin, "agy"), `#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
+with open(Path.home() / "launches", "a") as log:
+    print("agy", file=log)
 argv = sys.argv[1:]
 turn = 2 if "--conversation" in argv else 1
 line, = sys.stdin
@@ -111,7 +115,9 @@ try {
     "^[A-Za-z0-9._-]+$", "codex_ask publishes its thread rule");
   console.log("PASS: MCP codex_ask refuses a thread that is not a plain name, before anything is written");
 
-  const task = { request_id: "review_1", dir: temp, message: "--resume 'quotes' $(pwd)\nline two Ω\n" };
+  const project = path.join(temp, "project");
+  mkdirSync(project);
+  const task = { request_id: "review_1", dir: project, message: "--resume 'quotes' $(pwd)\nline two Ω\n" };
   const invoke = (name, args) => rpc("tools/call", { name, arguments: args });
   const getJSON = async (name, args) => {
     const { error, result } = await invoke(name, args);
@@ -155,18 +161,9 @@ try {
   assert.equal(recovered.reply, first.reply);
   assert.equal(recovered.thread_id, threadId);
   const nextTask = { ...task, request_id: "review_2", resume: task.request_id, message: "Follow up", timeout: 10 };
-  const nextResult = await getJSON("codex_run", nextTask);
-  assert.equal(nextResult.request_id, nextTask.request_id);
-  assert.equal(nextResult.thread_id, threadId);
-  const calls = readFileSync(path.join(temp, "calls.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
-  assert.equal(calls.length, 3, "one legacy ask, one run and one follow-up");
-  assert.equal(calls[1].message, task.message);
-  assert(!calls[1].argv.includes(task.message));
-  assert.equal(calls[1].cwd, temp);
-  assert(calls[2].argv.includes("resume") && calls[2].argv.includes(threadId));
   const refused = async (name, args) => {
     const response = await invoke(name, args);
-    assert(response.result.isError);
+    assert(response.result.isError, name + " unexpectedly accepted " + args.request_id);
     const record = JSON.parse(response.result.content[0].text);
     assert.equal(record.status, "failed");
     assert.equal(record.request_id, args.request_id);
@@ -175,6 +172,33 @@ try {
     assert(!("terminal_argv" in record));
     return record;
   };
+  const checkReplacement = async (provider, followup, prior) => {
+    const launches = path.join(temp, "launches");
+    const before = readFileSync(launches, "utf8");
+    const original = path.join(temp, "original-project");
+    // Keep the original directory alive so the replacement cannot reuse its inode.
+    renameSync(project, original);
+    mkdirSync(project);
+    try {
+      await refused("native_handoff", { provider, request_id: prior.request_id });
+      await refused(provider + "_run", { ...followup, request_id: "replaced_project" });
+      assert.deepEqual(await getJSON(provider + "_result", { request_id: prior.request_id }), prior);
+      assert.equal(readFileSync(launches, "utf8"), before, provider + " ran in a replacement project");
+    } finally {
+      renameSync(project, path.join(temp, provider + "-replacement"));
+      renameSync(original, project);
+    }
+  };
+  await checkReplacement("codex", nextTask, first);
+  const nextResult = await getJSON("codex_run", nextTask);
+  assert.equal(nextResult.request_id, nextTask.request_id);
+  assert.equal(nextResult.thread_id, threadId);
+  const calls = readFileSync(path.join(temp, "calls.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.equal(calls.length, 3, "one legacy ask, one run and one follow-up");
+  assert.equal(calls[1].message, task.message);
+  assert(!calls[1].argv.includes(task.message));
+  assert.equal(calls[1].cwd, project);
+  assert(calls[2].argv.includes("resume") && calls[2].argv.includes(threadId));
   const checkHandoff = async (provider, followup, prior, head, log) => {
     const before = readFileSync(path.join(temp, log), "utf8");
     const old = { provider, request_id: prior.request_id };
@@ -186,7 +210,8 @@ try {
       assert.equal(record.owner, owner);
       assert.equal(record.request_id, request.request_id);
       assert.equal(record.head_request_id, head.request_id);
-      assert.equal(record.dir, temp);
+      assert.equal(record.dir, project);
+      assert.equal(record.workspace_bound, true);
       assert.equal(record[session], head[session]);
       if (status === "ownership") assert(!("terminal_argv" in record));
     };
@@ -248,6 +273,7 @@ try {
     await refused("agy_run", { ...agy, ...change });
   }
   const agyFollowup = { ...agy, ...nextTask };
+  await checkReplacement("agy", agyFollowup, agyFirst);
   const agyNext = await getJSON("agy_run", agyFollowup);
   assert.equal(agyNext.conversation_id, conversationId);
   assert.equal(agyNext.num_turns, 2);

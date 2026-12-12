@@ -202,10 +202,30 @@ def read_checkpoint(provider, session):
     return value if isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) else None
 
 
-def result_head(record, provider, checkpoint):
-    return {"request_id": record["request_id"], provider.session_key: record[provider.session_key],
+def workspace_identity(directory, prior=None):
+    """Compare the canonical directory itself. Edits to its contents are fine."""
+    path = Path(directory)
+    try:
+        if path.resolve(strict=True) != path:
+            return None
+        info = path.lstat()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not stat.S_ISDIR(info.st_mode) or not info.st_ino:
+        return None
+    identity = [info.st_dev, info.st_ino]
+    if prior is not None and prior.get("workspace_id") != identity:
+        return None
+    return identity
+
+
+def result_head(record, provider, checkpoint, workspace_id):
+    head = {"request_id": record["request_id"], provider.session_key: record[provider.session_key],
             "owner": "native" if checkpoint is not None else "uncertain", "checkpoint": checkpoint,
             "result_digest": hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()}
+    if workspace_id is not None:
+        head["workspace_id"] = workspace_id
+    return head
 
 
 def current(head, record, provider, *, changing):
@@ -221,7 +241,14 @@ def current(head, record, provider, *, changing):
     checkpoint = saved.get("checkpoint")
     if checkpoint is not None and (not isinstance(checkpoint, str) or not re.fullmatch("[0-9a-f]{64}", checkpoint)):
         raise RunError("invalid session checkpoint")
-    expected = result_head(latest, provider, checkpoint)
+    # Legacy ownership can be inspected, but never bind it to whichever
+    # project happens to occupy the recorded path today.
+    workspace_id = saved.get("workspace_id")
+    if "workspace_id" in saved and (not isinstance(workspace_id, list) or len(workspace_id) != 2
+                                    or any(type(part) is not int for part in workspace_id)
+                                    or workspace_id[1] <= 0):
+        raise RunError("invalid workspace identity")
+    expected = result_head(latest, provider, checkpoint, workspace_id)
     owner = saved.get("owner")
     if checkpoint is not None and owner == "terminal":
         expected["owner"] = owner
@@ -252,15 +279,15 @@ def ownership(root, key, provider, transfer):
     with session_lock(root, session) as head:
         saved = current(head, record, provider, changing=transfer)
         receipt = dict(request_id=key, ok=True, status="ownership", owner=saved["owner"],
-                       head_request_id=saved["request_id"], dir=record["dir"])
+                       head_request_id=saved["request_id"], dir=record["dir"],
+                       workspace_bound="workspace_id" in saved)
         receipt[provider.session_key] = session
         if "pending_request_id" in saved:
             receipt["pending_request_id"] = saved["pending_request_id"]
         if transfer:
             binary = provider.binary()
-            workspace = Path(record["dir"])
-            if not binary or not workspace.is_dir() or workspace.resolve(strict=True) != workspace:
-                raise RunError("provider or workspace unavailable")
+            if not binary or workspace_identity(record["dir"], saved) is None:
+                raise RunError("provider unavailable or workspace changed, missing or unbound")
             # Only the winning transfer receives the launch arguments. A
             # disconnected caller can inspect ownership, never grant it twice.
             receipt.update(status="transferred", owner="terminal",
@@ -293,7 +320,10 @@ def process(command, workspace, message, timeout, title, read):
 
 def run(root, args, message, provider):
     path = root / (args.request_id + ".json")
-    workspace = str(Path(args.dir).resolve(strict=True))
+    try:
+        workspace = str(Path(args.dir).resolve(strict=True))
+    except (OSError, RuntimeError, ValueError):
+        raise RunError("workspace unavailable") from None
     # With no options this keeps the exact original Codex fingerprint.
     identity = [workspace, args.resume, *provider.options(args)]
     fingerprint = hashlib.sha256(json.dumps(identity).encode() + message).hexdigest()
@@ -312,15 +342,22 @@ def run(root, args, message, provider):
                 raise RunError("resume requires a completed request in the same directory")
         record = dict(request_id=args.request_id, fingerprint=fingerprint, dir=workspace,
                       resume=args.resume, status="running", ok=False)
-        save(path, record)
         with contextlib.ExitStack() as stack:
             try:
                 binary = provider.binary()
                 if not binary:
                     raise RunError(provider.key + " is unavailable on PATH")
+                prior_head = None
                 if parent:
                     head = stack.enter_context(session_lock(root, parent[provider.session_key]))
                     prior_head = current(head, parent, provider, changing=True)
+                workspace_id = workspace_identity(workspace, prior_head)
+                if workspace_id is None:
+                    # No attempt was made. Restoring the original directory
+                    # permits the same request ID to be used again.
+                    return dict(record, status="failed", error="workspace changed, missing or unbound")
+                save(path, record)
+                if parent:
                     # A provider may advance even if its response is lost.
                     # Only a verified successor can remove this reservation.
                     save(head, dict(prior_head, owner="uncertain", pending_request_id=args.request_id))
@@ -347,7 +384,11 @@ def run(root, args, message, provider):
                 # Metadata can disappear after a verified response. Preserve
                 # the answer while denying both resume and transfer.
                 checkpoint = read_checkpoint(provider, session)
-                save(head, result_head(record, provider, checkpoint))
+                if workspace_identity(workspace) != workspace_id:
+                    # Never pin the replacement, even if a verified provider
+                    # answer arrived while the original directory was moving.
+                    checkpoint = None
+                save(head, result_head(record, provider, checkpoint, workspace_id))
         return record
 
 

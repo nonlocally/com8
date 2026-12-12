@@ -24,9 +24,9 @@ clients, direct provider commands and separate state directories can bypass it.
    com8 native "$provider" owner --request-id "$id"
    ```
 
-3. Continue only if `owner` is `native` and `head_request_id` equals
-   the request you reviewed. If another request is current, read it first.
-   Have exactly one participant make the transfer.
+3. Continue only if `owner` is `native`, `workspace_bound` is true and
+   `head_request_id` equals the request you reviewed. If another request
+   is current, read it first. Have exactly one participant make the transfer.
 
    ```sh
    com8 native "$provider" handoff --request-id "$id"
@@ -54,7 +54,7 @@ permissions still apply.
 | Terminal owner, including a lost transfer receipt | Locate the designated terminal using the exact UUID. Check with the recipient before opening another client. COM8 cannot prove that a client launched or exited. A second transfer is refused. |
 | Uncertain owner with `pending_request_id` | Read that request's result. A crash can leave a completed answer and an outstanding reservation. Reconcile provider activity and possible effects before new work. |
 | Uncertain owner without a pending request | The answer was verified, but COM8 could not establish a local checkpoint. Read the result using `head_request_id`. Further resume and terminal transfer are blocked even if the metadata returns. |
-| Missing, legacy or invalid ownership record | Recover any valid saved answer. Use a fresh session to continue after accounting for outstanding work. |
+| Missing, legacy or invalid ownership record | Recover any valid saved answer. If an older owner record lacks directory identity, `workspace_bound` is false. Use a fresh session after accounting for outstanding work. |
 
 To return to native work after terminal activity, prepare a short summary
 with the last verified result, any effects to check and unfinished work.
@@ -68,6 +68,19 @@ The runner locks each provider session, checks the latest request and
 records an uncertain outcome before submitting a continuation. It saves
 the answer before publishing the next native owner. The lock also covers
 transfer. A second claimant cannot receive a new launch instruction.
+
+The runner records the canonical project directory's device and inode.
+`workspace_bound` indicates that those values were recorded. Before resume
+or handoff, COM8 checks that the directory still matches. Editing files
+within it is fine. Replacing it with another directory, a file or a link
+prevents the operation. A workspace mismatch before submission leaves the
+request ID available for retry after restoring the original directory.
+If the directory changes during execution, COM8 keeps any verified answer
+and marks ownership uncertain.
+
+These checks cannot detect inode reuse or prevent a change between
+validation and launch. Keep the directory in place during transfer and
+recheck the project before using the separate terminal.
 
 Codex additionally compares the identity, size and timestamps of the one
 matching local session file. An external edit can invalidate the checkpoint

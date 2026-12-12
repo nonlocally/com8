@@ -50,8 +50,9 @@ pass the latest completed request ID as `resume` and a fresh `request_id` in the
 directory. Continue one turn at a time. A failed resume never starts over.
 
 Before opening the thread in a terminal, check `native_owner` with
-`provider=codex` and the completed `request_id`. With native ownership and
-the latest ID, call `native_handoff` once. Verify the transferred thread
+`provider=codex` and the completed `request_id`. Require native ownership,
+`workspace_bound: true` and the original directory. With the latest ID,
+call `native_handoff` once. Verify the transferred thread
 and directory before using `terminal_argv`. This ends native resume for
 that thread. If uncertain, reconcile the pending task. Use a fresh thread
 and an explicit summary to return to native work.
