@@ -529,7 +529,9 @@ class SeatDriver:
                          and self._looks_clear(frame, probe, shell=shell))
                 if clear and not shell:
                     output = self._agent_output(frame)
-                    clear = bool(output) and output != before_output
+                    # A shorter viewport or a vanished draft can leave
+                    # just a fragment of the text already on screen.
+                    clear = bool(output) and output not in before_output
                 if clear and previous_clear:
                     return {"ok": True, "sent": True, "enter_acknowledged": True,
                             "screen_changed": True, "delivery_verified": False}

@@ -456,8 +456,10 @@ screen gives `Submission unknown`. Returning to the original screen resets the
 count of consecutive clear samples. Whitespace changes alone do not count.
 For interactive clients, both samples must also show changed, nonempty text
 above the prompt. A different footer, a moving progress indicator below the
-prompt or a change to a horizontal rule cannot establish that. A banner or
-draft disappearing to leave only an empty prompt is also inconclusive.
+prompt or a change to a horizontal rule cannot establish that. If a banner
+or draft disappears and leaves only an empty prompt or a fragment of the
+old text, submission remains uncertain. This can also happen if a client
+repeats an earlier answer.
 The receipt field `screen_changed: true` records a visible difference only.
 Unrelated output can change the screen too.
 

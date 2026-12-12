@@ -367,6 +367,15 @@ class RelayOwner(unittest.TestCase):
         self.app._count_delivered.assert_called_once_with("reader", 1, 2)
         self.assertTrue(self.ent["seat_relay"])
 
+    def test_clipping_old_output_alone_does_not_advance_cursor(self):
+        blank = ["›", "  ? for shortcuts"]
+        before = ["Older line", "Prior answer", *blank]
+        keys = self.replay_viewport("new", before, lambda _: before[1:])
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(self.elapsed, 6.3)
+        self.app._count_delivered.assert_not_called()
+        self.assertFalse(self.ent["seat_relay"])
+
     def test_idle_with_existing_input_or_permission_menu_gets_no_keys(self):
         blank = ["›", "  ? for shortcuts"]
         for before in (["Requesting permission for:", "❯ 1. Allow once"], ["Starting..."],
