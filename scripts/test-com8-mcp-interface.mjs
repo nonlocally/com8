@@ -144,6 +144,9 @@ try {
   await call("com8_reply", { token, from: "bob", message: "--from" });
   const reply = JSON.parse(await ask);
   assert.equal(reply.reply, "--from");
+  assert.equal(reply.strict, false);
+  assert.equal(reply.correlated, true);
+  assert.equal(reply.target, "bob");
   assert(reply.corr, "explicit reply correlation retained");
   assert(JSON.parse(await call("com8_agents")).agents.some((agent) => agent.name === "bob"));
 

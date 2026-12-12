@@ -140,6 +140,12 @@ class MessageCommands(unittest.TestCase):
         self.assertEqual(raw_controls(out), [], out)
         self.assertTrue(all(line.startswith(FRAME) for line in out.rstrip("\n").split("\n")))
 
+    def test_ask_labels_an_uncorrelated_answer(self):
+        rc, out = run_cli(["ask", "bob", "q"],
+                          {"ok": True, "reply": "update", "from": "bob", "correlated": False})
+        self.assertEqual(rc, 0)
+        self.check_framed(out, "uncorrelated reply from bob:", "update")
+
     def test_a_senders_name_is_shown_escaped(self):
         name = "bob\x1b]0;owned\x07\u202e"
         rc, out = run_cli(["wait", "alice", "--timeout", "1"],
