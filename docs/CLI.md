@@ -145,8 +145,9 @@ A bare name can resolve to a known proxy. For a strict ask addressed to
 `name@this-device`, a proxy to a different device is refused before sending.
 
 Ordinary asks still accept plain mail as a best-effort answer to the oldest
-ordinary request. Linked peers that both support question markers keep an
-incoming question out of that fallback. An older peer may send it as plain
+unanswered ordinary request whose deadline has not passed. Linked peers
+that both support question markers keep incoming questions out of that
+fallback. An older peer may send a question as plain
 mail. A successful JSON result includes the original `target`, declared
 `from`, `via` (the incoming link, or `null` locally), `strict`, `reply_mode`
 (`explicit` or `natural`) and `correlated`. Plain mail and explicit replies
@@ -156,6 +157,11 @@ that `strict` and `correlated` are both true and confirm the target.
 Treat results from older daemons without those fields as unverified.
 Use a positive, finite timeout in seconds. The reply deadline includes time
 spent on delivery. Late replies remain in the inbox.
+
+Pass `--from NAME` and `--timeout SEC` as separate arguments. The flags
+`--strict` and `--json` take no values. The CLI rejects missing values and
+forms such as `--strict=true` before sending. Put literal question text after
+`--` to preserve words that look like options.
 
 An agent without a socket pulls: `com8 wait NAME --unread`
 hands over the mail the identity has not been given yet, or waits for the next

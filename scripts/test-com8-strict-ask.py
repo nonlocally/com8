@@ -127,6 +127,35 @@ class StrictAsk(unittest.TestCase):
             self.assertEqual(answers[key]["reply"], key if i < 2 else "natural")
             self.assertEqual(answers[key]["reply_mode"], "explicit" if i < 2 else "natural")
 
+    def test_natural_reply_skips_finished_or_expired_slots_before_cleanup(self):
+        app = self.app
+        for head in ("natural", "explicit", "expired"):
+            with self.subTest(head=head), patch.object(com8.time, "monotonic", return_value=100) as clock:
+                first = app._register_ask("first", "alice", "bob", 101)
+                strict = app._register_ask("strict", "alice", "bob", 110, explicit=True)
+                second = app._register_ask("second", "alice", "bob", 110)
+                third = app._register_ask("third", "alice", "bob", 110)
+                try:
+                    if head == "expired":
+                        clock.return_value = 101
+                    elif head == "explicit":
+                        self.assertTrue(app._do_reply("first", "one", "bob")["resolved"])
+                    else:
+                        self.assertTrue(app._resolve_ask_natural("alice", "one", "bob"))
+                    # No waiter has dropped its slot yet. Each message can fill only one.
+                    self.assertTrue(app._resolve_ask_natural("alice", "two", "eve@east", via="east"))
+                    self.assertEqual((second["reply"], second["from"], second["via"]), ("two", "eve@east", "east"))
+                    self.assertEqual((second["reply_mode"], second["correlated"]), ("natural", False))
+                    self.assertFalse(third["ev"].is_set())
+                    self.assertTrue(app._resolve_ask_natural("alice", "three", "bob"))
+                    self.assertFalse(app._resolve_ask_natural("alice", "extra", "bob"))
+                    self.assertEqual(first["reply"], None if head == "expired" else "one")
+                    self.assertEqual((second["reply"], third["reply"]), ("two", "three"))
+                    self.assertFalse(strict["ev"].is_set())
+                finally:
+                    for corr in ("first", "strict", "second", "third"):
+                        app._drop_ask(corr)
+
     def test_legacy_bare_correlation_still_resolves(self):
         self.on_question(lambda full: self.app._do_reply(full.split("~")[1], "old client", ""))
         result = self.ask(strict=False)
@@ -351,6 +380,30 @@ class StrictAsk(unittest.TestCase):
         app._store = Mock(side_effect=OSError("write failed"))
         with self.assertRaises(OSError):
             self.ask()
+
+    def test_cli_refuses_malformed_options_before_sending(self):
+        for flags in (["--strict", "--timeout"], ["--strict", "--timeout=0"],
+                      ["--strict=true"], ["--strict=false"], ["--json=1"],
+                      ["--from=alice"], ["--timeout=7"],
+                      ["--from"], ["--from", ""], ["--from", "--strict"],
+                      ["--timeout", "--strict"], ["--timeout", "0", "--timeout", "5"]):
+            out = io.StringIO()
+            with self.subTest(flags=flags), patch.object(com8, "_call", return_value={"ok": True}) as request, \
+                    contextlib.redirect_stdout(out):
+                code = com8.cli_call(["ask", "bob", "--from", "alice", "--json", *flags, "--", "question"])
+                request.assert_not_called()
+                self.assertEqual(code, 1)
+                self.assertFalse(json.loads(out.getvalue())["ok"])
+
+    def test_cli_literal_options_are_question_text_even_when_target_follows_boundary(self):
+        literal = ["--timeout", "--timeout=0", "--strict=true", "--from", "--json", "--"]
+        for args in (["bob", "--", *literal], ["--", "bob", *literal]):
+            with self.subTest(args=args), contextlib.redirect_stdout(io.StringIO()), \
+                    patch.object(com8, "_call", return_value={"ok": True}) as request:
+                code = com8.cli_call(["ask", "--from", "alice", "--timeout", "7", "--json", *args])
+                self.assertEqual(code, 0)
+                request.assert_called_once_with({"op": "ask", "to": "bob", "text": " ".join(literal),
+                                                 "from": "alice", "timeout": 7}, timeout=22)
 
     def test_cli_does_not_retry_on_an_older_daemon_or_parse_literal_flags(self):
         for flags, op in ((["--strict"], "ask-strict"), ([], "ask")):

@@ -1609,13 +1609,13 @@ class Com8:
                                     correlated=matched)
 
     def _resolve_ask_natural(self, asker, text, frm, via=None):
-        """A plain message arrived at `asker`; if an ask is pending for it,
-        treat this as the reply (oldest first)."""
+        """Offer plain mail to the oldest live, unanswered ordinary ask."""
         with self.pending_mu:
-            lst = self.pending_by_asker.get(asker) or []
-            corr = lst[0] if lst else None
-            slot = self.pending.get(corr) if corr else None
-            return self._finish_ask(slot, text, frm, "natural", via)
+            # A waiter may still be cleaning up after a reply or timeout.
+            for corr in self.pending_by_asker.get(asker, ()):
+                if self._finish_ask(self.pending.get(corr), text, frm, "natural", via):
+                    return True
+            return False
 
     def _do_ask(self, to, text, from_name, timeout, consult_route=None, strict=False):
         timeout = _ask_timeout(timeout)
@@ -7790,29 +7790,39 @@ def cli_call(argv):
         if "--" in args:
             boundary = args.index("--")
             args, literal = args[:boundary], args[boundary + 1:]
-        frm, timeout, want_json, strict = "asker", 240.0, False, False
+        frm, timeout = "asker", 240.0
+        want_json, strict = "--json" in args, "--strict" in args
+        error = None
         rest = []
-        i = 0
-        while i < len(args):
-            a = args[i]
-            if a == "--from" and i + 1 < len(args):
-                frm = args[i + 1]; i += 2; continue
-            if a == "--timeout" and i + 1 < len(args):
-                timeout = _ask_timeout(args[i + 1]); i += 2; continue
-            if a == "--strict":
-                strict = True; i += 1; continue
-            if a == "--json":
-                want_json = True; i += 1; continue
-            rest.append(a); i += 1
+        options = iter(args)
+        for arg in options:
+            if arg in ("--strict", "--json"):
+                continue
+            if arg == "--from":
+                frm = next(options, "")
+                if not Com8._NAME_RE.fullmatch(frm) or frm in Com8._RESERVED:
+                    error = "invalid --from identity"
+                    break
+            elif arg == "--timeout":
+                timeout = _ask_timeout(next(options, None))
+                if timeout is None:
+                    error = "invalid ask timeout"
+                    break
+            elif arg.startswith(("--strict=", "--json=", "--from=", "--timeout=")):
+                # Never let a malformed option become question text or turn
+                # an intended strict request into an ordinary ask.
+                error = "invalid ask option format for " + arg.partition("=")[0]
+                break
+            else:
+                rest.append(arg)
         rest.extend(literal)
-        if len(rest) < 2:
-            sys.stderr.write("usage: communicate com8 ask <name> <question...> "
-                             "[--from NAME] [--timeout SEC] [--strict] [--json]\n")
-            return 1
+        if not error and len(rest) < 2:
+            error = ("usage: communicate com8 ask <name> [--from NAME] [--timeout SEC] "
+                     "[--strict] [--json] -- <question...>")
         # The blocking ask holds the control connection; give the socket slack.
         # A separate op lets older daemons refuse strict asks before sending.
-        if timeout is None:
-            r = {"ok": False, "err": "invalid ask timeout"}
+        if error:
+            r = {"ok": False, "err": error}
         else:
             r = _call({"op": "ask-strict" if strict else "ask", "to": rest[0], "text": " ".join(rest[1:]),
                        "from": frm, "timeout": timeout}, timeout=timeout + 15)
