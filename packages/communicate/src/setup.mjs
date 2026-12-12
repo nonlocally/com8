@@ -787,6 +787,7 @@ export async function runSetup(argv, { narratePlan = false, update = false, shel
         switchCurrent(null);
         for (const release of saved.releases) rmSync(release, { recursive: true, force: true });
         saved.current = null; saved.previous = null; saved.releases = [];
+        delete saved.source;
       }
       writeJson(ledgerPath(), saved);
       log(`uninstalled owned integrations; identities, mail, credentials and configuration preserved at ${stateRoot()}`);
@@ -944,6 +945,8 @@ export async function runRollback(argv = []) {
   try { await withInstallLock(async () => {
     if (saved.service) servicePreflight(saved.service);
     const from = linkTarget();
+    // Read before switching anything. Legacy Communicate has no manifest, so omit source from the saved JSON.
+    const restoredSource = combined ? readJson(path.join(saved.previous, "vendor/release.json")).source : undefined;
     const claudeBefore = saved.clients?.claude ? snapshotClaude() : null;
     if (claudeBefore) checkClaudeOwnership(saved.clients.claude, claudeBefore);
     const before = claudeBefore?.settings;
@@ -994,6 +997,7 @@ export async function runRollback(argv = []) {
       }
       if (saved.service) saved.service = await installService(false, () => switchCurrent(from), saved.service);
       saved.current = saved.previous; saved.previous = from;
+      saved.source = restoredSource;
       if (integration) {
         saved.integration = integration; saved.integrations ||= [];
         if (!saved.integrations.some((item) => item.root === integration.root)) saved.integrations.push(integration);

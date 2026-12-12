@@ -34,6 +34,8 @@ function artifact(name, version, edit = () => {}) {
   edit(root);
   const file = path.join(root, "vendor/release.json"), manifest = JSON.parse(fs.readFileSync(file));
   manifest.version = version;
+  manifest.source.commit = createHash("sha256").update(version).digest("hex").slice(0, 40);
+  manifest.source.dirty = version === NEWER;
   for (const [prefix, rows] of [["vendor", manifest.files], ["", manifest.packageFiles]])
     for (const item of Object.keys(rows)) rows[item] = createHash("sha256").update(fs.readFileSync(path.join(root, prefix, item))).digest("hex");
   fs.writeFileSync(file, JSON.stringify(manifest));
@@ -179,17 +181,53 @@ const cases = {
       assert.equal(rows(r.stdout, "invoked package")[0].replace(/\/$/, ""), newerRelease, r.stdout);
     }
   },
-  "rollback from an older package is run by the active release"() {
-    const f = fixture(), { olderRelease } = f.install();
+  "rollback from an older package is run by the active release and records the restored source"() {
+    const f = fixture(), { olderRelease, newerRelease } = f.install(), before = f.ledger();
+    const source = () => JSON.parse(fs.readFileSync(path.join(f.current(), "vendor/release.json"))).source;
+    assert.deepEqual(JSON.parse(before).source, source());
+    f.run(path.join(older, "src/com8.mjs"), ["rollback", "--dry-run"]);
+    assert.equal(f.ledger(), before);
     const r = f.run(path.join(older, "src/com8.mjs"), ["rollback"]);
     assert(!r.stderr.includes(OLDER_CODE), "the older package's own rollback ran");
     assert(r.stderr.includes(`the active release COM8 ${NEWER} runs rollback instead`), r.stderr);
     assert.equal(f.current(), olderRelease, "rollback did not return to the previous release");
+    assert.deepEqual(JSON.parse(f.ledger()).source, source());
+    f.run(path.join(newer, "src/com8.mjs"), ["rollback"]);
+    assert.equal(f.current(), newerRelease);
+    assert.deepEqual(JSON.parse(f.ledger()).source, source());
+  },
+  "a malformed release manifest stops rollback before the switch"() {
+    const f = fixture(), { olderRelease, newerRelease } = f.install(), before = f.ledger();
+    fs.writeFileSync(path.join(olderRelease, "vendor/release.json"), "{");
+    f.run(path.join(newer, "src/com8.mjs"), ["rollback"], false);
+    assert.equal(f.current(), newerRelease);
+    assert.equal(f.ledger(), before);
+  },
+  "a legacy rollback clears the source until the combined release returns"() {
+    const f = fixture(), { olderRelease } = f.install(), before = f.ledger();
+    const cli = path.join(newer, "src/com8.mjs");
+    // Stand in for a retained Communicate package from before release manifests.
+    fs.writeFileSync(path.join(olderRelease, "package.json"), JSON.stringify({ name: "@aadarwal/communicate", version: "0.2.0" }));
+    fs.rmSync(path.join(olderRelease, "vendor/release.json"));
+    f.run(cli, ["rollback"]);
+    assert.equal(f.current(), olderRelease);
+    assert(!Object.hasOwn(JSON.parse(f.ledger()), "source"));
+    f.run(cli, ["rollback"]);
+    assert.deepEqual(JSON.parse(f.ledger()).source, JSON.parse(before).source);
+  },
+  "purge clears the source with the retained release"() {
+    const f = fixture();
+    f.install();
+    f.run(path.join(newer, "src/com8.mjs"), ["uninstall", "--no-clients", "--no-service", "--purge"]);
+    assert.equal(JSON.parse(f.ledger()).current, null);
+    assert(!Object.hasOwn(JSON.parse(f.ledger()), "source"));
   },
   "uninstall from an older package is run by the active release"() {
     const f = fixture();
     f.install();
+    const before = JSON.parse(f.ledger());
     const r = f.run(path.join(older, "src/cli.mjs"), ["uninstall", "--no-clients"]);
+    assert.deepEqual(JSON.parse(f.ledger()).source, before.source);
     assert(!r.stderr.includes(OLDER_CODE), "the older package's own uninstall ran");
     assert(r.stderr.includes(`the active release COM8 ${NEWER} runs uninstall instead`), r.stderr);
     assert(!fs.existsSync(f.launcher("com8")) && !fs.existsSync(f.launcher("communicate")), "uninstall left its executable links");

@@ -645,6 +645,12 @@ Rules that hold throughout:
 - A release directory is never changed in place; `update` stages the new one
   and switches `current`. `rollback` switches back to the retained previous
   release and re-registers clients on it.
+- To identify the active build, check `com8 version` or the installed
+  `com8 doctor`. This release copies `source` from `current/vendor/release.json`
+  into `install.json` on rollback and clears it on purge or a return to legacy
+  Communicate without a manifest. Older releases, including 0.7.1, can leave
+  the previous source recorded. After restoring 0.7.1, use this release's
+  retained archive (`bin/com8 rollback`) to switch back and refresh the record.
 - Setup only ever replaces what it still owns. A client registration, executable
   link, or service file that someone else changed is kept, and setup says so.
 - Uninstall preserves identities, saved messages, credentials, and configuration
