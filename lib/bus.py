@@ -2121,7 +2121,7 @@ def mailbox_append(record, envelope):
                 "received_at": now,
                 "kind": "dm",
                 "msg_id": msg_id,
-                "bus": str(envelope.get("bus") or ""),
+                "bus": envelope.get("bus") if isinstance(envelope.get("bus"), str) else "",
                 "hub": hub,
                 "agent_id": agent_id,
                 "target": envelope.get("target"),

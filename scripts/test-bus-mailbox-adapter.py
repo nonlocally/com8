@@ -422,12 +422,13 @@ class MailboxAdapterTest(unittest.TestCase):
                   for value in (None, False, True, 0, 1, 1.0, 2, "1", [])]
         for i, fields in enumerate(cases):
             mid = "m_case_%d" % i
-            bus.deliver(record, dict(fields, id=mid, reply_to=mid, bus="lab", message="answer",
+            bus.deliver(record, dict(fields, id=mid, reply_to=mid, bus=1 if i == 0 else "1", message="answer",
                                      sender={"id": "a_worker01"}, lease="private"))
         peek = self._run_bus_cli(["inbox", aid, "--hub", hub, "--all", "--json"])
         self.assertEqual(peek.returncode, 0, peek.stderr)
         rows = json.loads(peek.stdout)["messages"]
         self.assertEqual(len(rows), len(cases))
+        self.assertEqual([rows[0]["bus"], rows[1]["bus"]], ["", "1"])
         for row, fields in zip(rows, cases):
             with self.subTest(fields=fields):
                 self.assertEqual(row["agent_id"], aid)
