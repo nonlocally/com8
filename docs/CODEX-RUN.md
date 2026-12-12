@@ -64,6 +64,8 @@ com8 native codex result --request-id "$selected"
 
 **Before MCP dispatch**, inspect the active server's `tools/list` response.
 Require each field you need under `codex_run.inputSchema.properties`.
+Send `model` and `effort` as inputs. This build rejects unrecognized
+arguments, including the output field names, before launching a turn.
 An older server with the same package version can silently drop these fields
 and start a default turn. If a field is absent, use a CLI whose
 `com8 native codex run --help` lists that option.

@@ -103,10 +103,19 @@ def replay(root, server, cli):
     # Observe normalization separately. Different clients can choose different defaults.
     trial = run("fallback", "synthetic-v1", "ultra", "second")
     require(trial["thread_id"] == start["thread_id"] and len(server.calls) == 3, "unexpected fallback turn")
+    # Inspect only this disposable thread. Context records can differ from
+    # what the client sends, and may be unavailable on other client builds.
+    contexts = []
+    for path in (home / ".codex/sessions").glob("**/*-" + start["thread_id"] + ".jsonl"):
+        for line in path.read_bytes().splitlines():
+            row = json.loads(line)
+            if row.get("type") == "turn_context":
+                contexts.append([row["payload"].get(key) for key in ("model", "effort")])
     rows = [json.loads(line) for line in events.read_bytes().splitlines() if line.strip()]
     fields = sorted({key for row in rows for key in ("model", "effort", "reasoning_effort") if key in row})
     return dict(client=version, exact_resume=True, retries_and_stale_posts=0, first_two_requests=server.calls[:2],
                 fallback_requested=["synthetic-v1", "ultra"], fallback_sent=server.calls[2],
+                fallback_context=contexts[-1] if len(contexts) == 3 else None,
                 top_level_exec_fields=fields, response_model_visible="fixture-response" in events.read_text(),
                 synthetic_responses=True)
 

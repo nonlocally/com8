@@ -129,6 +129,7 @@ try {
   };
   const runSchema = tools.find((tool) => tool.name === "codex_run").inputSchema;
   const runInput = runSchema.properties;
+  assert.equal(runSchema.additionalProperties, false);
   assert.deepEqual(runSchema.required.toSorted(), ["dir", "message", "request_id"]);
   assert.equal(runInput.model.pattern, "^[A-Za-z0-9][A-Za-z0-9._:/-]*$");
   assert.deepEqual(runInput.effort.enum, ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
@@ -149,6 +150,7 @@ try {
   }
   for (const invalid of [{ request_id: "../file" }, { resume: "--flag" }, { dir: "." }, { timeout: 1.5 }, { timeout: 1801 },
     { model: "--flag" }, { model: "a b" }, { model: "a\n" }, { model: "a=b" }, { model: "" }, { model: null },
+    { requested_model: "example" }, { requested_effort: "high" }, { model_reasoning_effort: "high" },
     { effort: "HIGH" }, { effort: "high\n" }, { effort: "" }, { effort: 1 }]) {
     const before = listing();
     const rejected = await invoke("codex_run", { ...task, ...invalid });

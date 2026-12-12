@@ -88,6 +88,8 @@ if mode == "unfinished":
     send("item.started", item={"type": "command_execution"})
 if mode == "ambiguous":
     send("item.completed", item=item)
+for row in json.loads(os.environ.get("AFTER_ANSWER", "[]")):
+    print(json.dumps(row))
 if mode == "mixed-end":
     turn = {"turn_id": "two"}
 if mode != "partial":
@@ -246,6 +248,12 @@ class RunTest(unittest.TestCase):
                                  notice(metadata.replace("alpha", "other")), {"type": "error"})):
             self.env["BEFORE_TURN"] = json.dumps([row])
             self.assertNotIn("reply", self.cli("bad" + str(i), "test", "--model", "alpha", rc=1))
+        self.env["BEFORE_TURN"] = json.dumps([notice(metadata), notice(metadata.replace("alpha", "beta"))])
+        self.assertNotIn("reply", self.cli("contradiction", "test", rc=1))
+        self.env["AFTER_ANSWER"] = json.dumps([notice(metadata)])
+        self.env.pop("BEFORE_TURN")
+        self.assertNotIn("reply", self.cli("late", "test", rc=1))
+        self.env.pop("AFTER_ANSWER")
         self.env["BEFORE_TURN"] = json.dumps([notice(metadata)])
         self.assertTrue(self.cli("seed", "test", "--model", "alpha")["ok"])
         self.env["BEFORE_TURN"] = json.dumps([notice(switch), notice(metadata.replace("alpha", "beta"),

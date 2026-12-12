@@ -22,26 +22,27 @@ def model_id(value):
     return value
 
 
-def model_notice(item, resuming, requested):
+def model_notice(item):
     # Codex 0.177.1 emits these informational notices as completed error
     # items before turn.started. Never accept a generic error as a notice.
     if (not isinstance(item, dict) or item.get("type") != "error"
             or not nonempty(item.get("id")) or not nonempty(item.get("message"))):
-        return False
+        return None
     message = item["message"]
     match = re.fullmatch(
         rf"Model metadata for `(?P<model>{MODEL.pattern})` not found\. "
         r"Defaulting to fallback metadata; this can degrade performance and cause issues\.", message)
-    if not match and resuming:
+    if not match:
         match = re.fullmatch(
             rf"This session was recorded with model `(?P<old>{MODEL.pattern})` "
             rf"but is resuming with `(?P<model>{MODEL.pattern})`\. "
             r"Consider switching back to `(?P=old)` as it may affect Codex performance\.", message)
-    return bool(match and (requested is None or match["model"] == requested))
+    return match.groupdict() if match else None
 
 
 def completed_turn(stream, expected, requested_model=None):
     thread = turn = answer = None
+    selection = {"model": requested_model} if requested_model else {}
     started = finished = False
     unphased = False
     for line in stream:
@@ -79,7 +80,12 @@ def completed_turn(stream, expected, requested_model=None):
                 raise RunError("expected a single Codex turn")
             started = True
         elif kind == "item.completed":
-            if thread and not started and model_notice(item, expected, requested_model):
+            notice = model_notice(item)
+            if notice:
+                if (not thread or started or ("old" in notice and not expected)
+                        or any(key in selection and selection[key] != value for key, value in notice.items())):
+                    raise RunError("unexpected or conflicting Codex model notice")
+                selection.update(notice)
                 continue
             if not started or not isinstance(item, dict):
                 raise RunError("unexpected Codex item")
