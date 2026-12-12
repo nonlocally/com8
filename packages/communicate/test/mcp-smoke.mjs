@@ -81,13 +81,14 @@ const EXPECT = ["agents_list", "whereis", "route", "send", "codex_queue", "codex
   "bus_register", "bus_list", "bus_agents", "bus_leave", "bus_send", "bus_receipt", "bus_status", "bus_dashboard", "bus_create", "bus_device", "bus_reply",
   "com8_status", "com8_start", "com8_agents", "com8_claim", "com8_release", "com8_send", "com8_ask", "com8_reply", "com8_inbox", "com8_wait",
   "com8_spawn", "com8_restart", "com8_seats", "com8_seat_spawn", "com8_seat_send", "com8_seat_read", "com8_seat_state", "com8_seat_bind", "com8_seat_interrupt", "com8_seat_kill", "com8_model_list", "com8_model_doctor",
-  "bus_inbox", "bus_ack", "bus_wait", "bus_retire", "codex_run", "codex_result"];
+  "bus_inbox", "bus_ack", "bus_wait", "bus_retire", "codex_run", "codex_result", "com8_ask_strict"];
 let failed = false;
 try {
   const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "smoke", version: "0" } });
   assert(init.result?.serverInfo?.name === "communicate", "bad serverInfo");
   assert(init.result?.serverInfo?.version === packageVersion, "MCP server version must match package version");
   assert(/register yourself on the bus/.test(init.result?.instructions ?? ""), "registration instructions missing");
+  assert(/com8_ask_strict/.test(init.result?.instructions ?? ""), "strict task guidance missing");
   notify("notifications/initialized", {});
   const list = await rpc("tools/list", {});
   assert(JSON.stringify(list.result.tools.map((t) => t.name)) === JSON.stringify(EXPECT), "tool list mismatch");

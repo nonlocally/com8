@@ -92,8 +92,10 @@ try {
   const waitInput = tools.find((tool) => tool.name === "com8_wait").inputSchema.properties;
   assert.equal(waitInput.unread?.type, "boolean", "com8_wait offers the pull of unread mail");
   assert(waitInput.timeout.maximum >= 86400, "a pull of unread mail may last a day");
-  assert.equal(tools.find((tool) => tool.name === "com8_ask").inputSchema.properties.timeout.maximum, 600,
-    "a foreground ask keeps its bound");
+  for (const name of ["com8_ask", "com8_ask_strict"]) {
+    assert.equal(tools.find((tool) => tool.name === name).inputSchema.properties.timeout.maximum, 600,
+      "a foreground ask keeps its bound");
+  }
   assert.deepEqual(JSON.parse(await call("com8_model_list")).connections, []);
   const invalidModel = await rpc("tools/call", { name: "com8_spawn", arguments: { name: "never-created", cli: "codex", model_connection: "missing" } });
   assert(invalidModel.result.isError, "missing model connection must fail before creation");

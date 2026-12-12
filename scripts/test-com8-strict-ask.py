@@ -406,11 +406,11 @@ class StrictAsk(unittest.TestCase):
                                                  "from": "alice", "timeout": 7}, timeout=22)
 
     def test_cli_does_not_retry_on_an_older_daemon_or_parse_literal_flags(self):
-        for flags, op in ((["--strict"], "ask-strict"), ([], "ask")):
+        for command, op in ((["ask-strict"], "ask-strict"), (["ask", "--strict"], "ask-strict"), (["ask"], "ask")):
             denied = {"ok": False, "err": "unknown op: " + op}
             out = io.StringIO()
             with patch.object(com8, "_call", return_value=denied) as request, contextlib.redirect_stdout(out):
-                code = com8.cli_call(["ask", *flags, "bob", "--from", "alice", "--json", "--", "--strict"])
+                code = com8.cli_call([*command, "bob", "--from", "alice", "--json", "--", "--strict"])
             self.assertEqual(code, 1)
             self.assertEqual(json.loads(out.getvalue()), denied)
             request.assert_called_once()
