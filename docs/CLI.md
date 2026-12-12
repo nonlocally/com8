@@ -15,6 +15,7 @@ a substitute agent or target another route silently.
 | `com8 send NAME MESSAGE` | Durable mail. |
 | `com8 inbox NAME` | Stored JSONL inbox; reading does not imply acknowledgement. |
 | `com8 ask [--strict] NAME --from ASKER --timeout SEC --json -- QUESTION` | Wait for a durable reply. Use `--strict` to require the supplied token, expected sender and return route. |
+| `com8 ask-strict NAME --from ASKER --timeout SEC --json -- QUESTION` | Require a strict reply using a command that an older CLI will refuse. |
 | `com8 seat ls` | Execution endpoints for the configured seat driver. |
 | `com8 seat ls --json` | Seats plus the configured tmux selector and observed server socket/PID. |
 | `com8 seat spawn --json -- 'bash --norc --noprofile'` | Start a seat and return its pane ID and server coordinates. |
@@ -134,8 +135,29 @@ delivered ask ends with how to answer:
 `communicate com8 reply TOKEN "<answer>" --from NAME`, and the `com8_reply` MCP
 tool with its arguments `token`, `from` and `message`.
 
-Use `com8 ask --strict` or set `strict: true` in `com8_ask` when unrelated
-mail could be mistaken for a result. The worker must send a nonempty answer
+For assignments, use `com8 ask-strict` or MCP `com8_ask_strict`. Both
+require a correlated reply without an extra option. Before sending, check
+the connected server's `tools/list` for the exact name `com8_ask_strict`.
+If absent, stop. Several builds report version `0.7.1`, and older servers
+can discard `strict: true` on `com8_ask` and deliver an ordinary question.
+Never retry a required match through that tool. The distinct command also
+lets an older CLI or daemon refuse before dispatch. Updated clients still
+accept `com8 ask --strict` and the `strict` option on `com8_ask`.
+
+Confirm the intended device with `com8_status` and the identity with
+`com8_agents`. For example, to pin a task to `reviewer` on the local
+device `desk`, call `com8_ask_strict` with these arguments.
+
+```json
+{"target":"reviewer@desk","from":"controller","message":"Review this result","timeout":90}
+```
+
+Check `ok`, `strict` and `correlated` are true, `reply_mode` is `explicit`,
+`target` is `reviewer@desk`, `from` is `reviewer` and `via` is null. For a
+remote task, pin the link in the target and require that link in `via`.
+A fleet reply can qualify the sender with the link name.
+
+The worker must send a nonempty answer
 with the full return token and its expected name. For a linked device, the
 arrival link, destination and correlation ID must match the original request.
 The remote name `unknown` is reserved because older peers use it for missing

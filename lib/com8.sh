@@ -44,7 +44,7 @@ com8_wants_help() {
 }
 
 com8_help() {
-  printf '%s\n' "usage: communicate com8 {start|stop|status|agents|init|user|claim [--boxed]|release|describe|send|ask|reply|wait|group|notify|inbox|seat|spawn|restart|fan|consult|move|link|unlink|grant|ungrant|grants|card|pair|connect|board|federate|install|uninstall|adopt|retitle} ..." \
+  printf '%s\n' "usage: communicate com8 {start|stop|status|agents|init|user|claim [--boxed]|release|describe|send|ask|ask-strict|reply|wait|group|notify|inbox|seat|spawn|restart|fan|consult|move|link|unlink|grant|ungrant|grants|card|pair|connect|board|federate|install|uninstall|adopt|retitle} ..." \
     "${1:+communicate com8 $1 is com8 $1. }Nothing was run. com8 help lists every command; docs/CLI.md has their options and examples."
 }
 
@@ -58,13 +58,13 @@ com8_cmd() {
   case "$sub" in
     start)     com8_start "$@";;
     __daemon)  exec python3 "$COM8_PY" daemon;;
-    stop|status|agents|wait|claim|release|describe|send|ask|reply|group|notify|seat|spawn|restart|fan|consult|model|link|unlink|grant|ungrant|grants|card|user|init|pair|connect|board|federate|statepath|premove|depart|arrive|move) python3 "$COM8_PY" call "$sub" "$@";;
+    stop|status|agents|wait|claim|release|describe|send|ask|ask-strict|reply|group|notify|seat|spawn|restart|fan|consult|model|link|unlink|grant|ungrant|grants|card|user|init|pair|connect|board|federate|statepath|premove|depart|arrive|move) python3 "$COM8_PY" call "$sub" "$@";;
     inbox)     com8_inbox "$@";;
     install)   com8_install "$@";;
     uninstall) com8_uninstall "$@";;
     adopt)     com8_adopt "$@";;
     retitle)   python3 "$COM8_PY" retitle "$@";;
-    *) die "usage: communicate com8 {start|stop|status|agents|init|user|claim [--boxed]|release|describe|send|ask|reply|wait|group|notify|inbox|seat|spawn|restart|fan|consult|move|link|unlink|grant|ungrant|grants|card|pair|connect|board|federate|install|uninstall|adopt|retitle} ...";;
+    *) die "usage: communicate com8 {start|stop|status|agents|init|user|claim [--boxed]|release|describe|send|ask|ask-strict|reply|wait|group|notify|inbox|seat|spawn|restart|fan|consult|move|link|unlink|grant|ungrant|grants|card|pair|connect|board|federate|install|uninstall|adopt|retitle} ...";;
   esac
 }
 

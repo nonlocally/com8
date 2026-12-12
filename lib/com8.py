@@ -7785,13 +7785,14 @@ def cli_call(argv):
             return 0
         sys.stderr.write(_err_text(r, "failed") + "\n")
         return 1
-    if op == "ask":
+    if op in ("ask", "ask-strict"):
         literal = []
         if "--" in args:
             boundary = args.index("--")
             args, literal = args[:boundary], args[boundary + 1:]
         frm, timeout = "asker", 240.0
-        want_json, strict = "--json" in args, "--strict" in args
+        want_json = "--json" in args
+        strict = op == "ask-strict" or "--strict" in args
         error = None
         rest = []
         options = iter(args)
