@@ -223,8 +223,12 @@ try {
     // Keep the original directory alive so the replacement cannot reuse its inode.
     renameSync(project, original);
     mkdirSync(project);
+    const key = { provider, request_id: prior.request_id };
     try {
-      await refused("native_handoff", { provider, request_id: prior.request_id });
+      const owner = await getJSON("native_owner", key);
+      assert.equal(owner.workspace_bound, true);
+      assert.equal(owner.workspace_current, false);
+      await refused("native_handoff", key);
       await refused(provider + "_run", { ...followup, request_id: "replaced_project" });
       assert.deepEqual(await getJSON(provider + "_result", { request_id: prior.request_id }), prior);
       assert.equal(readFileSync(launches, "utf8"), before, provider + " ran in a replacement project");
@@ -232,6 +236,7 @@ try {
       renameSync(project, path.join(temp, provider + "-replacement"));
       renameSync(original, project);
     }
+    assert.equal((await getJSON("native_owner", key)).workspace_current, true);
   };
   await checkReplacement("codex", nextTask, first);
   const nextResult = await getJSON("codex_run", nextTask);
@@ -260,6 +265,8 @@ try {
       assert.equal(record.head_request_id, head.request_id);
       assert.equal(record.dir, project);
       assert.equal(record.workspace_bound, true);
+      if (status === "ownership") assert.equal(record.workspace_current, true);
+      else assert(!("workspace_current" in record));
       assert.equal(record[session], head[session]);
       if (status === "ownership") assert(!("terminal_argv" in record));
     };

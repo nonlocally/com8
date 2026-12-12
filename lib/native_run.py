@@ -308,6 +308,9 @@ def ownership(root, key, provider, transfer):
                            terminal_argv=provider.terminal(binary, record))
             save(head, dict(saved, owner="terminal"))
         else:
+            # Observation only. A later resume or transfer must check the binding again.
+            receipt["workspace_current"] = (receipt["workspace_bound"] and
+                                            workspace_identity(record["dir"], saved) is not None)
             # Capability of the executing client, independent of the record's
             # age or whether this particular session can still be resumed.
             receipt["submit_version"] = 1

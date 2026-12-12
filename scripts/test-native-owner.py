@@ -40,8 +40,10 @@ class OwnershipChecks:
         if action == "owner" and not refused:
             self.assertIs(type(record["submit_version"]), int)
             self.assertEqual(record["submit_version"], 1)
+            self.assertIs(type(record["workspace_current"]), bool)
         else:
             self.assertNotIn("submit_version", record)
+            self.assertNotIn("workspace_current", record)
         if action == "handoff" and not refused:
             self.assertEqual(record["terminal_argv"], self.terminal_argv())
         else:
@@ -64,7 +66,8 @@ class OwnershipChecks:
         request = self.fixture.records / "seed.json"
         before = (request.read_bytes(), self.head.read_bytes())
         self.assertNotIn("submit_version", self.seed)
-        self.check_owner("seed", "native", "seed")
+        self.assertNotIn("workspace_current", self.seed)
+        self.assertIs(self.check_owner("seed", "native", "seed")["workspace_current"], True)
         self.assertEqual((request.read_bytes(), self.head.read_bytes()), before)
         self.assertEqual(self.request("seed"), self.seed)
         self.assertEqual(len(self.fixture.calls()), 1)
@@ -115,7 +118,7 @@ class OwnershipChecks:
         original.symlink_to(other, target_is_directory=True)
         try:
             self.ownership("handoff", "seed", refused=True)
-            self.check_owner("seed", "native", "seed")
+            self.assertIs(self.check_owner("seed", "native", "seed")["workspace_current"], False)
         finally:
             original.unlink()
             archived.rename(original)
@@ -142,15 +145,26 @@ class OwnershipChecks:
         before = self.head.read_bytes()
         project = self.fixture.work
         original = project.with_name("original")
+
+        def check_mismatch():
+            owner = self.check_owner("seed", "native", "seed")
+            self.assertIs(owner["workspace_bound"], True)
+            self.assertIs(owner["workspace_current"], False)
+            self.assertEqual(self.head.read_bytes(), before)
+            self.check_workspace_refused(before)
+
         project.rename(original)
+        check_mismatch()
         project.mkdir()
-        self.check_workspace_refused(before)
+        self.assertEqual(self.request("seed"), self.seed)
+        check_mismatch()
         project.rmdir()
         project.write_text("no longer a directory")
-        self.check_workspace_refused(before)
+        check_mismatch()
         project.unlink()
         original.rename(project)
         (project / "notes").write_text("ordinary project edits are allowed")
+        self.assertIs(self.check_owner("seed", "native", "seed")["workspace_current"], True)
         self.assertEqual(self.request("retry", "continue", "--resume", "seed")["status"], "completed")
         self.assertEqual(self.ownership("handoff", "retry")["owner"], "terminal")
         self.assertEqual(len(self.fixture.calls()), 2)
@@ -162,7 +176,9 @@ class OwnershipChecks:
         self.assertIs(self.check_owner("seed", "native", "seed")["workspace_bound"], True)
         self.head.write_text(json.dumps(record))
         before = self.head.read_bytes()
-        self.assertIs(self.check_owner("seed", "native", "seed")["workspace_bound"], False)
+        legacy = self.check_owner("seed", "native", "seed")
+        self.assertIs(legacy["workspace_bound"], False)
+        self.assertIs(legacy["workspace_current"], False)
         self.check_workspace_refused(before)
         self.assertEqual(self.request("seed"), self.seed)
 

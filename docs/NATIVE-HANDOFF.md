@@ -30,8 +30,9 @@ before committing a local assignment to this workflow. A successful
 `owner` response with integer `submit_version: 1` advertises this client's
 reservation protocol. If absent, stop before submitting and choose explicitly
 whether to wait for a foreground `run`. Eligibility is separate. Require
-`owner: native`, `workspace_bound: true` and the reviewed head request ID.
-The capability field stays out of saved records and transfer receipts.
+`owner: native`, `workspace_bound: true`, `workspace_current: true` and the
+reviewed head request ID. Older clients can omit `workspace_current`, in which
+case the saved binding alone cannot confirm the directory still matches.
 
 ```sh
 id="review-$(uuidgen)"
@@ -87,8 +88,8 @@ uncertain outcomes before assigning further work.
    com8 native "$provider" owner --request-id "$id"
    ```
 
-3. Continue only if `owner` is `native`, `workspace_bound` is true and
-   `head_request_id` equals the request you reviewed. If another request
+3. Continue only if `owner` is `native`, `workspace_bound` and `workspace_current`
+   are true and `head_request_id` equals the request you reviewed. If another request
    is current, read it first. Have exactly one participant make the transfer.
 
    ```sh
@@ -144,8 +145,12 @@ the answer before publishing the next native owner. The lock also covers
 transfer. A second claimant cannot receive a new launch instruction.
 
 The runner records the canonical project directory's device and inode.
-`workspace_bound` indicates that those values were recorded. Before resume
-or handoff, COM8 checks that the directory still matches. Editing files
+`workspace_bound` indicates that those values were recorded. On an `owner`
+read, `workspace_current` indicates that the directory matches those values
+now. It is false for an unbound record or an unavailable or changed directory.
+This observation and `submit_version` stay out of saved records and transfer
+receipts. A mismatch leaves historical answers readable. Before resume
+or handoff, COM8 checks the directory again. Editing files
 within it is fine. Replacing it with another directory, a file or a link
 prevents the operation. A workspace mismatch before submission leaves the
 request ID available for retry after restoring the original directory.
