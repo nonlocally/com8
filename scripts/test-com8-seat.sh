@@ -126,7 +126,13 @@ echo "== the seat relay: opt-in per binding is the boundary"
 # "node" — the reviewer's spoof. pane_current_command reads "node", so any
 # surface-sniffing gate is fooled; only the opt-in stops it.
 mkdir -p "$T/fakebin"; cp "$(command -v bash)" "$T/fakebin/node"
-ASEAT="$("$COMM" com8 seat spawn 'node -e "process.stdin.resume()"' --name relayagent 2>/dev/null)"
+# Show an empty prompt before input and again after each submitted line.
+cat >"$T/relay-agent.cjs" <<'JS'
+const prompt = () => console.log(">");
+prompt();
+process.stdin.on("data", prompt);
+JS
+ASEAT="$("$COMM" com8 seat spawn "node '$T/relay-agent.cjs'" --name relayagent 2>/dev/null)"
 BSEAT="$("$COMM" com8 seat spawn 'bash --norc --noprofile' --name relayshell 2>/dev/null)"
 CSEAT="$("$COMM" com8 seat spawn 'node -i' --name relaybooting 2>/dev/null)"
 QSEAT="$("$COMM" com8 seat spawn 'node -e "process.stdin.resume()"' --name relayquiet 2>/dev/null)"

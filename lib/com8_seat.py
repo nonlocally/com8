@@ -12,11 +12,9 @@ disciplines, ported from a behavioral study of that tool, not its code:
     signals that actually survive answer-streaming (the CLI title spinner
     animates while working; claude reports its version as pane_current_command,
     codex reports "codex"; the idle footer and the "esc to interrupt" hint);
-  * the send discipline — sanitize, stage literally with `send-keys -l`, submit
-    with a SEPARATE retried Enter (a welded C-m gets absorbed into a paste and
-    never submits; re-sending the TEXT could duplicate a submitted prompt, so we
-    never do), and verify by the composer's `[Pasted Content` marker, returning
-    an explicit "unconfirmed" instead of lying about delivery.
+  * the send discipline — sanitize, stage literally with `send-keys -l`, send
+    a separate Enter once, then observe without typing. A terminal capture
+    can suggest the input cleared but cannot prove provider acceptance.
 
 tmux is the source of truth for a seat's existence and screen; the daemon keeps
 only light metadata (spawn cmd, bound identity). All state is queried live.
@@ -92,6 +90,49 @@ class SeatUnavailable(SeatError):
     handler still catches it.)"""
 
 
+def submission_unknown(*, staged=False, entered=False):
+    # A lost acknowledgement can precede or follow execution. Only assert
+    # literal staging when tmux actually acknowledged it.
+    result = {"ok": False, "confirmed": False, "submission": "unknown",
+              "err": "Submission unknown. Input may already be running. "
+                     "Check the seat and task result before retrying. Do not resend automatically."}
+    if staged or entered:
+        result["sent"] = True
+    if entered:
+        result.update(enter_acknowledged=True, delivery_verified=False)
+    return result
+
+
+def submission_result(result):
+    """Normalize post-dispatch receipts, including older daemons' staged errors."""
+    if not isinstance(result, dict):
+        return submission_unknown()
+    staged = result.get("sent") is True
+    # Legacy "sent" conveys neither how many Enters the daemon tried nor
+    # whether the application received the input. Never infer either fact.
+    if "screen_changed" in result and (result["screen_changed"] is not True
+                                       or result.get("ok") is not True):
+        return submission_unknown(staged=staged)
+    if any(key in result for key in ("enter_acknowledged", "delivery_verified", "screen_changed")):
+        if (not staged or result.get("enter_acknowledged") is not True
+                or result.get("delivery_verified") is not False):
+            return submission_unknown(staged=staged)
+        if result.get("ok") is False and result.get("submission") == "unknown":
+            return submission_unknown(entered=True)
+        if "confirmed" in result:
+            return submission_unknown(staged=staged)
+    if "submission" not in result:
+        if (result.get("ok") is True and staged and result.get("confirmed", True) is True
+                and "err" not in result):
+            return result
+        err = result.get("err")
+        if (result.get("ok") is False and result.get("sent", False) is False
+                and "confirmed" not in result and isinstance(err, str) and err.strip()
+                and err != "staged but not submitted (composer still holds the text)"):
+            return result  # explicit refusal before staging
+    return submission_unknown(staged=staged)
+
+
 class SeatDriver:
     def __init__(self, session=None, log=None, *, socket_path=None, ambient=False):
         self.session = session or os.environ.get("COM8_SEAT_SESSION", "com8-seats")
@@ -111,7 +152,7 @@ class SeatDriver:
         try:
             r = subprocess.run(self._base + list(args), capture_output=True,
                                text=True, timeout=timeout)
-        except (subprocess.TimeoutExpired, OSError) as e:
+        except (subprocess.TimeoutExpired, OSError, UnicodeError) as e:
             # Distinguishable on purpose: nothing here says anything about the
             # SEAT, only about our ability to reach tmux.
             raise SeatUnavailable("tmux did not answer: %s" % e)
@@ -206,13 +247,14 @@ class SeatDriver:
                 or cmd in ("node", "claude"))
 
     def is_agent_seat(self, seat):
-        """True only if the pane's foreground is an agent CLI. The mail→seat
-        relay gates on this: typing into a bare shell would turn mail-send
-        into command execution. A dead/unreachable pane is not an agent."""
+        """Keyboard relay requires an agent CLI and a visibly empty prompt.
+        A static title alone also describes drafts and permission menus."""
         if not self._pane_exists(seat):
             return False
         try:
-            return self._cmd_is_agent(self._field(seat, "#{pane_current_command}"))
+            return (self._cmd_is_agent(self._field(seat, "#{pane_current_command}"))
+                    and self._field(seat, "#{pane_in_mode}") == "0"
+                    and self._looks_clear(self._capture(seat, None), ""))
         except Exception:
             return False
 
@@ -338,56 +380,165 @@ class SeatDriver:
                 "tmux_server": self.server(observe=st not in ("dead", "unknown"))}
 
     # -- send discipline -------------------------------------------------------
-    def send(self, seat, text):
+    @classmethod
+    def _looks_clear(cls, lines, probe, *, shell=False):
+        """Look for a clear prompt or shell echo in one full visible frame."""
+        screen = "\n".join(lines)
+        # This extra wording only inhibits a send result. It does not expand
+        # the set of menus that respond() can drive.
+        if _AFFORD.search(screen) and (
+                _PERM_ASK.search(screen) or re.search(r"\brequesting\s+permission\s+for\s*:", screen, re.I)):
+            return False
+        # A progress bar ending in # or % and a clipped draft containing
+        # "$ command" are not shell evidence in an interactive client.
+        last = screen.rstrip().rsplit("\n", 1)[-1]
+        if shell and last.strip() == ">":
+            return False  # possible shell continuation prompt
+        shell_clear = shell and last.endswith(("$", "#", "%")) and not re.search(r"\d\s*%$", last)
+        bare_prompt = False
+        prompt_index = None
+        for index, line in enumerate(lines):
+            row = line.strip()
+            if not row:
+                continue
+            prompt = row.startswith(("❯", ">", "›"))
+            continuation = bare_prompt and line[0].isspace()
+            bare_prompt = prompt and not row[1:].strip()
+            if prompt:
+                prompt_index = index if bare_prompt else None
+            # A command can still be running without a fresh shell prompt.
+            if shell and probe and any(marker + " " + probe in row for marker in "$%#"):
+                shell_clear = True
+            if _PASTE_MARKER in row and (continuation or re.search(r"[❯›>]", row)):
+                return False
+            if not (prompt or continuation):
+                continue
+            text = row[1:].strip() if prompt else row
+            # A wrapped prompt can contain less than the 60-character probe.
+            if probe and text and (probe in text or probe.startswith(text)):
+                return False
+        if shell:
+            return shell_clear
+        # A bare glyph above a startup banner may belong to earlier history.
+        # Require the last prompt to be empty and at the bottom or closed by
+        # a rule or a known footer. A banner alone never qualifies.
+        if prompt_index is None:
+            return False
+        below = [line.strip() for line in lines[prompt_index + 1:] if line.strip()]
+        return not below or bool(re.fullmatch(r"─{3,}", below[0])) or cls._claude_footer(below)
+
+    @staticmethod
+    def _screen_text(lines):
+        # Ignore padding, blank lines and wrapping. Only
+        # compare in memory, never include a pane's contents in a receipt.
+        return "".join("".join(lines).split())
+
+    @classmethod
+    def _agent_output(cls, lines):
+        # A progress indicator can animate below the same stale prompt
+        # while the client has yet to render the draft. Ignore the prompt,
+        # footer and horizontal rules when looking for changed output.
+        for index in range(len(lines) - 1, -1, -1):
+            if lines[index].strip() in ("›", "❯", ">"):
+                lines = lines[:index]
+                break
+        return cls._screen_text(line for line in lines if not re.fullmatch(r"─{3,}", line.strip()))
+
+    @staticmethod
+    def _relay_staging_matches(before, staged, message):
+        # Some clients still show the original empty prompt at this point.
+        # Otherwise only accept the original frame with our literal inserted.
+        # A new menu, another draft or a truncated paste must not get Enter.
+        if staged == before:
+            return True
+        expected = list(before)
+        for i in range(len(expected) - 1, -1, -1):
+            if expected[i].strip() in ("›", "❯", ">"):
+                expected[i] = expected[i].rstrip() + " " + message
+                break
+        else:
+            return False
+        # Allow padding at physical line breaks, not edits inside a row.
+        text = " ".join(line.strip() for line in expected if line.strip())
+        pos = 0
+        for line in staged:
+            row = line.strip()
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if not text.startswith(row, pos):
+                return False
+            pos += len(row)
+        return pos == len(text)
+
+    def send(self, seat, text, *, relay_guard=None):
         if not self._pane_exists(seat):
             raise self._missing(seat)
         # Flatten newlines/tabs to spaces and strip control bytes, so the
         # payload cannot drive the target's terminal.
         msg = text.replace("\n", " ").replace("\r", " ").replace("\t", " ")
         msg = msg.translate(_SANITIZE)
-        # exit copy-mode if the pane is scrolled back
-        if self._field(seat, "#{pane_in_mode}") == "1":
+        mode = self._field(seat, "#{pane_in_mode}")
+        if relay_guard is not None and mode != "0":
+            raise SeatError("relay pane is not in input mode")
+        if mode == "1":
             self._tmux("send-keys", "-t", seat, "-X", "cancel")
-        self._tmux("send-keys", "-t", seat, "-l", "--", msg, check=True)
+        # Measure before the literal write. A stalled client can leave its
+        # old empty prompt on screen for several seconds after Enter.
+        before = self._capture(seat, None)
+        baseline = self._screen_text(before)
+        if not baseline:
+            raise SeatError("cannot observe the pane before input, nothing sent")
+        # Recheck the relay after its earlier idle check and pane measurement.
+        # Manual sends can target a shell or a nonempty TUI deliberately.
+        cmd = self._field(seat, "#{pane_current_command}")
+        if relay_guard is not None and (not self._cmd_is_agent(cmd)
+                                        or not self._looks_clear(before, "") or not relay_guard()):
+            raise SeatError("relay no longer has a clear, bound agent prompt")
+        shell = cmd in _SHELLS
+        before_output = None if shell else self._agent_output(before)
+        try:
+            self._tmux("send-keys", "-t", seat, "-l", "--", msg, check=True)
+        except (SeatUnavailable, UnicodeError):
+            # A timeout can lose the acknowledgement after the literal write.
+            return submission_unknown()
         time.sleep(0.3)
-        # Submit with a SEPARATE Enter, retried with growing delays; verify by
-        # the composer actually CLEARING (neither the paste marker nor the
-        # staged text still visible on the prompt line — a booting CLI can eat
-        # an early Enter). Never re-send the text (would duplicate a prompt).
-        probe = msg[:60]
-        for attempt in range(5):
-            self._tmux("send-keys", "-t", seat, "Enter")
-            time.sleep(0.4 + 0.4 * attempt)
-            if self._has_paste_marker(seat):
-                continue
-            if not self._composer_holds(seat, probe):
-                return {"ok": True, "sent": True}
-        # Still staged: report unconfirmed rather than claim success.
-        return {"ok": False, "sent": True, "confirmed": False,
-                "err": "staged but not submitted (composer still holds the text)"}
-
-    def _composer_holds(self, seat, probe):
-        """True if the staged text still sits on a prompt line near the bottom
-        (an unsubmitted composer). Echoed history lines don't match: we only
-        look at the last few rows and require a prompt glyph before the text."""
-        if not probe:
-            return False
-        tail = self._capture(seat, 8)
-        for ln in tail:
-            s = ln.strip()
-            if (s.startswith(("❯", ">", "›")) and probe in s):
-                return True
-        return False
-
-    def _has_paste_marker(self, seat):
-        # Only a marker on a COMPOSER line (prompt-glyph row) means the text is
-        # still staged. A rendered "[Pasted Content #n]" placeholder in the
-        # transcript/scrollback after a successful submit must not trigger more
-        # Enters, so we require the prompt glyph on the same row.
-        for ln in self._capture(seat, 8):
-            if _PASTE_MARKER in ln and re.search(r"[❯›>]", ln):
-                return True
-        return False
+        entered = False
+        try:
+            if relay_guard is not None:
+                staged = self._capture(seat, None)
+                if (not self._relay_staging_matches(before, staged, msg)
+                        or self._field(seat, "#{pane_in_mode}") != "0"
+                        or self._field(seat, "#{pane_current_command}") != cmd
+                        or not relay_guard()):
+                    return submission_unknown(staged=True)
+            if self._tmux("send-keys", "-t", seat, "Enter").returncode:
+                return submission_unknown(staged=True)
+            entered = True
+            # Keep the observation window, never retry Enter. A second key
+            # could now select a tool approval or submit somebody else's draft.
+            probe = msg.strip()[:60]
+            previous_clear = False
+            for delay in (0.4, 0.8, 1.2, 1.6, 2.0):
+                time.sleep(delay)
+                # A wrapped draft or menu can begin well above the last
+                # eight rows. Use the viewport, never saved scrollback.
+                frame = self._capture(seat, None)
+                if not frame:
+                    return submission_unknown(entered=True)
+                clear = (self._screen_text(frame) != baseline
+                         and self._looks_clear(frame, probe, shell=shell))
+                if clear and not shell:
+                    output = self._agent_output(frame)
+                    # A shorter viewport or a vanished draft can leave
+                    # just a fragment of the text already on screen.
+                    clear = bool(output) and output not in before_output
+                if clear and previous_clear:
+                    return {"ok": True, "sent": True, "enter_acknowledged": True,
+                            "screen_changed": True, "delivery_verified": False}
+                previous_clear = clear
+        except (SeatError, UnicodeError):
+            pass
+        return submission_unknown(staged=True, entered=entered)
 
     # -- spawn / read / wait / respond / interrupt -----------------------------
     def spawn(self, cmd, cwd=None, window_name=None):

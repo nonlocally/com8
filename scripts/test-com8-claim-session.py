@@ -132,10 +132,12 @@ class Keyboard:
         return True
     def state(self, seat):
         return "idle"
-    def send(self, seat, text):
+    def send(self, seat, text, *, relay_guard):
+        assert relay_guard()
         with open(typed, "a") as f:
             f.write(json.dumps(text) + "\\n")
-        return {"ok": True}
+        return {"ok": True, "sent": True, "enter_acknowledged": True,
+                "screen_changed": True, "delivery_verified": False}
     def _field(self, seat, fmt):
         return ""
     def measure(self, seat):
