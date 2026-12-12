@@ -561,6 +561,89 @@ class Profiles(unittest.TestCase):
         self.assertIn("sleep 30", left[0][1])
 
     @unittest.skipUnless(shutil.which("tmux"), "tmux unavailable")
+    def test_background_key_preserves_an_active_pane(self):
+        # Exercise the installed key through a real attached terminal on a private server.
+        import fcntl
+        import pty
+        import struct
+        import termios
+
+        self.install(["terminal"])
+        root = Path(self.temp.name)
+        cfg = str(self.profile.config / "tmux.conf")
+        tm = [shutil.which("tmux"), "-N", "-S", str(root / "test.sock")]
+        env = dict(self.env, HISTFILE=os.devnull, TERM="xterm-256color", SHELL="/bin/sh")
+        server = subprocess.Popen([tm[0], "-D", "-S", tm[-1], "-f", "/dev/null"], env=env,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        client = None
+        master, slave = pty.openpty()
+
+        def command(*args):
+            return self.run_tool(*tm, *args, env=env).stdout.strip()
+
+        def wait(predicate):
+            deadline = time.monotonic() + 8
+            while not predicate():
+                if time.monotonic() > deadline:
+                    self.fail("timeout waiting for private tmux state")
+                time.sleep(.05)
+
+        def panes():
+            rows = command("list-panes", "-s", "-t", "task", "-F",
+                           "#{pane_id} #{pane_pid} #{window_id}").splitlines()
+            return {pane: (pid, window) for pane, pid, window in (row.split() for row in rows)}
+
+        def active():
+            return command("display-message", "-p", "-t", "task:", "#{pane_id}")
+
+        def background():
+            os.write(master, b"\x02b")
+            wait(lambda: active() != worker)
+
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            wait(lambda: self.run_tool(*tm, "show-options", "-g", env=env, check=False).returncode == 0)
+            command("new-session", "-d", "-s", "task", "-x", "80", "-y", "24", "-c", str(self.home),
+                    "/bin/sh", "-c", 'read -r reply; echo "$reply" > received; exec sleep 30')
+            command("source-file", cfg)
+            bindings = command("list-keys", "-T", "prefix")
+            self.assertRegex(bindings, r"prefix +x +kill-pane")
+            self.assertRegex(bindings, r"prefix +b +if-shell")
+            worker = active()
+            process, window = panes()[worker]
+            client = subprocess.Popen(tm + ["attach-session", "-t", "task"], env=env,
+                                      stdin=slave, stdout=slave, stderr=slave)
+            wait(lambda: bool(command("list-clients")))
+            background()  # Only pane, only window. A new shell opens alongside it.
+            shell = active()
+            self.assertEqual(command("display-message", "-p", "-t", shell, "#{pane_current_path}"),
+                             str(self.home.resolve()))
+            self.assertEqual(panes()[worker], (process, window))
+            command("select-window", "-t", window)
+            background()  # One pane, another window. No new shell is needed.
+            self.assertEqual((active(), len(panes())), (shell, 2))
+            command("select-window", "-t", window)
+            neighbor = command("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", worker, "sleep 30")
+            background()  # Split window. Move the original pane, stay with its neighbor.
+            self.assertEqual(active(), neighbor)
+            after = panes()
+            self.assertEqual((len(after), after[worker][0], after[neighbor][1]), (3, process, window))
+            self.assertNotEqual(after[worker][1], window)
+            command("send-keys", "-t", worker, "still-running", "Enter")
+            wait(lambda: (self.home / "received").is_file() and (self.home / "received").stat().st_size > 0)
+            self.assertEqual((self.home / "received").read_text(), "still-running\n")
+        finally:
+            if client and client.poll() is None:
+                client.terminate()
+                client.wait(timeout=5)
+            os.close(master)
+            os.close(slave)
+            if server.poll() is None:
+                self.run_tool(*tm, "kill-server", env=env, check=False)
+                server.wait(timeout=10)
+            self.assertEqual(join_fixture_processes(self.temp.name, [], timeout=5), [])
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux unavailable")
     def test_isolated_tmux_profile_navigation_and_snapshots(self):
         self.install(["terminal", "mesh", "snapshots"])
         # Never uses the user's default server. Environment and socket are private.
