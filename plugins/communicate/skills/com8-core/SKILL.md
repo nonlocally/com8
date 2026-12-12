@@ -176,10 +176,12 @@ com8 reply EXACT_RETURN_TOKEN --from reviewer -- "Here is my answer"
 
 Use a claimed sender so replies have a durable destination. Preserve the exact
 return token. Strict asks require a nonempty reply, matching declared sender
-and the original return route. Names are self-reported. Check `strict`,
-`reply_mode` and `via` in the result. Plain mail can resolve an ordinary ask
-as `natural` without a token. A timeout ends the wait. Check the inbox for
-late replies.
+and the original return route. Names are self-reported. For an assignment,
+check that `strict` and `correlated` are both true. Verify the returned
+`target`, `from` and `via`. An ordinary ask accepts plain mail as `natural`
+and can accept a token from an unexpected sender. Both are uncorrelated.
+The outgoing `corr` alone cannot establish a match. A timeout ends the wait.
+Check the inbox for late replies.
 
 A plain `wait` returns only mail that arrives after it starts. An agent with no
 socket push, which waits, answers and waits again, uses

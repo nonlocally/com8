@@ -1558,12 +1558,12 @@ class Com8:
         return slot
 
     @staticmethod
-    def _finish_ask(slot, text, frm, mode, via):
+    def _finish_ask(slot, text, frm, mode, via, *, correlated=False):
         # Caller holds pending_mu through the check and publication. Neither
         # a concurrent reply nor a timeout can replace the first answer.
         if not slot or slot["ev"].is_set() or time.monotonic() >= slot["deadline"]:
             return False
-        slot.update(reply=text, reply_mode=mode, via=via)
+        slot.update(reply=text, reply_mode=mode, via=via, correlated=correlated)
         slot["from"] = frm
         slot["ev"].set()
         return True
@@ -1573,20 +1573,19 @@ class Com8:
             return False
         with self.pending_mu:
             slot = self.pending.get(corr)
-            if slot and slot["explicit"]:
-                # The sender is declared, not authenticated. Compare it before
-                # rendering a fleet suffix or substituting "unknown". A link
-                # carries the return address as (arrival line, to, corr) since
-                # the recipient's token can use its own fleet petname.
-                if ("expected_via" not in slot or via != slot["expected_via"]
-                        or frm != slot["target"] or not isinstance(text, str) or not text.strip()):
-                    return False
-                if via is None:
-                    if token != self._ask_token(slot["asker"], corr):
-                        return False
-                elif to != slot["asker"] or frm == "unknown":
-                    return False
-            return self._finish_ask(slot, text, display_from or frm or "unknown", "explicit", via)
+            if not slot:
+                return False
+            # A fleet rewrites the token's device. Its return address is
+            # the arrival link, destination and correlation ID. Compare the
+            # declared name before rendering any suffix or placeholder.
+            address_ok = (token == self._ask_token(slot["asker"], corr) if via is None
+                          else to == slot["asker"] and frm != "unknown")
+            matched = (address_ok and "expected_via" in slot and via == slot["expected_via"]
+                       and frm == slot["target"] and isinstance(text, str) and bool(text.strip()))
+            if slot["explicit"] and not matched:
+                return False
+            return self._finish_ask(slot, text, display_from or frm or "unknown", "explicit", via,
+                                    correlated=matched)
 
     def _resolve_ask_natural(self, asker, text, frm, via=None):
         """A plain message arrived at `asker`; if an ask is pending for it,
@@ -1623,8 +1622,7 @@ class Com8:
         t0 = time.monotonic()
         slot = self._register_ask(corr, asker, to.split("@", 1)[0], t0 + timeout, explicit=strict)
         try:
-            r = self._do_send(to, wrapped, asker, consult_route=consult_route,
-                              strict_slot=slot if strict else None, is_question=True)
+            r = self._do_send(to, wrapped, asker, consult_route=consult_route, ask_slot=slot)
             if not r.get("ok"):
                 return {"ok": False, "err": "send failed: %s" % r.get("err"), "corr": corr}
             slot["ev"].wait(max(0, slot["deadline"] - time.monotonic()))
@@ -1636,6 +1634,7 @@ class Com8:
             return {"ok": False, "err": "timeout", "corr": corr,
                     "waited": round(time.monotonic() - t0, 2)}
         return {"ok": True, "reply": slot["reply"], "from": slot["from"],
+                "target": to, "correlated": slot["correlated"],
                 "strict": strict, "reply_mode": slot["reply_mode"], "via": slot["via"],
                 "corr": corr, "latency": round(time.monotonic() - t0, 2)}
 
@@ -2781,7 +2780,7 @@ class Com8:
         self.log("notify:", reason)
         return {"ok": True}
 
-    def _do_send(self, to, text, from_name, msg_id=None, consult_route=None, strict_slot=None, is_question=False):
+    def _do_send(self, to, text, from_name, msg_id=None, consult_route=None, ask_slot=None):
         # A `from` is a RETURN ADDRESS: the recipient is shown a name and
         # will reply to that NAME. send used to validate `to` and ignore
         # `from` entirely, so it would happily accept an address send itself
@@ -2824,9 +2823,11 @@ class Com8:
         if not self._NAME_RE.match(name or ""):
             return {"ok": False,
                     "err": "invalid name %r (want [a-z0-9][a-z0-9._-]{0,63})" % name}
-        if dev is not None and not self._DEV_RE.match(dev) and not (strict_slot is not None and dev == self.device):
+        strict = ask_slot is not None and ask_slot["explicit"]
+        if dev is not None and not self._DEV_RE.match(dev) and not (strict and dev == self.device):
             return {"ok": False, "err": "invalid device %r" % dev}
-        if dev == self.device:
+        explicit_local = dev is not None and dev == self.device
+        if explicit_local:
             dev = None
         with self.mu:
             ent = self.identities.get(name)
@@ -2838,13 +2839,15 @@ class Com8:
                     or not self._adopted_session(adoption, self._scan_sidecars().get(name, []))):
                 return {"ok": False, "err": "consultant changed; question not sent"}
         if dev is None and kind == "proxy":
+            if explicit_local and strict:
+                return {"ok": False, "err": "explicit local target is a remote proxy"}
             dev = home  # a known remote peer is addressable by bare name
         if dev:
             with self.mu:
                 link_ent = self.links.get(dev)
             if link_ent is None:
                 return {"ok": False, "err": "device not linked: %s" % dev}
-        if strict_slot is not None:
+        if strict:
             # Older peers use "unknown" for an omitted --from. No remote
             # reply can distinguish that placeholder from a declared name.
             if dev and name == "unknown":
@@ -2855,10 +2858,12 @@ class Com8:
             address = self.device if direct_link else self.device.lower()
             if not self.device.isascii() or not self._DEV_RE.match(address):
                 return {"ok": False, "err": "local device name cannot form a strict reply address"}
-            # Bind the actual dispatch path before either queue can expose
-            # the token. A proxy may change home while its answer is pending.
+        # Bind the actual dispatch path before either queue can expose the
+        # token. Ordinary asks retain the historical proxy fallback, but a
+        # remote answer cannot verify a request addressed to this device.
+        if ask_slot is not None and not (explicit_local and dev):
             with self.pending_mu:
-                strict_slot["expected_via"] = dev
+                ask_slot["expected_via"] = dev
         if dev:
             if (link_ent.get("kind") == "fleet"
                     and self._NAME_RE.match(from_name or "")
@@ -2871,6 +2876,8 @@ class Com8:
                 self._auto_grant(dev, from_name)
             env = {"v": 1, "kind": "m", "to": name, "from": from_name,
                    "msg_id": mid, "text": text, "ts": time.time()}
+            if ask_slot is not None:
+                env["is_question"] = True
             self._queue_out(dev, env)
             return {"ok": True, "routed": "link:%s" % dev,
                     "from_unclaimed": unclaimed}
@@ -2885,7 +2892,7 @@ class Com8:
                 return {"ok": True, "routed": "dup",
                         "from_unclaimed": unclaimed}
             # A local question is never an answer to the recipient's own ask.
-            if not is_question and not consult_route:
+            if ask_slot is None and not consult_route:
                 self._resolve_ask_natural(name, text, from_name)
             try:
                 self._deliver_pending(name)
@@ -4346,7 +4353,8 @@ class Com8:
         entry = {"ts": time.time(), "msg_id": mid, "from": "",
                  "from_name": proxy_name, "via": device, "text": text}
         self._store(to, entry)
-        self._resolve_ask_natural(to, text, frm, via=device)
+        if env.get("is_question") is not True:
+            self._resolve_ask_natural(to, text, proxy_name, via=device)
         self._remember_dev_msg(device, mid)
         # Ack now (the message is durable); wake asynchronously — a slow local
         # session must not push the sender into ack-timeout retry churn.
@@ -7783,7 +7791,8 @@ def cli_call(argv):
         elif r.get("ok"):
             # The reply is the answerer's text: escaped, and set apart from
             # COM8's own lines so none of it can pass for one.
-            print("reply from %s:" % _shown(r.get("from") or rest[0]))
+            label = "uncorrelated reply" if r.get("correlated") is False else "reply"
+            print("%s from %s:" % (label, _shown(r.get("from") or rest[0])))
             print(_framed(r.get("reply", "")))
         else:
             sys.stderr.write(_err_text(r, "failed") + "\n")

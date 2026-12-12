@@ -109,6 +109,7 @@ with open(sys.argv[1]) as f:
     receipt = json.load(f)
 assert receipt["ok"] is True and receipt["strict"] is True
 assert receipt["reply_mode"] == "explicit" and receipt["reply"] == "remote answer"
+assert receipt["correlated"] is True and receipt["target"] == "remote-x@beta"
 assert receipt["from"] == "remote-x" and receipt["via"] == "beta"
 assert sys.argv[2] == "tester@alpha~" + receipt["corr"]
 PY

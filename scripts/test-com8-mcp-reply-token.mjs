@@ -87,6 +87,13 @@ try {
   }
   const tools = (await rpc("tools/list", {})).result.tools;
   assert.equal(tools.find((t) => t.name === "com8_ask").inputSchema.properties.strict.type, "boolean");
+  const before = (await tool("com8_inbox", { name: "alice" })).text;
+  for (const target of ["--timeout", "--from", "--", "bob@east@west"]) {
+    const rejected = await tool("com8_ask", { target, from: "alice", message: "no reroute", strict: true, timeout: 1 });
+    assert(rejected.refused, rejected.text);
+    assert.match(rejected.text, /target/);
+  }
+  assert.equal((await tool("com8_inbox", { name: "alice" })).text, before);
   const seed = await tool("com8_send", { target: "bob", from: "alice", message: "earlier mail" });
   assert(!seed.refused, seed.text);
   const strict = tool("com8_ask", { target: "bob", from: "alice", message: "--strict", strict: true, timeout: 15 });
@@ -103,6 +110,8 @@ try {
     assert(!result.refused, result.text);
   };
   await send("com8_send", { target: "alice", from: "bob", message: "unrelated plain mail" });
+  await send("com8_reply", { token: request.split("~")[1], from: "bob", message: "bare ID" });
+  await send("com8_reply", { token: request.replace("alice@", "bob@"), from: "bob", message: "wrong asker" });
   await send("com8_reply", { token: request, from: "alice", message: "wrong sender" });
   await send("com8_reply", { token: request, from: "bob", message: "matched" });
   const outcome = await strict;
@@ -112,9 +121,31 @@ try {
   assert.equal(verified.from, "bob");
   assert.equal(verified.reply_mode, "explicit");
   assert.equal(verified.strict, true);
+  assert.equal(verified.correlated, true);
+  assert.equal(verified.target, "bob");
   assert.equal(verified.via, null);
   assert(request.endsWith("~" + verified.corr));
   console.log("PASS: strict MCP ask ignores plain mail and the wrong declared sender");
+  for (const options of [{}, { strict: false }]) {
+    const marker = "ordinary-" + String(options.strict);
+    const waiting = tool("com8_ask", { target: "bob", from: "alice", message: marker, timeout: 15, ...options });
+    let arrived = false;
+    for (let i = 0; i < 50 && !arrived; i++) {
+      arrived = (await tool("com8_inbox", { name: "bob" })).text.includes(marker);
+      if (!arrived) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert(arrived, marker);
+    await send("com8_send", { target: "alice", from: "bob", message: "plain update" });
+    const result = await waiting;
+    assert(!result.refused, result.text);
+    const ordinary = JSON.parse(result.text);
+    assert.equal(ordinary.reply, "plain update");
+    assert.equal(ordinary.strict, false);
+    assert.equal(ordinary.correlated, false);
+    assert.equal(ordinary.reply_mode, "natural");
+    assert.equal(ordinary.target, "bob");
+  }
+  console.log("PASS: default and explicit false retain ordinary replies and mark them uncorrelated");
   assert(tools.find((t) => t.name === "com8_reply").inputSchema.properties.token.pattern, "com8_reply publishes its token rule");
   assert.equal(tools.find((t) => t.name === "codex_queue").inputSchema.properties.session.pattern, "^[A-Za-z0-9._-]+$",
     "codex_queue publishes its session rule");

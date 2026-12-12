@@ -98,6 +98,8 @@ class StrictAsk(unittest.TestCase):
         result = self.ask("bob@home")
         self.assertEqual((result["reply"], result["from"], result["reply_mode"]), ("first", "bob", "explicit"))
         self.assertTrue(result["strict"])
+        self.assertIs(result["correlated"], True)
+        self.assertEqual(result["target"], "bob@home")
         self.assertIsNone(result["via"])
         self.assertEqual(app.mail["alice"][-1]["text"], "second")
 
@@ -121,6 +123,7 @@ class StrictAsk(unittest.TestCase):
         for i, key in enumerate(("first", "second", "legacy")):
             self.assertEqual(answers[key]["corr"], tokens[i].split("~")[1])
             self.assertIs(answers[key]["strict"], i < 2)
+            self.assertIs(answers[key]["correlated"], i < 2)
             self.assertEqual(answers[key]["reply"], key if i < 2 else "natural")
             self.assertEqual(answers[key]["reply_mode"], "explicit" if i < 2 else "natural")
 
@@ -129,6 +132,32 @@ class StrictAsk(unittest.TestCase):
         result = self.ask(strict=False)
         self.assertEqual((result["reply"], result["reply_mode"], result["strict"]),
                          ("old client", "explicit", False))
+        self.assertIs(result["correlated"], False)
+
+    def test_ordinary_asks_report_matching_and_unmatched_declared_senders(self):
+        self.on_question(lambda full: self.app._do_reply(full, "explicit answer", sender))
+        for sender in ("eve", "bob"):
+            result = self.ask(strict=False)
+            self.assertIs(result["strict"], False)
+            self.assertIs(result["correlated"], sender == "bob")
+            self.assertEqual((result["reply_mode"], result["from"]), ("explicit", sender))
+
+    def test_self_qualified_strict_target_never_follows_a_proxy(self):
+        app = self.app
+        app.identities["bob"] = {"kind": "proxy", "home": "east"}
+        for device in ("home", "Home"):
+            app.device = device
+            self.assertIn("send failed", self.ask("bob@" + device)["err"])
+        app._queue_out.assert_not_called()
+        self.assertFalse(app.mail)
+
+    def test_ordinary_proxy_fallback_does_not_certify_an_explicit_local_address(self):
+        app = self.app
+        app.identities["bob"] = {"kind": "proxy", "home": "east"}
+        app._queue_out = lambda dev, env: reply(app, dev, token(env).split("~")[1], "proxy answer")
+        result = self.ask("bob@home", strict=False)
+        self.assertEqual((result["reply"], result["via"]), ("proxy answer", "east"))
+        self.assertIs(result["correlated"], False)
 
     def test_actual_arrival_link_and_asker_match_dispatch_including_bare_proxy(self):
         app = self.app
@@ -151,6 +180,8 @@ class StrictAsk(unittest.TestCase):
                 app.identities["bob"] = {"kind": "proxy", "home": "east"}
             result = self.ask(target)
             self.assertEqual((result["reply"], result["from"], result["via"]), ("right", "bob", "east"))
+            self.assertIs(result["correlated"], True)
+            self.assertEqual(result["target"], target)
 
     def test_plain_link_mail_is_retained_and_only_resolves_legacy_asks(self):
         app = self.app
@@ -169,6 +200,32 @@ class StrictAsk(unittest.TestCase):
         legacy = self.ask("bob@east", strict=False)
         self.assertEqual((legacy["reply"], legacy["via"], legacy["reply_mode"]),
                          ("ordinary mail", "east", "natural"))
+
+    def test_incoming_link_question_cannot_answer_an_ordinary_ask(self):
+        home, peer = self.app, fixture("east")
+        peer.links["home"] = {}
+
+        def incoming(device, env):
+            self.assertEqual(device, "home")
+            self.assertTrue(receive(home, "east", env)["ok"])
+            self.assertTrue(home._do_reply(token(env), "peer answer", "alice")["ok"])
+
+        def answer(_):
+            other = peer.op({"op": op, "to": "alice@home", "from": "bob",
+                             "text": "separate question", "timeout": .05})
+            self.assertEqual(other["reply"], "peer answer")
+            self.assertTrue(home._do_send("alice", "local answer", "bob")["ok"])
+
+        home._queue_out = lambda device, env: receive(peer, "home", env)
+        peer._queue_out = Mock(side_effect=incoming)
+        self.on_question(answer)
+        for op in ("ask", "ask-strict"):
+            with self.subTest(op=op):
+                result = self.ask(strict=False)
+                self.assertTrue(home.mail["alice"][-2]["text"].startswith("separate question"))
+                self.assertEqual((result["reply"], result["reply_mode"], result["via"]),
+                                 ("local answer", "natural", None))
+                self.assertIs(peer._queue_out.call_args.args[1].get("is_question"), True)
 
     def test_fleet_token_rewrite_and_qualified_attribution(self):
         home, peer = self.app, fixture("far")
@@ -192,6 +249,18 @@ class StrictAsk(unittest.TestCase):
             result = self.ask("bob@lab")
             self.assertEqual((result["reply"], result["from"], result["via"]), ("fleet answer", "bob@lab", "lab"))
             self.assertEqual(home.mail["alice"][-1]["corr"], result["corr"])
+
+        def plain_answer(device, env):
+            self.assertEqual(device, "lab")
+            self.assertTrue(receive(peer, "origin", env)["ok"])
+            self.assertTrue(peer._do_send("alice@origin", "plain answer", "bob")["ok"])
+
+        home._queue_out = plain_answer
+        natural = self.ask("bob@lab", strict=False)
+        self.assertEqual((natural["reply"], natural["reply_mode"], natural["via"]),
+                         ("plain answer", "natural", "lab"))
+        self.assertEqual(natural["from"], result["from"])
+        self.assertEqual(natural["from"], home.mail["alice"][-1]["from_name"])
 
     def test_mixed_case_local_device_keeps_its_exact_return_token(self):
         app = self.app

@@ -140,12 +140,20 @@ with the full return token and its expected name. For a linked device, the
 arrival link, destination and correlation ID must match the original request.
 The remote name `unknown` is reserved because older peers use it for missing
 senders. Sender names are self-reported. These checks do not authenticate
-the author. Pinned Claude consultations use the same strict matching.
+the author. Claude and Codex consultations use the same strict matching.
+A bare name can resolve to a known proxy. For a strict ask addressed to
+`name@this-device`, a proxy to a different device is refused before sending.
 
 Ordinary asks still accept plain mail as a best-effort answer to the oldest
-ordinary request. A successful JSON result includes `strict`, `reply_mode`
-(`explicit` or `natural`) and `via` (the incoming link, or `null` locally).
-An explicit reply to an ordinary ask can still come from another sender.
+ordinary request. Linked peers that both support question markers keep an
+incoming question out of that fallback. An older peer may send it as plain
+mail. A successful JSON result includes the original `target`, declared
+`from`, `via` (the incoming link, or `null` locally), `strict`, `reply_mode`
+(`explicit` or `natural`) and `correlated`. Plain mail and explicit replies
+that fail the full match have `correlated: false`. The outgoing `corr`
+identifies the question even in that case. For a required match, check
+that `strict` and `correlated` are both true and confirm the target.
+Treat results from older daemons without those fields as unverified.
 Use a positive, finite timeout in seconds. The reply deadline includes time
 spent on delivery. Late replies remain in the inbox.
 
