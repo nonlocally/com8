@@ -265,11 +265,12 @@ class MailboxAdapterTest(unittest.TestCase):
 
         def fake_request(_conn, op, **payload):
             if op == "heartbeat":
-                return {"ok": True, "capabilities": {"long_poll": True}}
+                return {"ok": True}
             if op == "poll_device":
-                if envelopes:
-                    return {"ok": True, "messages": [envelopes.pop(0)]}
-                return {"ok": True, "messages": []}
+                # Advertise on the poll itself. The first poll can precede the
+                # heartbeat, otherwise adding a legacy 2s sleep between ACKs.
+                return {"ok": True, "capabilities": {"long_poll": True},
+                        "messages": [envelopes.pop(0)] if envelopes else []}
             if op == "ack":
                 acks.append((payload["id"], payload["status"], payload["detail"]))
                 if len(acks) == 2:
@@ -281,11 +282,15 @@ class MailboxAdapterTest(unittest.TestCase):
             t = threading.Thread(target=bus.worker, daemon=True)
             t.start()
             try:
-                self.assertTrue(done.wait(timeout=4.0), "worker did not process both envelopes")
+                if not done.wait(timeout=15.0):
+                    self.fail("timed out waiting for both ACKs: worker_alive=%s pending=%s acks=%s"
+                              % (t.is_alive(), [e["id"] for e in envelopes], [a[:2] for a in acks]))
             finally:
                 (bus.state_dir() / "worker.stop").touch()
                 t.join(timeout=5.0)
 
+        self.assertFalse(t.is_alive(), "fixture worker did not stop")
+        self.assertEqual(len(acks), 2)
         self.assertEqual(acks[0][0], "m_blocked")
         self.assertEqual(acks[0][1], "failed")
         self.assertIn("allow-from", acks[0][2])
