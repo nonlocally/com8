@@ -846,6 +846,14 @@ class Com8:
                         "supervision": e.get("supervision"),
                         "session": e.get("session")}
                     for n, e in self.identities.items()}
+            # Persist an in-flight keyboard attempt as an ordinary disabled
+            # binding, even when another identity triggered this snapshot.
+            # Keep the live binding intact for the driver's ownership checks.
+            epochs = getattr(self, "_relay_epochs", {})
+            for name, record in data.items():
+                if epochs.get(name, 0) % 2:
+                    record["seat_relay"] = False
+                    record.pop("relay_pane", None)
             # A name that became live supersedes its parked copy; round-trip the rest.
             for n in [n for n in self._parked_idents if n in data]:
                 self._parked_idents.pop(n, None)
@@ -1015,11 +1023,18 @@ class Com8:
                 except OSError:
                     pass
 
-    def _read_cursor(self, name):
+    def _read_cursor(self, name, *, strict=False):
         try:
             with open(self.cursor_path(name)) as f:
-                return int(f.read().strip() or 0)
+                text = f.read().strip()
+            if strict and not (text.isascii() and text.isdecimal()):
+                raise ValueError("invalid mailbox cursor")
+            return int(text or 0)
+        except FileNotFoundError:
+            return 0  # a mailbox may legitimately have no first cursor
         except (OSError, ValueError):
+            if strict:
+                raise
             return 0
 
     def _write_cursor(self, name, v):
@@ -1487,7 +1502,13 @@ class Com8:
                 return
             with self.mail_mu:
                 lines = self._inbox_lines(name)
-                cur = self._read_cursor(name)
+                try:
+                    # Never reinterpret a transient read error as permission
+                    # to type the mailbox again from the beginning.
+                    cur = self._read_cursor(name, strict=ent.get("seat_relay") is True)
+                except (OSError, ValueError):
+                    self.log("cannot read relay cursor for", name, "- holding mail")
+                    return
                 notice = self._notice_ahead(name, cur)
             if cur >= len(lines):
                 return
@@ -2632,6 +2653,7 @@ class Com8:
                 "state": route.get("state"), "provenance": route.get("provenance"),
                 "undelivered": (e.get("inbox") or {}).get("undelivered", 0),
                 "seat": e.get("seat"),
+                **({"seat_relay": e["seat_relay"]} if "seat_relay" in e else {}),
                 "surface": e.get("surface"),
                 "card": cards.get(n),
             })
@@ -4508,7 +4530,18 @@ class Com8:
                 break
             if not still_bound(reserve=True):
                 return
+            outcome = None
             try:
+                # A daemon can exit between the literal, Enter and the
+                # cursor write. Make restart safe before sending any input.
+                try:
+                    self._persist_identities()
+                except OSError:
+                    self.log("cannot save relay pause for", name, "- no input sent")
+                    return
+                if not still_bound(during_send=True):
+                    return
+                outcome = "unknown"
                 try:
                     res = drv.send(seat, message, relay_guard=relay_guard)
                     # A legacy "sent" receipt is not evidence of a transition.
@@ -4519,33 +4552,40 @@ class Com8:
                         self._count_delivered(name, i + 1, notice)
                         notice = None
                         typed += 1
-                        continue
-                    if (isinstance(res, dict) and res.get("ok") is False
-                            and not res.get("sent") and res.get("submission") != "unknown"):
+                        outcome = "counted"
+                    elif (isinstance(res, dict) and res.get("ok") is False
+                          and not res.get("sent") and res.get("submission") != "unknown"):
                         self.log("seat refused input for", name, "- holding")
-                        break
+                        outcome = "refused"
                 except com8_seat.SeatError as e:
                     # The driver reports post-staging uncertainty in-band.
                     self.log("seat refused input for", name, "- holding:", e)
-                    break
+                    outcome = "refused"
                 except Exception as e:
                     self.log("keyboard send or cursor update failed for", name, type(e).__name__)
-                # Keep unread mail. A non-relay bind may have replaced this
-                # binding during the write. Never change that replacement.
+            finally:
+                # A non-relay bind may have replaced this binding. Never
+                # change the replacement, including on interruption.
                 with self.mu:
-                    if (self.identities.get(name) is not ent or ent.get("seat") != seat
-                            or ent.get("relay_pane") is not guard or ent.get("seat_relay") is not True):
-                        return
-                    ent.update(seat_relay=False, relay_pane=None)
-                try:
-                    self._persist_identities()
-                except OSError:
-                    self.log("could not save relay pause for", name, "- verify before daemon restart")
+                    current = (self.identities.get(name) is ent and ent.get("seat") == seat
+                               and ent.get("relay_pane") is guard and ent.get("seat_relay") is True)
+                    if current and outcome == "unknown":
+                        ent.update(seat_relay=False, relay_pane=None)
+                    epochs[name] += 1
+            if not current:
+                return
+            if outcome == "unknown":
                 self.log("seat submission unknown for", name, "- relay off, check unread mail before rebinding")
                 return
-            finally:
-                with self.mu:
-                    epochs[name] += 1
+            # Only a saved cursor or a refusal before typing permits
+            # restoring the opt-in. A failed restore can leave restart paused.
+            try:
+                self._persist_identities()
+            except OSError:
+                self.log("cannot save restored relay for", name, "- check binding after restart")
+                return
+            if outcome == "refused":
+                break
         if typed:
             self.log("typed", typed, "message(s) into seat", seat, "for", name)
 
@@ -4757,6 +4797,7 @@ class Com8:
             items = [(n, e["sock"], e["claimed_at"], e.get("kind", "local"),
                       e.get("home"), e.get("seat"), e.get("boxed", False))
                      for n, e in self.identities.items()]
+            relays = {n: e.get("seat_relay") is True for n, e in self.identities.items() if e.get("seat")}
         # Every socket this status has to measure, asked about side by side: a
         # live one costs a probe its whole wait, and one after another that
         # was a third of a second for each identity. What is measured is what
@@ -4849,6 +4890,7 @@ class Com8:
                                       if sess else None)},
                 "inbox": {"count": count, "undelivered": max(0, count - cur)},
                 "seat": seat,
+                **({"seat_relay": relays[n]} if seat else {}),
                 "surface": self._measure_surface(seat),
                 # The session that claimed this name for itself, if any: live,
                 # elsewhere (it shows another conversation) or away (its record

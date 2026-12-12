@@ -486,10 +486,25 @@ The daemon refuses `seat bind %ID NAME --relay` if the opt-in overlaps a
 keyboard send for that name, even when the requested pane is different.
 Binding without `--relay` remains possible. It cannot recall keys already sent.
 
-An uncertain keyboard send or failed cursor update pauses that relay and
-leaves mail unread. Compare `com8 inbox NAME` with the actual task result.
+Before typing each message the daemon saves the binding with keyboard relay
+off. If that write fails, it sends no keys. An unreadable or malformed
+existing cursor also holds automatic relay mail. The live daemon can retry
+these checks after storage recovers.
+
+The daemon saves the opt-in again only after recording the cursor or
+confirming that the driver refused input before typing. An uncertain send
+or failed cursor write leaves the relay off. If the daemon exits between
+the two saves, a restart retains the seat with keyboard relay off. A row
+without a saved cursor advance stays unread even if the client accepted it.
+If the last opt-in save fails, the running daemon can still serve later
+rows. Check the restored setting after restart.
+
+Check `seat_relay` and `undelivered` on the bound local entry in
+`com8 agents --json` or `com8_agents`. The relay flag shows the live
+setting. Older daemons may omit it. Compare `com8 inbox NAME` with the
+actual task result before enabling the relay again.
 The recipient can use `com8 wait NAME --unread` to collect and acknowledge
 the unread batch. A later explicit opt-in can type any mail still unread,
-including the same task. Reconcile it first. A crash or failed save can
-also leave older state on disk. Verify the binding and cursor before restarting
-after a storage error.
+including the same task. This recovery covers daemon interruption with intact
+local files. A missing cursor is treated as a new mailbox. Losing or rolling
+back local state can still cause repeats.
