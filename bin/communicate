@@ -17,6 +17,8 @@
 #   communicate codex  result --request-id ID     recover a local read-only run
 #   communicate agy    run --request-id ID --dir ABS [--resume PRIOR_ID] [--model ID] --stdin
 #   communicate agy    result --request-id ID    recover a local Antigravity turn
+#   communicate {codex|agy} owner --request-id ID    inspect local session ownership
+#   communicate {codex|agy} handoff --request-id ID  transfer once to a terminal without launching it
 #   communicate codex  peer  <device> [name]     present a remote Codex as a native Claude peer
 #   communicate codex  unpeer <device|all>
 #   communicate codex  forget <device|all>

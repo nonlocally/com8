@@ -91,6 +91,22 @@ class OwnershipChecks:
         self.check_owner("seed", "terminal", "seed")
         self.assertEqual(len(self.fixture.calls()), 1)
 
+    def test_redirected_workspace_does_not_transfer(self):
+        original = self.fixture.work
+        archived = original.with_name("original")
+        other = original.with_name("different")
+        other.mkdir()
+        original.rename(archived)
+        original.symlink_to(other, target_is_directory=True)
+        try:
+            self.ownership("handoff", "seed", refused=True)
+            self.check_owner("seed", "native", "seed")
+        finally:
+            original.unlink()
+            archived.rename(original)
+        self.assertEqual(self.ownership("handoff", "seed")["owner"], "terminal")
+        self.assertEqual(len(self.fixture.calls()), 1)
+
     def synthetic_resume(self):
         source = Path(__file__).resolve().parents[1] / "lib"
         impl = runpy.run_path(str(source / (self.provider + "_run.py")))
@@ -99,6 +115,56 @@ class OwnershipChecks:
         args = SimpleNamespace(request_id="abandoned", resume="seed", dir=str(self.fixture.work),
                                timeout=30, model=None, effort=None)
         return runner["run"], adapter, args
+
+    def test_failed_preflight_keeps_original_head_without_launching(self):
+        run, adapter, args = self.synthetic_resume()
+        head = self.fixture.records / ("thread." + self.seed[self.session_key] + ".head")
+        before = head.read_bytes()
+        with patch.dict(os.environ, self.fixture.env, clear=True), \
+                patch.object(adapter, "checkpoint", side_effect=OSError("metadata unavailable")), \
+                patch.object(adapter, "invoke") as invoke:
+            failed = run(self.fixture.records, args, b"continue", adapter)
+            self.assertEqual(failed["status"], "failed")
+            with self.assertRaises(run.__globals__["RunError"]):
+                run.__globals__["ownership"](self.fixture.records, "seed", adapter, True)
+            invoke.assert_not_called()
+        self.assertEqual(head.read_bytes(), before)
+        self.assertEqual(self.request("valid", "next", "--resume", "seed")["status"], "completed")
+        self.assertEqual(len(self.fixture.calls()), 2)
+
+    def check_missing_checkpoint(self, *, resume, fault):
+        run, adapter, args = self.synthetic_resume()
+        if not resume:
+            args.resume = None
+            # Run the fresh request against an independent local state.
+            self.fixture.records = self.fixture.root / "fresh" / (self.provider + "-runs")
+            self.fixture.records.mkdir(parents=True, mode=0o700)
+            self.fixture.env["COMM_STATE"] = str(self.fixture.records.parent)
+        with patch.dict(os.environ, self.fixture.env, clear=True):
+            stages = [adapter.checkpoint(self.seed[self.session_key])] if resume else []
+            stages.append(fault)
+            with patch.object(adapter, "checkpoint", side_effect=stages) as probe:
+                saved = run(self.fixture.records, args, b"continue", adapter)
+            self.assertEqual(probe.call_count, len(stages))
+            self.assertEqual(run(self.fixture.records, args, b"continue", adapter), saved)
+        self.assertTrue(saved["ok"])
+        self.assertEqual(saved["status"], "completed")
+        self.assertEqual(self.request("abandoned")["reply"], saved["reply"])
+        for key in (("seed", "abandoned") if resume else ("abandoned",)):
+            receipt = self.check_owner(key, "uncertain", "abandoned")
+            self.assertNotIn("pending_request_id", receipt)
+            self.ownership("handoff", key, refused=True)
+            self.request("again-" + key, "retry", "--resume", key, rc=1)
+        self.assertEqual(len(self.fixture.calls()), 2)
+
+    def test_post_success_checkpoint_error_preserves_fresh_answer(self):
+        self.check_missing_checkpoint(resume=False, fault=OSError("could not stat session"))
+
+    def test_post_success_checkpoint_error_preserves_resumed_answer(self):
+        self.check_missing_checkpoint(resume=True, fault=OSError("could not stat session"))
+
+    def test_missing_checkpoint_does_not_imply_native_ownership(self):
+        self.check_missing_checkpoint(resume=True, fault=None)
 
     def test_lost_runner_cannot_free_the_predecessor(self):
         # Simulate loss of the runner itself at the provider boundary. No

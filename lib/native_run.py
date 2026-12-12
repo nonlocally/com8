@@ -192,9 +192,19 @@ def session_lock(root, session):
         yield head
 
 
-def native_head(record, provider, checkpoint):
+def read_checkpoint(provider, session):
+    # Missing files and resolution errors supply no evidence for continuation.
+    # Only the metadata probe is optional, never a provider or state write.
+    try:
+        value = provider.checkpoint(session)
+    except (OSError, ValueError, RuntimeError, RunError):
+        return None
+    return value if isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) else None
+
+
+def result_head(record, provider, checkpoint):
     return {"request_id": record["request_id"], provider.session_key: record[provider.session_key],
-            "owner": "native", "checkpoint": checkpoint,
+            "owner": "native" if checkpoint is not None else "uncertain", "checkpoint": checkpoint,
             "result_digest": hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()}
 
 
@@ -211,11 +221,13 @@ def current(head, record, provider, *, changing):
     checkpoint = saved.get("checkpoint")
     if checkpoint is not None and (not isinstance(checkpoint, str) or not re.fullmatch("[0-9a-f]{64}", checkpoint)):
         raise RunError("invalid session checkpoint")
-    expected = native_head(latest, provider, checkpoint)
+    expected = result_head(latest, provider, checkpoint)
     owner = saved.get("owner")
-    if owner == "terminal":
+    if checkpoint is not None and owner == "terminal":
         expected["owner"] = owner
-    elif owner == "uncertain":
+    elif checkpoint is not None and owner == "uncertain":
+        # This is a reserved predecessor. A completed answer without a
+        # checkpoint is also uncertain but has no pending request.
         pending = saved.get("pending_request_id")
         if not isinstance(pending, str) or not REQUEST_ID.fullmatch(pending) or pending == key:
             raise RunError("invalid pending request ID")
@@ -227,7 +239,7 @@ def current(head, record, provider, *, changing):
             raise RunError("use the latest completed request for this session")
         if owner != "native":
             raise RunError("session owner is " + owner + ", use owner and result for recovery")
-        if not checkpoint or provider.checkpoint(record[provider.session_key]) != checkpoint:
+        if not checkpoint or read_checkpoint(provider, record[provider.session_key]) != checkpoint:
             raise RunError("local session changed or unavailable, start a fresh session")
     return saved
 
@@ -246,7 +258,8 @@ def ownership(root, key, provider, transfer):
             receipt["pending_request_id"] = saved["pending_request_id"]
         if transfer:
             binary = provider.binary()
-            if not binary or not Path(record["dir"]).is_dir():
+            workspace = Path(record["dir"])
+            if not binary or not workspace.is_dir() or workspace.resolve(strict=True) != workspace:
                 raise RunError("provider or workspace unavailable")
             # Only the winning transfer receives the launch arguments. A
             # disconnected caller can inspect ownership, never grant it twice.
@@ -319,9 +332,7 @@ def run(root, args, message, provider):
                         raise RunError(provider.title + " reused a known session")
                 elif session != parent[provider.session_key]:
                     raise RunError("provider returned another session")
-                completed = dict(record, status="completed", ok=True, **response)
-                next_head = native_head(completed, provider, provider.checkpoint(session))
-                record = completed
+                record = dict(record, status="completed", ok=True, **response)
             except subprocess.TimeoutExpired:
                 record.update(status="failed", error=provider.title + " timed out; outcome unknown")
             except RunError as exc:
@@ -333,7 +344,10 @@ def run(root, args, message, provider):
             # the previous reservation continues to block another invocation.
             save(path, record)
             if record["status"] == "completed":
-                save(head, next_head)
+                # Metadata can disappear after a verified response. Preserve
+                # the answer while denying both resume and transfer.
+                checkpoint = read_checkpoint(provider, session)
+                save(head, result_head(record, provider, checkpoint))
         return record
 
 

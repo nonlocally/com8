@@ -52,7 +52,8 @@ permissions still apply.
 | Request still running or session busy | Wait for the original request. Read its result and check ownership again. |
 | Native owner | Only the latest successful request may be resumed or transferred. A missing client or changed checkpoint can still prevent the operation. |
 | Terminal owner, including a lost transfer receipt | Locate the designated terminal using the exact UUID. Check with the recipient before opening another client. COM8 cannot prove that a client launched or exited. A second transfer is refused. |
-| Uncertain owner | Look up `pending_request_id`. Reconcile provider activity and possible effects before assigning further work. Even a recovered answer can coexist with uncertain ownership after a crash. |
+| Uncertain owner with `pending_request_id` | Read that request's result. A crash can leave a completed answer and an outstanding reservation. Reconcile provider activity and possible effects before new work. |
+| Uncertain owner without a pending request | The answer was verified, but COM8 could not establish a local checkpoint. Read the result using `head_request_id`. Further resume and terminal transfer are blocked even if the metadata returns. |
 | Missing, legacy or invalid ownership record | Recover any valid saved answer. Use a fresh session to continue after accounting for outstanding work. |
 
 To return to native work after terminal activity, prepare a short summary
