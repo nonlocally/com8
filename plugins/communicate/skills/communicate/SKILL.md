@@ -8,8 +8,15 @@ description: Find and message reachable Claude or Codex agents. Use for "ask the
 Act on the user's communication request with the installed tools. Discover the
 intended target, send or ask through its supported route, and return the actual
 result; do not require the user to run the command examples themselves. For a
-request to create an agent and obtain its work, follow `com8-core` through
-daemon readiness, execution verification and reply collection.
+durable worker, follow `com8-core` through daemon readiness, execution
+verification and reply collection.
+
+Use a workflow for a repeatable check. Invite independent subagents when
+parallel approaches or review improve the result. For a bounded consultation,
+use `codex_run` or `agy_run` when available. Keep the completed request ID
+for follow-up. Give an ongoing specialist an address when the work calls for
+future contact. Verify a meaningful reply and leave the evidence for a
+successor if the original session cannot resume.
 
 COM8 combines three existing paths: durable identities (`com8`, see
 `com8-core`), exact native sessions (`com8 native`, compatible `communicate`),

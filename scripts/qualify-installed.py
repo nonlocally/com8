@@ -217,7 +217,7 @@ class Qualification:
             resolved[name] = str(path)
         self.blocked = base / "blocked.jsonl"
         blocker = '#!/usr/bin/env python3\nimport json,os,sys\nwith open(os.environ["COM8_QUALIFY_BLOCKED"],"a") as f: f.write(json.dumps(sys.argv)+"\\n")\nsys.exit(97)\n'
-        for name in ["claude", "codex", "opencode", "pi", "tmux", "ssh", "tailscale", "launchctl", "systemctl", "npm", "npx", "git", "curl", "wget"]:
+        for name in ["agy", "claude", "codex", "opencode", "pi", "tmux", "ssh", "tailscale", "launchctl", "systemctl", "npm", "npx", "git", "curl", "wget"]:
             (tools / name).write_text(blocker)
             (tools / name).chmod(0o755)
         (base / "tmp").mkdir()
@@ -366,7 +366,7 @@ bus.deliver(record, deliveries[0])
             schemas = {tool["name"]: tool["inputSchema"] for tool in client.rpc("tools/list", {})["tools"]}
             names = schemas.keys()
             require({"com8_claim", "com8_send", "com8_inbox", "com8_status", "bus_status", "route",
-                     "codex_run", "codex_result", "com8_ask"} <= names, "combined MCP tools missing")
+                     "codex_run", "codex_result", "agy_run", "agy_result", "com8_ask"} <= names, "combined MCP tools missing")
             require(schemas["com8_ask"]["properties"].get("strict", {}).get("type") == "boolean",
                     "installed com8_ask does not advertise strict replies")
             require("com8_ask_strict" in names and "strict" not in schemas["com8_ask_strict"].get("required", []),
