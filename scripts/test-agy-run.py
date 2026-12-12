@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Offline black-box tests of one native Antigravity turn and its saved result."""
 import json
+import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 CLI = Path(__file__).resolve().parents[1] / "bin/com8"
@@ -279,6 +282,47 @@ class AgyRunTest(unittest.TestCase):
         failure = self.request("no-client", "try", rc=1)
         self.assertEqual(self.request("no-client", rc=1), failure)
         self.assertFalse(self.calls())
+
+    def test_qualifier_pins_the_selected_client_and_restores_only_its_home(self):
+        gate = runpy.run_path(str(Path(__file__).with_name("qualify-agy-run.py")))
+        override = self.root / "selected client/agy"
+        fallback = self.root / ".local/bin/agy"
+        for binary in (override, self.provider, fallback):
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text('#!/bin/sh\nprintf "%s\\n%s\\n" "$0" "$HOME"\n')
+            binary.chmod(0o700)
+        self.env["COMM_AGY_PATH"] = str(override.parent)
+        with patch.dict(os.environ, self.env, clear=True):
+            for expected in (override, self.provider, fallback):
+                with self.subTest(expected=expected), tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                    env = gate["provider_env"](Path(tmp), CLI)
+                    self.assertEqual(env["HOME"], str(Path(tmp) / "home"))
+                    shim = Path(env["COMM_AGY_PATH"]) / "agy"
+                    result = subprocess.run([shim], env=env, capture_output=True, text=True,
+                                            check=True, timeout=5)
+                    self.assertEqual(result.stdout.splitlines(), [str(expected), str(self.root)])
+                expected.unlink()
+            with self.assertRaisesRegex(gate["Failure"], "no agy"):
+                gate["provider_env"](self.work, CLI)
+
+    def test_qualifier_loads_the_selected_release_without_writing_bytecode(self):
+        gate = runpy.run_path(str(Path(__file__).with_name("qualify-agy-run.py")))
+        runtime = self.root / "release"
+        lib = runtime / "vendor/lib"
+        lib.mkdir(parents=True)
+        (runtime / "release.json").write_text("{}")
+        cli = runtime / "bin/com8"
+        cli.parent.mkdir()
+        shutil.copy(CLI, cli)
+        # A distinct lookup detects accidental fallback to the checkout's resolver.
+        (lib / "agy_run.py").write_text(
+            "import sys, pathlib\nsys.path.insert(0, str(pathlib.Path(__file__).parent))\n"
+            "from native_run import local_agy\n")
+        (lib / "native_run.py").write_text(f"def local_agy(): return {str(self.provider)!r}\n")
+        with patch.dict(os.environ, dict(self.env, PATH=str(self.work)), clear=True):
+            env = gate["provider_env"](self.work, cli)
+        self.assertEqual(env["PROVIDER_BIN"], str(self.provider))
+        self.assertFalse(list(runtime.rglob("__pycache__")))
 
     def test_bad_saved_metadata_cannot_be_an_answer_or_resume_target(self):
         self.request("seed", "start")

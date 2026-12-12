@@ -8,6 +8,12 @@
       ],
       "timeoutSeconds": -1,
       "tools": {
+        "agy_run": {
+          "eager": true
+        },
+        "agy_result": {
+          "eager": true
+        },
         "com8_claim": {
           "eager": true
         },

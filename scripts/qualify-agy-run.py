@@ -8,7 +8,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,22 +24,35 @@ def require(condition, reason):
         raise Failure(reason)
 
 
-def qualify(root, cli, model, effort):
-    binary = shutil.which("agy")
-    require(binary and os.path.isabs(binary), "no agy on the absolute search path")
+def provider_env(root, cli):
     require(cli.is_file() and os.access(cli, os.X_OK), "no executable COM8 CLI")
-    tools, work = root / "bin", root / "work"
-    for folder in (tools, work, root / "home", root / "tmp"):
+    runtime = cli.parents[1]
+    lib = runtime / ("vendor/lib" if (runtime / "release.json").is_file() else "lib")
+    # Resolve before changing HOME. A fresh interpreter isolates the selected
+    # adapter's imports and leaves no bytecode in an extracted release.
+    lookup = 'import runpy, sys; sys.stdout.write(runpy.run_path(sys.argv[1])["local_agy"]() or "")'
+    selected = subprocess.run([sys.executable, "-IB", "-c", lookup, lib / "agy_run.py"],
+                              capture_output=True, check=True, timeout=10)
+    binary = os.fsdecode(selected.stdout)
+    require(binary and os.path.isabs(binary), "no agy on the absolute search path")
+    tools = root / "bin"
+    for folder in (tools, root / "home", root / "tmp"):
         folder.mkdir()
     # Only agy uses the provider's existing home. Do not copy its credentials.
     shim = tools / "agy"
     shim.write_text('#!/bin/sh\nexport HOME="$PROVIDER_HOME"\nexec "$PROVIDER_BIN" "$@"\n')
     shim.chmod(0o700)
-    env = dict(HOME=str(root / "home"), COMM_STATE=str(root / "state"),
-               COMMUNICATE_DATA=str(root / "data"), TMPDIR=str(root / "tmp"),
-               USER=os.getenv("USER", "com8"), LANG="en_US.UTF-8", TERM="dumb",
-               PATH=os.environ["PATH"], COMM_AGY_PATH=str(tools),
-               PROVIDER_HOME=str(Path.home()), PROVIDER_BIN=binary)
+    return dict(HOME=str(root / "home"), COMM_STATE=str(root / "state"),
+                COMMUNICATE_DATA=str(root / "data"), TMPDIR=str(root / "tmp"),
+                USER=os.getenv("USER", "com8"), LANG="en_US.UTF-8", TERM="dumb",
+                PATH=os.environ.get("PATH", os.defpath), COMM_AGY_PATH=str(tools),
+                PROVIDER_HOME=str(Path.home()), PROVIDER_BIN=binary)
+
+
+def qualify(root, cli, model, effort):
+    env = provider_env(root, cli)
+    work = root / "work"
+    work.mkdir()
     times = {}
 
     def request(key, message=None, prior=None, *, conflict=False):
