@@ -43,7 +43,7 @@ Arrange a separate mailbox and verify a correlated reply for ongoing work.
 
 Before opening an interactive client, check `native_owner` with
 `provider=agy` and the completed `request_id`. Require native ownership,
-`workspace_bound: true` and the original directory. With the latest ID,
+`workspace_bound: true` and `workspace_current: true`. With the latest ID,
 call `native_handoff` once. Verify the transferred conversation and directory
 before using `terminal_argv`. Native resume then ends for that conversation.
 Another client's turn can otherwise go undetected until after submission.

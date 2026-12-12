@@ -39,8 +39,14 @@ is limited to the temporary loopback endpoint. No provider login is needed.
    scripted Messages endpoint. Its call, arguments, receipt and completion
    must agree with the local event stream. A third Codex controller reads
    the second answer, repeats the identical request and checks both answers.
+4. A fresh Claude Code client submits a continuation of the second
+   thread with `codex_submit`. It must exit normally with a reservation.
+   A fourth Codex controller observes the running turn and verifies
+   that a duplicate is refused. Only then is the synthetic answer
+   generated. The controller checks the new reply on the same thread,
+   a second duplicate refusal and the unchanged earlier answer.
 
-The pass condition includes two launches, two local Responses requests,
+The pass condition includes three launches, three local Responses requests,
 the expected final user input and model and effort on each, and unchanged
 installed files. The child executable shim adds local endpoint settings
 and counts calls. As with the [model selection replay](CODEX-RUN.md#choose-a-model-and-reasoning-effort),

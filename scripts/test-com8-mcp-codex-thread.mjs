@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -20,6 +21,19 @@ mkdirSync(path.join(temp, "canary"));
 writeFileSync(path.join(temp, "canary", "keep"), "");
 const threadId = "11111111-1111-4111-8111-111111111111";
 const selectedThread = "22222222-2222-4222-8222-222222222222";
+const heldThread = "33333333-3333-4333-8333-333333333333";
+const heldConversation = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+// The client cannot know the answer on submission. Only the test can
+// release this provider, after verifying the receipt and running record.
+const holdTurn = `
+if Path.cwd().name == "background":
+    import time
+    end = time.monotonic() + 15
+    while not Path("release").exists():
+        if time.monotonic() > end:
+            raise SystemExit(96)
+        time.sleep(.01)
+`;
 writeFileSync(path.join(bin, "codex"), `#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -34,6 +48,9 @@ with open(os.path.join(os.environ["HOME"], "calls.jsonl"), "a") as stream:
 sessions = Path.home() / ".codex" / "sessions"
 sessions.mkdir(parents=True, exist_ok=True)
 thread = "${selectedThread}" if Path.cwd().name == "selected" else "${threadId}"
+${holdTurn}
+if Path.cwd().name == "background":
+    thread = "${heldThread}"
 (sessions / ("rollout-" + thread + ".jsonl")).touch()
 print(json.dumps({"type":"thread.started", "thread_id":thread}))
 if (Path.home() / "wrong-turn").exists():
@@ -60,6 +77,9 @@ line, = sys.stdin
 with open(Path.home() / "agy.jsonl", "a") as stream:
     print(json.dumps({"argv": argv, "input": json.loads(line)}), file=stream)
 cid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+${holdTurn}
+if Path.cwd().name == "background":
+    cid = "${heldConversation}"
 print(json.dumps({"event":"init", "conversation_id":cid, "init":{
     "cwd":os.getcwd(), "model":argv[argv.index("--model")+1], "permission_mode":"request-review"}}))
 print(json.dumps({"event":"result", "result":{"conversation_id":cid, "num_turns":turn,
@@ -161,7 +181,7 @@ try {
   // Such a directory can really exist, so rejection must precede CLI launch.
   const replacement = path.join(temp, "replacement-\uFFFD");
   mkdirSync(replacement);
-  for (const name of ["codex_run", "agy_run"]) {
+  for (const name of ["codex_run", "agy_run", "codex_submit", "agy_submit"]) {
     for (const bad of [{ message: "task\uD801" }, { model: "x\uDFFF" },
       { dir: path.join(temp, "replacement-\uD800") }]) {
       const before = listing();
@@ -203,15 +223,25 @@ try {
     // Keep the original directory alive so the replacement cannot reuse its inode.
     renameSync(project, original);
     mkdirSync(project);
+    const key = { provider, request_id: prior.request_id };
     try {
-      await refused("native_handoff", { provider, request_id: prior.request_id });
-      await refused(provider + "_run", { ...followup, request_id: "replaced_project" });
+      const owner = await getJSON("native_owner", key);
+      assert.equal(owner.workspace_bound, true);
+      assert.equal(owner.workspace_current, false);
+      assert(!("error_code" in await refused("native_handoff", key)));
+      for (const action of ["run", "submit"]) {
+        const failure = await refused(provider + "_" + action, followup);
+        assert.equal(failure.error_code, "workspace_changed");
+        assert.equal(failure.resume, prior.request_id);
+        assert.equal(failure.dir, project);
+      }
       assert.deepEqual(await getJSON(provider + "_result", { request_id: prior.request_id }), prior);
       assert.equal(readFileSync(launches, "utf8"), before, provider + " ran in a replacement project");
     } finally {
       renameSync(project, path.join(temp, provider + "-replacement"));
       renameSync(original, project);
     }
+    assert.equal((await getJSON("native_owner", key)).workspace_current, true);
   };
   await checkReplacement("codex", nextTask, first);
   const nextResult = await getJSON("codex_run", nextTask);
@@ -240,6 +270,8 @@ try {
       assert.equal(record.head_request_id, head.request_id);
       assert.equal(record.dir, project);
       assert.equal(record.workspace_bound, true);
+      if (status === "ownership") assert.equal(record.workspace_current, true);
+      else assert(!("workspace_current" in record));
       assert.equal(record[session], head[session]);
       if (status === "ownership") assert(!("terminal_argv" in record));
     };
@@ -348,6 +380,58 @@ try {
   }
   await checkHandoff("agy", agyFollowup, agyFirst, agyNext, "agy.jsonl");
   console.log("PASS: MCP agy_run isolates request IDs, preserves stdin, recovers results and resumes the exact conversation");
+
+  rmSync(path.join(temp, "wrong-turn"));
+  const background = path.join(temp, "background");
+  mkdirSync(background);
+  for (const provider of ["codex", "agy"]) {
+    const submit = provider + "_submit", result = provider + "_result";
+    const schema = tools.find((tool) => tool.name === submit).inputSchema;
+    assert.equal(schema.additionalProperties, false);
+    assert.deepEqual(schema.required.toSorted(), ["dir", "message", "request_id"]);
+    const file = path.join(temp, provider === "codex" ? "calls.jsonl" : "agy.jsonl");
+    const lines = () => readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
+    const prior = lines().length;
+    const key = { request_id: "background" };
+    const job = { ...agy, ...key, dir: background };
+    for (const invalid of [{ request_id: "../file" }, { model_reasoning_effort: "high" }, { dir: "." },
+      { effort: "fake" }, { timeout: 1801 }, { message: "" }, { resume: "--flag" }]) {
+      const before = listing();
+      const response = await invoke(submit, { ...job, ...invalid });
+      assert(response.error || response.result.isError, "accepted invalid " + submit + " options");
+      assert.equal(listing(), before);
+    }
+    const receipt = await getJSON(submit, job);
+    assert.deepEqual(receipt, { ...key, ok: true, status: "reserved", dir: background,
+      resume: null, requested_model: job.model, requested_effort: job.effort });
+    const pending = await getJSON(result, key);
+    assert.equal(pending.status, "running");
+    assert.equal(pending.ok, false);
+    assert(!("reply" in pending));
+    await refused(submit, job);
+    await refused(submit, { ...job, message: "changed" });
+    const gate = path.join(background, "release");
+    writeFileSync(gate, "");
+    const deadline = Date.now() + 15000;
+    let answer;
+    do {
+      await delay(20);
+      answer = await getJSON(result, key);
+    } while (answer.status === "running" && Date.now() < deadline);
+    assert.equal(answer.status, "completed");
+    assert.equal(answer.reply, provider === "codex" ? "fixture reply" : "another answer");
+    assert.equal(answer.thread_id ?? answer.conversation_id, provider === "codex" ? heldThread : heldConversation);
+    await refused(submit, job);
+    assert.deepEqual(await getJSON(result, key), answer);
+    assert.equal(lines().length, prior + 1, "duplicate or changed request launched another turn");
+    const call = lines().at(-1);
+    assert.equal(call.message ?? call.input.message.content, job.message);
+    assert(!call.argv.includes(job.message));
+    assert(call.argv.includes(job.model));
+    assert(call.argv.some((arg) => arg.includes(job.effort)));
+    rmSync(gate);
+    console.log("PASS: MCP " + submit + " reserves one task before completion and preserves a single answer");
+  }
 } finally {
   child.stdin.end();
   child.kill();

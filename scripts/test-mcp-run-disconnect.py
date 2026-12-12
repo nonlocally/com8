@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """An interrupted MCP write must not launch a native provider or reserve an ID."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -47,10 +48,11 @@ def wait_for(path):
 class DisconnectTest(unittest.TestCase):
     def test_partial_write(self):
         for provider in ("agy", "codex"):
-            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as tmp:
-                self.probe(Path(tmp).resolve(), provider)
+            for action in ("run", "submit"):
+                with self.subTest(provider=provider, action=action), tempfile.TemporaryDirectory() as tmp:
+                    self.probe(Path(tmp).resolve(), provider, action)
 
-    def probe(self, root, provider):
+    def probe(self, root, provider, action):
         tools = root / "bin"
         tools.mkdir()
         for name in ("bash", "dirname", "readlink"):
@@ -64,7 +66,8 @@ class DisconnectTest(unittest.TestCase):
                    COMM_STATE=str(root / "state"), COMMUNICATE_DATA=str(root / "data"))
         message = "X" * (1 << 20) + " Ω"
         args = dict(request_id="once", dir=str(root), message=message)
-        size, code, receipt = self.transfer(root, provider, args, env, interrupted=True)
+        tool = provider + "_" + action
+        size, code, receipt = self.transfer(root, tool, args, env, interrupted=True)
         self.assertGreater(size, 0)
         self.assertLess(size, len(message.encode()))
         self.assertFalse((root / "launched").exists())
@@ -76,11 +79,21 @@ class DisconnectTest(unittest.TestCase):
         # Positive control. The same ID and complete Unicode task must reach
         # the deliberately failing stub, even on a brand new MCP connection.
         (root / "done").unlink()
-        size, _, _ = self.transfer(root, provider, args, env, interrupted=False)
+        size, code, receipt = self.transfer(root, tool, args, env, interrupted=False)
         self.assertEqual(size, len(message.encode()))
-        self.assertTrue((root / "launched").exists())
+        if action == "submit":
+            self.assertEqual((code, receipt["status"]), (0, "reserved"))
+        wait_for(root / "launched")
+        # A submitter may exit before the failing stub does. Drain this exact
+        # writer before removing its state and check the eventual outcome.
+        records = root / "state" / (provider + "-runs")
+        with (records / "once.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            final = json.loads((records / "once.json").read_bytes())
+        self.assertEqual(final["status"], "failed")
+        self.assertIn("status 97", final["error"])
 
-    def transfer(self, root, provider, args, env, interrupted):
+    def transfer(self, root, tool, args, env, interrupted):
         with subprocess.Popen([shutil.which("node"), ENTRY, "serve"], cwd=root, env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as server:
             def send(**fields):
@@ -92,7 +105,7 @@ class DisconnectTest(unittest.TestCase):
                 self.assertTrue(select.select([server.stdout], [], [], 10)[0])
                 self.assertIn("result", json.loads(server.stdout.readline()))
                 send(method="notifications/initialized")
-                send(id=2, method="tools/call", params=dict(name=provider + "_run", arguments=args))
+                send(id=2, method="tools/call", params=dict(name=tool, arguments=args))
                 wait_for(root / ("ready" if interrupted else "done"))
             finally:
                 server.terminate()

@@ -307,6 +307,13 @@ def ownership(root, key, provider, transfer):
             receipt.update(status="transferred", owner="terminal",
                            terminal_argv=provider.terminal(binary, record))
             save(head, dict(saved, owner="terminal"))
+        else:
+            # Observation only. A later resume or transfer must check the binding again.
+            receipt["workspace_current"] = (receipt["workspace_bound"] and
+                                            workspace_identity(record["dir"], saved) is not None)
+            # Capability of the executing client, independent of the record's
+            # age or whether this particular session can still be resumed.
+            receipt["submit_version"] = 1
         return receipt
 
 
@@ -332,7 +339,35 @@ def process(command, workspace, message, timeout, title, read):
         return read(events)
 
 
-def run(root, args, message, provider):
+def send_receipt(stream, record):
+    # Closing this private pipe releases the submitter. Losing the reader
+    # after a reservation must not cancel the turn or change its outcome.
+    with contextlib.suppress(OSError):
+        with stream:
+            stream.write(json.dumps({k: v for k, v in record.items() if k != "fingerprint"}).encode("ascii"))
+
+
+def submit(command, task, key):
+    # The executor keeps no client streams open. It returns exactly one
+    # reservation or preflight refusal, independently of its eventual result.
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as pipe:
+        with os.fdopen(writer, "wb"):
+            subprocess.Popen([*command, "--receipt-fd", str(writer)], stdin=task,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True, pass_fds=(writer,))
+        raw = pipe.read()
+    if not raw:
+        raise RunError("runner interrupted, check result before retrying")
+    record = json.loads(raw, object_pairs_hook=unique_fields)
+    if (not isinstance(record, dict) or record.get("request_id") != key
+            or record.get("status") not in ("reserved", "failed")
+            or record.get("ok") is not (record["status"] == "reserved")):
+        raise RunError("unconfirmed reservation, check result before retrying")
+    return record
+
+
+def run(root, args, message, provider, receipt=None):
     path = root / (args.request_id + ".json")
     try:
         workspace = str(Path(args.dir).resolve(strict=True))
@@ -350,6 +385,10 @@ def run(root, args, message, provider):
                     or any(prior.get("requested_" + name) != getattr(args, name)
                            for name in provider.request_options)):
                 raise RunError("request ID already belongs to a different task")
+            if receipt is not None:
+                # A running record can be visible before its predecessor is
+                # reserved. Only the original writer can confirm both writes.
+                raise RunError("request ID already exists, check result")
             return interrupted(path, prior) if acquired else prior
         if not acquired:
             raise RunError("request is being initialized")
@@ -377,14 +416,24 @@ def run(root, args, message, provider):
                     prior_head = current(head, parent, provider, changing=True)
                 workspace_id = workspace_identity(workspace, prior_head)
                 if workspace_id is None:
-                    # No attempt was made. Restoring the original directory
-                    # permits the same request ID to be used again.
-                    return dict(record, status="failed", error="workspace changed, missing or unbound")
+                    # Only a bound resume can retry after restoring the original.
+                    # This refusal precedes both reservation and provider launch.
+                    refusal = dict(record, status="failed", error="workspace changed, missing or unbound")
+                    if prior_head and "workspace_id" in prior_head:
+                        refusal["error_code"] = "workspace_changed"
+                    return refusal
                 save(path, record)
                 if parent:
                     # A provider may advance even if its response is lost.
                     # Only a verified successor can remove this reservation.
                     save(head, dict(prior_head, owner="uncertain", pending_request_id=args.request_id))
+                if receipt is not None:
+                    # Both adapters accept these selections. Antigravity
+                    # keeps its original saved schema and reports the
+                    # provider's own model only on a completed result.
+                    choices = {"requested_" + k: getattr(args, k) for k in ("model", "effort")
+                               if getattr(args, k) is not None}
+                    send_receipt(receipt, dict(record, status="reserved", ok=True, **choices))
                 response = provider.invoke(binary, workspace, message, args, parent)
                 session = response[provider.session_key]
                 if not parent:
@@ -421,7 +470,7 @@ def main(provider):
     # Python 3.9 can consume an optional positional alongside the action before
     # seeing the options and the literal message after --. Parse the action first.
     actions = parser.add_subparsers(dest="action", required=True)
-    for action in ("run", "result", "owner", "handoff", "_execute"):
+    for action in ("run", "submit", "result", "owner", "handoff", "_execute"):
         command = actions.add_parser(action, allow_abbrev=False)
         command.add_argument("--request-id", required=True, type=request_id)
         if action in ("result", "owner", "handoff"):
@@ -432,9 +481,14 @@ def main(provider):
         provider.configure(command)
         command.add_argument("--stdin", action="store_true")
         command.add_argument("--stdin-bytes", type=int, help=argparse.SUPPRESS)
+        if action == "_execute":
+            command.add_argument("--receipt-fd", type=int, help=argparse.SUPPRESS)
         command.add_argument("message", nargs="?")
     args = parser.parse_args()
+    receipt = None
     try:
+        if args.action == "_execute" and args.receipt_fd is not None:
+            receipt = os.fdopen(args.receipt_fd, "wb")
         if args.action == "result":
             record = result(directory(provider), args.request_id, provider)
         elif args.action in ("owner", "handoff"):
@@ -451,7 +505,7 @@ def main(provider):
                 raise RunError("incomplete task input")
             if not message.decode("utf-8").strip():
                 parser.error("empty message")
-            if args.action == "run":
+            if args.action in ("run", "submit"):
                 # A disconnect can kill this waiter without losing the bounded worker.
                 cmd = [sys.executable, "-I", "-B", str(Path(sys.argv[0]).resolve()), "_execute", "--stdin",
                        "--request-id", args.request_id, "--dir", args.dir, "--timeout", str(args.timeout)]
@@ -463,15 +517,29 @@ def main(provider):
                 with tempfile.TemporaryFile() as task:
                     task.write(message)
                     task.seek(0)
-                    worker = subprocess.run(cmd, stdin=task, stdout=subprocess.PIPE,
-                                            stderr=subprocess.DEVNULL, start_new_session=True)
-                if not worker.stdout:
-                    raise RunError("runner interrupted; check result before retrying")
-                sys.stdout.buffer.write(worker.stdout)
-                return worker.returncode
-            record = run(directory(provider), args, message, provider)
+                    if args.action == "submit":
+                        record = submit(cmd, task, args.request_id)
+                    else:
+                        worker = subprocess.run(cmd, stdin=task, stdout=subprocess.PIPE,
+                                                stderr=subprocess.DEVNULL, start_new_session=True)
+                        if not worker.stdout:
+                            raise RunError("runner interrupted; check result before retrying")
+                        sys.stdout.buffer.write(worker.stdout)
+                        return worker.returncode
+            else:
+                record = run(directory(provider), args, message, provider, receipt)
     except (ValueError, OSError, RunError) as exc:
         record = dict(request_id=args.request_id, ok=False, status="failed",
                       error=str(exc) if isinstance(exc, RunError) else "invalid workspace or request state")
-    print(json.dumps({k: v for k, v in record.items() if k != "fingerprint"}))
-    return 0 if record["status"] in ("completed", "running", "ownership", "transferred") else 1
+    if receipt is not None:
+        if not receipt.closed:  # Refusal before any positive reservation.
+            send_receipt(receipt, record)
+    elif args.action == "submit":
+        try:
+            with os.fdopen(os.dup(1), "w") as output:
+                print(json.dumps(record), file=output)
+        except OSError:
+            return 1
+    else:
+        print(json.dumps({k: v for k, v in record.items() if k != "fingerprint"}))
+    return 0 if record["status"] in ("reserved", "completed", "running", "ownership", "transferred") else 1

@@ -83,7 +83,7 @@ const EXPECT = ["agents_list", "whereis", "route", "send", "codex_queue", "codex
   "com8_status", "com8_start", "com8_agents", "com8_claim", "com8_release", "com8_send", "com8_ask", "com8_reply", "com8_inbox", "com8_wait",
   "com8_spawn", "com8_restart", "com8_seats", "com8_seat_spawn", "com8_seat_send", "com8_seat_read", "com8_seat_state", "com8_seat_bind", "com8_seat_interrupt", "com8_seat_kill", "com8_model_list", "com8_model_doctor",
   "bus_inbox", "bus_ack", "bus_wait", "bus_retire", "codex_run", "codex_result", "com8_ask_strict", "agy_run", "agy_result",
-  "native_owner", "native_handoff"];
+  "native_owner", "native_handoff", "codex_submit", "agy_submit"];
 let failed = false;
 try {
   const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "smoke", version: "0" } });
@@ -91,6 +91,7 @@ try {
   assert(init.result?.serverInfo?.version === packageVersion, "MCP server version must match package version");
   assert(/register yourself on the bus/.test(init.result?.instructions ?? ""), "registration instructions missing");
   assert(/com8_ask_strict/.test(init.result?.instructions ?? ""), "strict task guidance missing");
+  assert(/codex_submit.*agy_submit.*reserved/.test(init.result?.instructions ?? ""), "background reservation guidance missing");
   assert(/native_owner.*native_handoff/.test(init.result?.instructions ?? ""), "native ownership guidance missing");
   notify("notifications/initialized", {});
   const list = await rpc("tools/list", {});

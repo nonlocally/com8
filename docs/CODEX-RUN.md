@@ -7,6 +7,9 @@ signed-in Codex CLI with `exec --json`, `--ignore-user-config` and read-only
 sandbox support. It skips your user configuration. For a named model
 connection or an interactive worker, use [a terminal seat](CLI.md).
 
+To leave before the answer, [submit one turn](NATIVE-HANDOFF.md#submit-one-turn-before-leaving)
+using `com8 native codex submit` or `codex_submit`. Save the ID first.
+
 Local native `probe`, `run`, `queue`, `ask` and new Codex bus registrations
 look for the client in the directories in `COMM_CODEX_PATH`, then the
 caller's `PATH`, then `~/.local/bin` and `~/.codex/packages/standalone/current/bin`.
@@ -110,7 +113,7 @@ work is ambiguous and fails verification. A malformed saved record returns
 a structured failure on lookup, replay or resume. COM8 leaves the record
 intact and starts no provider for that request.
 
-Once a request record exists, repeating the same ID, resolved directory,
+Once a request record exists, repeating `run` with the same ID, resolved directory,
 message, resume target and model and effort choices retrieves the saved
 state, including a failure. Adding, removing or changing a choice under
 the same ID is refused before another provider launch.
@@ -156,7 +159,7 @@ com8 native codex owner --request-id "$review"
 | What happened | What to do |
 | --- | --- |
 | `run --resume` returned `error_code` of `resume_busy` | Wait for the session lock to clear. If `result` still reports an unknown follow-up ID and `owner` reports `native` with `head_request_id` equal to `$review`, repeat the same command with the same `$followup` ID. |
-| The attempt returned `workspace changed, missing or unbound` before submission | That attempt reserved no ID and launched no provider. Restore the original directory. If `owner` is `native`, `workspace_bound` is true and `head_request_id` still matches `$review`, repeat the `run` command with the **same** `$followup` ID. A different directory at the old path does not qualify. |
+| `run --resume` or `submit --resume` returned `error_code` of `workspace_changed` | That attempt reserved no ID and launched no provider. Restore the original directory. If the follow-up ID remains unknown, `owner` is `native`, `workspace_current` is true and `head_request_id` still matches `$review`, repeat the same command with the **same** `$followup` ID. An older text-only error requires independent review. |
 | The runner was interrupted or timed out after reserving the turn | The provider may have acted or may still be running. Read any `pending_request_id` with `result` and reconcile its effects. Restoring the directory or choosing another request ID cannot clear uncertain ownership. For further work, start a fresh thread without `--resume` and supply reviewed context. |
 | A completed answer is available but ownership is uncertain | Keep the answer. A lost checkpoint or interrupted ownership update can block further turns even when the reply was saved. |
 

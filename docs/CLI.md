@@ -33,6 +33,7 @@ a substitute agent or target another route silently.
 | `com8 native codex result --request-id ID` | Retrieve the saved status and answer without launching a worker. |
 | `com8 native agy run --request-id ID --dir DIR [--resume PRIOR_ID] [--model MODEL] [--effort LEVEL] --stdin` | [Start or continue an Antigravity consultation](ANTIGRAVITY-RUN.md) in plan mode. |
 | `com8 native agy result --request-id ID` | Read an Antigravity status or reply without running a provider. |
+| `com8 native PROVIDER submit --request-id ID --dir DIR [--resume PRIOR_ID] --stdin` | [Reserve one local turn before leaving](NATIVE-HANDOFF.md#submit-one-turn-before-leaving) with `codex` or `agy`. Accepts the same inputs as `run`. Recover with `result`. |
 | `com8 native agents` | Existing native socket/SSH routing table. |
 | `com8 native route NAME MESSAGE` | Native session route. |
 | `com8 profile preview --terminal --mesh` | Preview optional configuration. |

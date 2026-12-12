@@ -367,7 +367,14 @@ bus.deliver(record, deliveries[0])
             names = schemas.keys()
             require({"com8_claim", "com8_send", "com8_inbox", "com8_status", "bus_status", "route",
                      "codex_run", "codex_result", "agy_run", "agy_result", "com8_ask",
-                     "native_owner", "native_handoff"} <= names, "combined MCP tools missing")
+                     "native_owner", "native_handoff", "codex_submit", "agy_submit"} <= names,
+                    "combined MCP tools missing")
+            for provider in ("codex", "agy"):
+                submit = schemas[provider + "_submit"]
+                require(set(submit.get("required", [])) == {"request_id", "dir", "message"}
+                        and set(submit["properties"]) == set(schemas[provider + "_run"]["properties"])
+                        and submit.get("additionalProperties") is False,
+                        "installed MCP lacks strict native submission options")
             for name in ("native_owner", "native_handoff"):
                 schema = schemas[name]
                 require(set(schema.get("required", [])) == {"provider", "request_id"}

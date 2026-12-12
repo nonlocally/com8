@@ -215,7 +215,8 @@ When asked to register yourself on the bus, discover bus agents or open its dash
 Register the exact existing Claude socket or CODEX_THREAD_ID, or for Antigravity / headless sessions without a native socket, register with kind: "mailbox" (or "antigravity") and an explicit name or session and receive mail via bus_wait / bus_inbox / bus_ack. If MCP lacks native session context, run the equivalent CLI in this session's shell; never guess the newest session or create a replacement. General permits an unpublished exact local sender on an enrolled device to initiate to a published recipient. Private buses require explicit membership; joining one does not also join general. Preserve the originating hub, recipient ID and reply command; bus_reply keeps the original participants and fixed 24-hour window. Names, email addresses and device labels do not establish account ownership. Keep invitations, credentials and dashboard fragment tokens private.
 For a bounded local read-only Codex task, use codex_run with a unique request_id and absolute dir. For explicit model or effort selection, check that tools/list advertises each requested field before sending. Older servers can ignore them. Verify requested_model and requested_effort for the options supplied. These record the request only. Recover the result with codex_result using that same ID. If asked to register this worker, inspect bus_status then pass kind=codex and session=the returned thread_id to bus_register on the requested bus.
 For a local Antigravity consultation, agy_run can start or explicitly resume an agy conversation in plan mode. It requests terminal restrictions and uses the local provider’s configured tools. Recover a saved answer with agy_result. Keep a provider result distinct from a Bus reply or wake.
-For either provider, use native_owner with a completed request_id to check the current owner and head_request_id. Resume only when owner is native and workspace_bound is true, using the latest completed request ID as resume, the original directory and a new request_id. Before separately opening the session in a terminal, use native_handoff once with that latest ID and verify status transferred. This permanently ends native resume for that session. If ownership is uncertain, stop and reconcile the session.
+To start one bounded background turn, use codex_submit or agy_submit. Save the request_id first. A reserved receipt confirms the local reservation only. Use the matching result tool for completion or recovery, including after a lost response. Do not start a second turn to check on the first.
+For either provider, use native_owner with a completed request_id to check the current owner and head_request_id. Resume only when owner is native and both workspace_bound and workspace_current are true, using the latest completed request ID as resume, the original directory and a new request_id. Before separately opening the session in a terminal, use native_handoff once with that latest ID and verify status transferred. This permanently ends native resume for that session. If ownership is uncertain, stop and reconcile the session.
 For a new durable worker, inspect com8_status and com8_agents; start the local daemon when needed, then com8_spawn in the intended project. When the user selects GLM or another configured model, inspect com8_model_list and pass the exact connection as model_connection; this powers the coding client itself and does not change its ordinary subscription defaults. com8_model_doctor checks catalog access, not successful inference. Never fall back to another model or ask for API keys in messages; private connection setup uses the CLI's hidden prompt, key file or stdin. Its seat driver creates the configured tmux session (default server com8, session com8-seats). Verify Claude adoption and a live, unambiguous native route. A spawned Codex durable name is not automatically a queue binding: establish its exact thread before using the native/bus queue. Missing tools, login or routing are blockers, not successful execution. Use com8_ask_strict with a claimed task sender and the supplied reply token for a verified durable recipient. Return its actual answer; follow com8-core for details.
 A stored message, queue receipt and model reply are different results. Queueing does not prove consumption or desktop wake. Report held, refused, unavailable or timed-out delivery without blind retries. A process restart does not prove restored conversation state; legacy natural-reply fallback is not explicit correlation. Terminal input is separate permission to execute commands; remote seat control and keyboard relay require their existing grants. Claim release, process termination and deletion of saved data remain distinct. Terminal/mesh profiles are optional; the bus dashboard, graph and human inbox remain available.`;
 const identityName = z.string().regex(/^[a-z0-9][a-z0-9._-]*$/);
@@ -234,6 +235,44 @@ const nativeProvider = z.enum(["codex", "agy"]);
 const nativeTextRefusal = (args) => Object.values(args).some(
   (v) => typeof v === "string" && !v.isWellFormed()
 ) ? "Native turn arguments must contain well-formed Unicode." : null;
+const codexTurn = {
+  request_id: nativeRequestId.describe("unique ID for this task, including each follow-up"),
+  dir: z.string().startsWith("/").describe("absolute local project directory"),
+  message: z.string().min(1),
+  resume: nativeRequestId.optional().describe("request_id of the latest completed native turn in this Codex thread"),
+  model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/).optional().describe("Codex model ID to request for this turn"),
+  effort: z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]).optional().describe("reasoning effort supported by the selected model"),
+  timeout: z.number().int().min(1).max(1800).optional().describe("seconds to wait (default 120)"),
+};
+const agyTurn = {
+  request_id: nativeRequestId.describe("unique ID for this task, including each follow-up"),
+  dir: z.string().startsWith("/").describe("absolute local project directory"),
+  message: z.string().min(1),
+  resume: nativeRequestId.optional().describe("request_id of the latest successful turn in this Antigravity conversation"),
+  model: z.string().regex(/^[^-\s]\S*$/).optional().describe("model ID from agy models"),
+  effort: z.enum(["none", "low", "medium", "high", "xhigh", "max"]).optional(),
+  timeout: z.number().int().min(1).max(1800).optional().describe("seconds to wait (default 120)"),
+};
+
+// A reservation is a separate operation. An older server could silently
+// strip a new flag on an existing tool before the caller sees the response.
+function nativeTurn(provider, action) {
+  const fields = provider === "codex" ? codexTurn : agyTurn;
+  const submit = action === "submit";
+  const shape = submit ? { ...fields, timeout: fields.timeout.describe("seconds allowed for the provider (default 120)") } : fields;
+  return {
+    // Keep the original agy_run input contract. New calls reject unknown fields.
+    schema: !submit && provider === "agy" ? shape : z.object(shape).strict(),
+    refusal: nativeTextRefusal,
+    argv: (a) => [provider, action, "--request-id", a.request_id, "--dir", a.dir,
+      ...(a.resume ? ["--resume", a.resume] : []), ...(a.model ? ["--model", a.model] : []),
+      ...(a.effort ? ["--effort", a.effort] : []), "--timeout", String(a.timeout ?? 120),
+      "--stdin", "--stdin-bytes", String(Buffer.byteLength(a.message, "utf8"))],
+    stdin: (a) => a.message,
+    timeoutMs: (a) => ((a.timeout ?? 120) + 30) * 1000,
+  };
+}
+
 // A reply token is <asker>@<device>~<corr> as the asking daemon wrote it (or a
 // bare corr). Its asker names a mailbox, so it is an identity name; the daemon
 // refuses anything else too. This makes the error early.
@@ -343,47 +382,24 @@ export const TOOLS = [
   { name: "bus_retire", desc: "Retire a bus agent owned by this device, leaving every bus, stopping worker heartbeats/polling, removing its unread summary entry, and releasing registration quota. History is kept and the same session can register again.", schema: { target: busTarget.optional().describe("self (default), registered mailbox/agent name, or agent ID"), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "retire", "--", a.target ?? "self"], result: releaseClaimedBus },
 
   { name: "codex_run", desc: "Run one local Codex task in a read-only sandbox. Pass model or effort to request them for this turn. Returns JSON with request_id, status and, on completion, thread_id and reply. Output fields requested_model and requested_effort record caller choices without verifying what ran. Repeat the same options to retrieve a saved request. Resume requires native ownership, the latest completed request ID for this thread and the same directory. No tmux seat or bus registration.",
-    refusal: nativeTextRefusal,
-    // Silently stripping a misspelled selection could launch a default turn.
-    schema: z.object({
-      request_id: nativeRequestId.describe("unique ID for this task, including each follow-up"),
-      dir: z.string().startsWith("/").describe("absolute local project directory"),
-      message: z.string().min(1),
-      resume: nativeRequestId.optional().describe("request_id of the latest completed native turn in this Codex thread"),
-      model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/).optional().describe("Codex model ID to request for this turn"),
-      effort: z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]).optional().describe("reasoning effort supported by the selected model"),
-      timeout: z.number().int().min(1).max(1800).optional().describe("seconds to wait (default 120)"),
-    }).strict(),
-    argv: (a) => ["codex", "run", "--request-id", a.request_id, "--dir", a.dir,
-      ...(a.resume ? ["--resume", a.resume] : []), ...(a.model ? ["--model", a.model] : []),
-      ...(a.effort ? ["--effort", a.effort] : []), "--timeout", String(a.timeout ?? 120), "--stdin", "--stdin-bytes", String(Buffer.byteLength(a.message, "utf8"))],
-    stdin: (a) => a.message, timeoutMs: (a) => ((a.timeout ?? 120) + 30) * 1000 },
-  { name: "codex_result", desc: "Read a saved codex_run status or reply by request ID after a disconnect. Never launches a worker.",
+    ...nativeTurn("codex", "run") },
+  { name: "codex_result", desc: "Read a saved codex_run or codex_submit status or reply by request ID after a disconnect. Never launches a worker.",
     schema: { request_id: nativeRequestId }, argv: (a) => ["codex", "result", "--request-id", a.request_id] },
   { name: "com8_ask_strict", desc: "Require an explicit reply to a durable task using the exact token, declared sender and return route. Check target, from and via. Names are self-reported. Never fall back to an ordinary ask.", ...askTool(true) },
   { name: "agy_run", desc: "Run one Antigravity CLI turn in plan mode with the provider's configured tools and permissions. Use a trusted local project. Returns JSON with request_id, status and, on completion, conversation_id, model, num_turns and reply. An identical retry recovers the saved status. Resume requires native ownership, the latest completed request ID for this conversation and the same directory. No seat, registration or automatic wake.",
-    refusal: nativeTextRefusal,
-    schema: {
-      request_id: nativeRequestId.describe("unique ID for this task, including each follow-up"),
-      dir: z.string().startsWith("/").describe("absolute local project directory"),
-      message: z.string().min(1),
-      resume: nativeRequestId.optional().describe("request_id of the latest successful turn in this Antigravity conversation"),
-      model: z.string().regex(/^[^-\s]\S*$/).optional().describe("model ID from agy models"),
-      effort: z.enum(["none", "low", "medium", "high", "xhigh", "max"]).optional(),
-      timeout: z.number().int().min(1).max(1800).optional().describe("seconds to wait (default 120)"),
-    },
-    argv: (a) => ["agy", "run", "--request-id", a.request_id, "--dir", a.dir,
-      ...(a.resume ? ["--resume", a.resume] : []), ...(a.model ? ["--model", a.model] : []),
-      ...(a.effort ? ["--effort", a.effort] : []), "--timeout", String(a.timeout ?? 120), "--stdin", "--stdin-bytes", String(Buffer.byteLength(a.message, "utf8"))],
-    stdin: (a) => a.message, timeoutMs: (a) => ((a.timeout ?? 120) + 30) * 1000 },
+    ...nativeTurn("agy", "run") },
   { name: "agy_result", desc: "Read an Antigravity turn by local request ID without starting or resuming a conversation.",
     schema: { request_id: nativeRequestId }, argv: (a) => ["agy", "result", "--request-id", a.request_id] },
-  { name: "native_owner", desc: "Check current local ownership from any completed request ID. Returns owner (native, terminal or uncertain), head_request_id, dir, workspace_bound and the provider session ID. A false workspace_bound means older records lack directory identity and cannot be resumed or transferred. Never launches a client.",
+  { name: "native_owner", desc: "Check local ownership from a completed request ID. Returns owner (native, terminal or uncertain), head_request_id, dir and provider session ID. workspace_bound means a directory identity was saved. workspace_current checks that identity now. Resume and transfer recheck it. submit_version 1 indicates background submission support. Never launches a client.",
     schema: { provider: nativeProvider, request_id: nativeRequestId.describe("any completed request ID for this session") },
     argv: (a) => [a.provider, "owner", "--request-id", a.request_id] },
   { name: "native_handoff", desc: "Irreversibly transfer a native session to terminal ownership once. Use the latest completed request ID. This never launches a client. Only a successful transfer returns terminal_argv for separate launch in dir. Native resume cannot be restored for this session. Saved results remain readable.",
     schema: { provider: nativeProvider, request_id: nativeRequestId.describe("latest completed request ID for this native session") },
     argv: (a) => [a.provider, "handoff", "--request-id", a.request_id] },
+  { name: "codex_submit", desc: "Start one bounded local Codex task in a read-only sandbox. Returns a reservation before the answer. Keep the unique request_id and call codex_result after disconnect or to check completion. Use the same directory and latest native request ID to resume. No terminal or automatic reply.",
+    ...nativeTurn("codex", "submit") },
+  { name: "agy_submit", desc: "Start one bounded Antigravity plan-mode turn in a trusted local project using the configured tools and permissions. Returns a reservation before the answer. Keep the unique request_id and call agy_result to check completion. Resume requires the latest native request in the same directory. No terminal or automatic reply.",
+    ...nativeTurn("agy", "submit") },
 ];
 
 export async function runServe(argv = []) {

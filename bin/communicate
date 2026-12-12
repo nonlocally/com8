@@ -17,6 +17,8 @@
 #   communicate codex  result --request-id ID     recover a local read-only run
 #   communicate agy    run --request-id ID --dir ABS [--resume PRIOR_ID] [--model ID] --stdin
 #   communicate agy    result --request-id ID    recover a local Antigravity turn
+#   communicate {codex|agy} submit --request-id ID --dir ABS [--resume PRIOR_ID] [--model ID] [--effort LEVEL] [--timeout SEC] --stdin
+#                                                reserve one turn and return before its result
 #   communicate {codex|agy} owner --request-id ID    inspect local session ownership
 #   communicate {codex|agy} handoff --request-id ID  transfer once to a terminal without launching it
 #   communicate codex  peer  <device> [name]     present a remote Codex as a native Claude peer
@@ -176,13 +178,13 @@ cmd_codex() {
   local sub="${1:-}"; shift || true
   case "$sub" in
     queue)  codex_queue "$@";;
-    run|result|owner|handoff) COMM_STATE="$COMM_STATE" exec python3 -I -B "$COMM_HOME/lib/codex_run.py" "$sub" "$@";;
+    run|submit|result|owner|handoff) COMM_STATE="$COMM_STATE" exec python3 -I -B "$COMM_HOME/lib/codex_run.py" "$sub" "$@";;
     ask)    codex_ask "$@";;
     peer)   codex_peer "$@";;
     unpeer) codex_unpeer "$@";;
     forget) codex_forget "$@";;
     probe)  codex_probe "$@" | comm_show_far;;
-    *) die "usage: communicate codex {queue|ask|run|result|owner|handoff|peer|unpeer|forget|probe} ...";;
+    *) die "usage: communicate codex {queue|ask|run|submit|result|owner|handoff|peer|unpeer|forget|probe} ...";;
   esac
 }
 
@@ -221,8 +223,8 @@ main() {
     codex)   cmd_codex "$@";;
     agy)
       case "${1:-}" in
-        run|result|owner|handoff) COMM_STATE="$COMM_STATE" exec python3 -I -B "$COMM_HOME/lib/agy_run.py" "$@";;
-        *) die "usage: communicate agy {run|result|owner|handoff} ...";;
+        run|submit|result|owner|handoff) COMM_STATE="$COMM_STATE" exec python3 -I -B "$COMM_HOME/lib/agy_run.py" "$@";;
+        *) die "usage: communicate agy {run|submit|result|owner|handoff} ...";;
       esac;;
     send)    peer_send "$@";;
     agents)    router_agents "$@";;

@@ -41,10 +41,12 @@ the request ID, recover the result and resume the latest completed turn.
 See [Antigravity consultations](ANTIGRAVITY-RUN.md) for permission scope,
 client requirements and the paired recall check.
 
-## Recover a busy follow-up
+## Recover a refused follow-up
 
 For either native provider, `resume_busy` means this attempt could not take
-the session lock and reserved no follow-up ID. After the lock clears, check
+the session lock. `workspace_changed` means the original bound directory
+could not be confirmed. Neither attempt reserved a follow-up ID.
+After the lock clears or the original directory is restored, check
 the follow-up's saved result and the previous request's owner. Retry the
 identical follow-up with the same ID only if the ID remains unknown and
 the native head still matches the previous request. For a changed head,
