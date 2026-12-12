@@ -4103,6 +4103,15 @@ def parser():
     reply.add_argument("message", nargs="*")
     receipt = commands.add_parser("receipt")
     receipt.add_argument("id")
+    reader = commands.add_parser("reader-status", allow_abbrev=False,
+                                 help="inspect one opt-in Codex dispatch locally without starting a reader")
+    reader.add_argument("id", help="exact message ID on the send receipt")
+    reader.add_argument("--hub", default=argparse.SUPPRESS, help="exact URL of the registered hub")
+    reader.add_argument("--bus", required=True, help="registered resume-on-mail Bus")
+    reader.add_argument("--target", required=True, help="recipient ID from the original send")
+    reader.add_argument("--wait", type=float, default=0, metavar="SECONDS",
+                        help="continue observing a matched pending item for up to this long")
+    reader.add_argument("--json", action="store_true", help="JSON is the only output")
     invite = commands.add_parser("invite")
     invite.add_argument("bus", nargs="?", default="general")
     invite.add_argument("--url", required=True)
@@ -4180,6 +4189,23 @@ def checked_device_name(name, flag):
 
 def run_command(args):
     cmd = args.command
+    if cmd == "reader-status":
+        import math
+        if not args.hub or args.hub == "local" or not args.target or not args.bus or not args.id:
+            raise BusError("supply the original message ID, --hub URL, --bus NAME and --target ID")
+        if not math.isfinite(args.wait) or args.wait < 0:
+            raise BusError("--wait must be a finite nonnegative number of seconds")
+        # state_dir() would initialize or chmod state. Read the exact configured
+        # path instead. The observer looks up only an existing opt-in dispatch.
+        root = os.environ.get("COMM_STATE") or str(
+            Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "communicate")
+        sys.path.insert(0, str(LIB))
+        try:
+            import codex_reader
+        finally:
+            del sys.path[0]
+        scope = codex_reader.Scope(Path(root).absolute() / "bus", args.hub, args.bus, args.target, args.id)
+        return codex_reader.status(scope, codex_dispatch, args.wait)
     # Before anything else runs, so a refused name starts no broker and sends nothing.
     if cmd == "connect" and args.device is not None:
         checked_device_name(args.device, "--device")

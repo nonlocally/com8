@@ -77,6 +77,50 @@ details and wait for a correlated reply. If the app server was absent,
 check for another reader and any pending work before opening the exact
 thread. Avoid reposting. The same message may already be waiting.
 
+### Check which message the reader picked up
+
+On the **recipient device**, use the hub URL, Bus, message ID and
+target agent ID from the same assignment. This experimental check
+needs a current registration made with `--resume-on-mail` and a matching
+local dispatch from this build. The owner can run it from another
+terminal. It uses the existing local Codex server and returns JSON.
+
+```sh
+com8 bus reader-status "$message_id" --hub "$hub_url" --bus "$team" \
+  --target "$worker_id" --json
+```
+
+| Observation | What it tells you |
+| --- | --- |
+| `dispatch=queued`, `reader=unknown` | The adapter received a queue acknowledgement. No usable reader observation is available. |
+| `assignment=pending` | The queue submission ID and exact frame digest match. `ahead` counts earlier items. |
+| `match=submission_and_client` | During this check the queued item and a turn were linked by client message ID and content. `assignment` reports the observed turn status. |
+| `match=content_only` | A recent input matches the frame. `observed_turn` describes that turn. The input alone cannot establish which submission produced it, so `assignment` stays `unknown`. |
+| `dispatch=unknown` | No matching local evidence. This is never a reason to repeat a send automatically. |
+
+Add `--wait 30` to follow a pending item in the **same invocation**
+for up to 30 seconds plus any in-flight read. A new invocation cannot
+recover the client ID after dequeue. Waiting ends on a terminal turn,
+a prompt for approval or input, or a loss of evidence. The reader can
+be active on earlier work. `reply=unchecked` in every case. Check the
+actual Bus response against the original message and conversation.
+
+The command starts no client, broker or worker. It never acknowledges
+mail or submits input. It reads the registered Codex home's default
+Unix socket. Only the experimental Codex CLI 0.177.1 interface has been
+exercised. It compares two observations of the queue and recent turns.
+The current reader handles up to eight pending entries and examines
+the first item of the four most recent turns. A missing server, changing
+data, unexpected shapes or an unsupported API may yield `unknown`.
+
+For an opted-in dispatch the adapter may retain a local queue ID, a
+digest of the framed message, time and a registration checksum beside
+the delivery receipt. No message text or prompt is added to this record.
+These fields stay off the hub. Lookup expires after 48 hours, with
+cleanup during worker pruning. A crash after normal delivery recording
+can leave no observation. Re-registration, retirement or a different
+Codex home can invalidate a link. Check ownership before reopening.
+
 ### Repeat without a provider account
 
 On macOS with Codex CLI 0.177.1, Python 3.12, Node 20+ and Bash,

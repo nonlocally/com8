@@ -27,6 +27,7 @@ a substitute agent or target another route silently.
 | `com8 bus agents --json` | Registered sessions on that broker (peer-authored names, descriptions, and device labels are sanitized/wrapped as untrusted). |
 | `com8 bus send ID --bus NAME [--from AGENT] -- MESSAGE` | Bus delivery with membership checks (`--from` accepts registered Claude, Codex, or mailbox agent names/IDs). |
 | `com8 bus reply MSG_ID [--from AGENT] -- ANSWER` | Reply within an existing bus conversation (`--from` accepts registered Claude, Codex, or mailbox agent names/IDs). |
+| `com8 bus reader-status MSG_ID --hub URL --bus NAME --target AGENT_ID [--wait SECONDS] [--json]` | On the receiving device, [inspect one opt-in Codex dispatch](IDLE-CONTINUITY.md#check-which-message-the-reader-picked-up). Reads existing local state and a running Codex server. An unconfirmed assignment stays unknown. |
 | `com8 bus retire [TARGET]` | Leave every bus, stop worker heartbeats/polling, clear any mailbox summary entry, and release registration quota. |
 | `com8 bus worker install\|uninstall\|status [--dry-run]` | Manage the supervised outbound bus worker (macOS `com.communicate.bus-worker` LaunchAgent or Linux `com8-bus-worker.service` systemd user unit). |
 | `com8 native codex run --request-id ID --dir DIR [--resume PRIOR_ID] [--model MODEL] [--effort LEVEL] --stdin` | Run a local read-only task and [save the answer and requested settings](CODEX-RUN.md). |
