@@ -105,6 +105,25 @@ class Submit(unittest.TestCase):
         self.assertEqual(self.send(lambda t: PROMPT if t < 2.4 else CLEAR), OBSERVED)
         self.assertEqual(self.elapsed, 4.3)
 
+    def test_footer_activity_is_not_output(self):
+        rule = "─" * 22
+        before = ["Earlier output", "› ", rule, "Starting workspace..."]
+        for footer in (before, [*before[:-1], "Starting workspace 2/3"],
+                       ["Earlier output", rule, "❯", rule, "Opus 5.5"],
+                       ["Earlier output", *PROMPT], PROMPT):
+            with self.subTest(footer=footer):
+                self.unknown(self.send(lambda t: footer if t < 2.4 else DRAFT, before=before))
+                self.assertEqual(self.elapsed, 6.3)
+                self.unknown(self.send([CLEAR] + [footer] * 4, before=before))
+        self.assertEqual(self.send([["New output", *before]] * 2, before=before), OBSERVED)
+
+    def test_disappearance_of_banner_or_draft_alone_is_inconclusive(self):
+        for before in (["Starting…"], DRAFT):
+            with self.subTest(before=before):
+                self.unknown(self.send([PROMPT] * 5, before=before))
+                self.assertEqual(self.send([PROMPT, CLEAR, CLEAR], before=before), OBSERVED)
+                self.assertEqual(self.elapsed, 2.7)
+
     def test_unchanged_shell_prompt_or_old_echo_stays_unknown(self):
         for before in (["bash-3.2$ "], ["dev@host % "], ["$ " + TASK, "output", "$ "]):
             self.unknown(self.send([before] * 5, before=before, command_name="bash"))

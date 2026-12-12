@@ -275,8 +275,9 @@ shell just because native messaging is unavailable. With the updated daemon,
 `seat send` stages text once and presses Enter at most once per attempt.
 The updated daemon refuses a blank or unreadable starting screen. Its
 `screen changed` result means two consecutive clear samples differed from
-the starting screen. An identical prompt stays unconfirmed, even if the
-client finished silently. Check the task result for confirmation. On
+the starting screen. In interactive clients both must show changed text
+above the prompt. A changing footer alone or a client that finishes silently
+can leave the send unconfirmed. Check the task result for confirmation. On
 `Submission unknown` (exit 2 or MCP error) the work may already be running.
 Inspect the seat and result before any retry. Never automatically repeat the
 text or Enter. Older daemons can still repeat Enter.

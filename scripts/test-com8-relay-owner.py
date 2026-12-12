@@ -346,6 +346,27 @@ class RelayOwner(unittest.TestCase):
         self.app._count_delivered.assert_called_once_with("reader", 1, 2)
         self.assertTrue(self.ent["seat_relay"])
 
+    def test_stale_prompt_above_rule_and_banner_cannot_advance_cursor(self):
+        before = ["› ", "─" * 22, "Starting workspace..."]
+        for banner in (before[-1], "Starting workspace 2/3"):
+            def after(msg):
+                if self.elapsed < 2.4:
+                    return [*before[:-1], banner]
+                return ["› " + msg[:28], msg[28:], "  ? for shortcuts"]
+            with self.subTest(banner=banner):
+                keys = self.replay_viewport("new", before, after)
+                self.assertEqual(len(keys), 2)
+                self.assertEqual(keys[-1], ("Enter",))
+                self.assertEqual(self.elapsed, 6.3)
+                self.app._count_delivered.assert_not_called()
+                self.assertFalse(self.ent["seat_relay"])
+        keys = self.replay_viewport("new", before, lambda _: before if self.elapsed < 2.4
+                                    else ["Task output", "›", "  ? for shortcuts"])
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(self.elapsed, 4.3)
+        self.app._count_delivered.assert_called_once_with("reader", 1, 2)
+        self.assertTrue(self.ent["seat_relay"])
+
     def test_idle_with_existing_input_or_permission_menu_gets_no_keys(self):
         blank = ["›", "  ? for shortcuts"]
         for before in (["Requesting permission for:", "❯ 1. Allow once"], ["Starting..."],

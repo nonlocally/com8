@@ -454,6 +454,10 @@ An identical prompt can mean the client has yet to process the input or
 that it finished without leaving any visible output. Either way, an unchanged
 screen gives `Submission unknown`. Returning to the original screen resets the
 count of consecutive clear samples. Whitespace changes alone do not count.
+For interactive clients, both samples must also show changed, nonempty text
+above the prompt. A different footer, a moving progress indicator below the
+prompt or a change to a horizontal rule cannot establish that. A banner or
+draft disappearing to leave only an empty prompt is also inconclusive.
 The receipt field `screen_changed: true` records a visible difference only.
 Unrelated output can change the screen too.
 

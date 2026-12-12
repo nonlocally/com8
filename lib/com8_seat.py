@@ -433,6 +433,17 @@ class SeatDriver:
         # compare in memory, never include a pane's contents in a receipt.
         return "".join("".join(lines).split())
 
+    @classmethod
+    def _agent_output(cls, lines):
+        # A progress indicator can animate below the same stale prompt
+        # while the client has yet to render the draft. Ignore the prompt,
+        # footer and horizontal rules when looking for changed output.
+        for index in range(len(lines) - 1, -1, -1):
+            if lines[index].strip() in ("›", "❯", ">"):
+                lines = lines[:index]
+                break
+        return cls._screen_text(line for line in lines if not re.fullmatch(r"─{3,}", line.strip()))
+
     @staticmethod
     def _relay_staging_matches(before, staged, message):
         # Some clients still show the original empty prompt at this point.
@@ -484,6 +495,7 @@ class SeatDriver:
                                         or not self._looks_clear(before, "") or not relay_guard()):
             raise SeatError("relay no longer has a clear, bound agent prompt")
         shell = cmd in _SHELLS
+        before_output = None if shell else self._agent_output(before)
         try:
             self._tmux("send-keys", "-t", seat, "-l", "--", msg, check=True)
         except (SeatUnavailable, UnicodeError):
@@ -515,6 +527,9 @@ class SeatDriver:
                     return submission_unknown(entered=True)
                 clear = (self._screen_text(frame) != baseline
                          and self._looks_clear(frame, probe, shell=shell))
+                if clear and not shell:
+                    output = self._agent_output(frame)
+                    clear = bool(output) and output != before_output
                 if clear and previous_clear:
                     return {"ok": True, "sent": True, "enter_acknowledged": True,
                             "screen_changed": True, "delivery_verified": False}
