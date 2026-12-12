@@ -33,12 +33,15 @@ terminal alone is insufficient. The seat driver's public contract normalizes new
 returns and tabs to spaces and strips control characters; this check uses one
 line containing quotes, shell metacharacters, a backslash and Unicode.
 
-For the second challenge, the controller starts a durable `ask`. In command mode
+For the second challenge, the controller starts a durable `ask --strict`. In command mode
 it reads the saved request and forwards it through `seat send`. CLI mode instead
 requires the request to arrive natively as a cross-session message in the exact
 provider transcript, with no manual forwarding fallback. The model calls the installed MCP
 `com8_reply` with the exact supplied token, identity and payload. Passing requires
-that recorded tool call, matching reply bytes and the resolved correlation ID.
+that recorded tool call and an explicit local reply with `strict` and `correlated`
+both true, `via` set to null, and the seat name as both target and declared sender.
+The reply bytes and correlation ID must match the challenge and its saved token.
+An ordinary message can carry the outgoing correlation ID and still fail this check.
 The command mode's explicit controller handoff does not qualify autonomous
 mailbox delivery or native session adoption. Neither mode qualifies desktop
 wake, cross-device communication or resume.

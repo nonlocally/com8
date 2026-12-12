@@ -1,0 +1,53 @@
+# Worker results and reliable replies
+
+**Unreleased.** Several development builds share the version string `0.7.1`.
+Use the source commit and archive checksum to identify the build. Qualify one
+archive containing all three changes before relying on its results.
+
+## Recover a Codex result
+
+Run a bounded read-only task with `com8 native codex run` or MCP `codex_run`.
+Keep the request ID. After a disconnect, `com8 native codex result` or
+`codex_result` reads the saved status and answer without launching another
+worker. A follow-up uses a fresh request ID, the previous request ID and the
+same project directory. See [Codex tasks](CODEX-RUN.md) for client lookup,
+timeouts and exact thread checks. A queued message can still require an
+explicit resume. Record who sent a reply if a controller relayed the answer.
+
+For Bus replies, save the send receipt. The [mailbox](CLI.md) now retains
+the original target, parent and correlation version. Match the hub, bus,
+receiving mailbox, worker ID, conversation and parent before acknowledging.
+Require integer version 1 on both records. Older mail with missing fields
+remains readable but cannot establish this match.
+
+## Check the seat before assigning work
+
+Claude launch verification observes the pane and its live session without
+typing into prompts. If a launch is blocked or times out, inspect the
+original seat. Once ready, use `com8 spawn NAME --recheck --json`.
+Managed mail waits for a verified route. A stale consultation is quarantined
+so later mail can proceed. Restart and keyboard relay require evidence that
+the server and pane still belong to the recorded session. Older bindings may
+require inspection and a new explicit relay binding. See [seat handling](CLI.md).
+
+## Require an explicit answer
+
+Use `com8 ask --strict NAME --from ASKER --timeout 90 --json -- QUESTION`
+or set `strict` to true on MCP `com8_ask`. Verify both `strict` and
+`correlated`, the declared sender, target and return route. Claude and
+Codex consultations also require an explicit reply. Ordinary asks still
+accept plain mail and label it `correlated: false`. Names are self-reported.
+Strict matching alone cannot authenticate an operator or prove model authorship.
+
+## Upgrade and verification
+
+Keep the CLI, MCP server and daemon on the same qualified build. A client
+can refuse an older daemon that lacks a guarded operation. Coordinate an
+upgrade with the owners of active sessions before changing running services.
+
+Run [installed qualification](INSTALLED-QUALIFICATION.md) against the exact
+archive with the previous runtime supplied for upgrade and rollback coverage.
+The offline checks use synthetic Bus envelopes and a private local daemon.
+[Live seat acceptance](SEAT-PROVIDER-QUALIFICATION.md), real Codex execution,
+cross-device delivery and deployed broker compatibility require separate
+evidence.
