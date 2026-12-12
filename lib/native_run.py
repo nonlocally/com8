@@ -230,16 +230,21 @@ def run(root, args, message, provider):
 
 def main(provider):
     parser = argparse.ArgumentParser(prog="communicate " + provider.key, allow_abbrev=False)
-    parser.add_argument("action", choices=["run", "result", "_execute"])
-    parser.add_argument("--request-id", required=True, type=request_id)
-    if sys.argv[1:2] != ["result"]:
-        parser.add_argument("--dir", required=True)
-        parser.add_argument("--resume", type=request_id)
-        parser.add_argument("--timeout", default=120, type=int)
-        provider.configure(parser)
-        parser.add_argument("--stdin", action="store_true")
-        parser.add_argument("--stdin-bytes", type=int, help=argparse.SUPPRESS)
-        parser.add_argument("message", nargs="?")
+    # Python 3.9 can consume an optional positional alongside the action before
+    # seeing the options and the literal message after --. Parse the action first.
+    actions = parser.add_subparsers(dest="action", required=True)
+    for action in ("run", "result", "_execute"):
+        command = actions.add_parser(action, allow_abbrev=False)
+        command.add_argument("--request-id", required=True, type=request_id)
+        if action == "result":
+            continue
+        command.add_argument("--dir", required=True)
+        command.add_argument("--resume", type=request_id)
+        command.add_argument("--timeout", default=120, type=int)
+        provider.configure(command)
+        command.add_argument("--stdin", action="store_true")
+        command.add_argument("--stdin-bytes", type=int, help=argparse.SUPPRESS)
+        command.add_argument("message", nargs="?")
     args = parser.parse_args()
     try:
         if args.action == "result":

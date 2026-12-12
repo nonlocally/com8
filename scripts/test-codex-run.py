@@ -125,6 +125,17 @@ class RunTest(unittest.TestCase):
         path = self.root / "calls"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
+    def test_literal_option_names_are_messages_after_separator(self):
+        for index, text in enumerate(("--help", "--stdin", "--timeout=1", "--")):
+            with self.subTest(text=text):
+                self.assertTrue(self.cli("literal-" + str(index), text, "--timeout", "5")["ok"])
+                self.assertEqual(self.calls()[-1][1], text)
+        for args in (self.cmd("bad", "message", "--stdin"), self.cmd("bad", "one") + ["two"]):
+            result = subprocess.run(args, env=self.env, cwd=self.work, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 2)
+        self.assertEqual(len(self.calls()), 4)
+        self.assertFalse((self.records / "bad.json").exists())
+
     def test_recover_resume_and_replay(self):
         task = "--help $(false) 'secret'\nΩ"
         first = self.cli("a", task)
