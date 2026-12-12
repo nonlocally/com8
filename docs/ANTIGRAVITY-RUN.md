@@ -48,11 +48,11 @@ and the receipt makes no claim about effective reasoning effort.
   continuations and checks the precise UUID and the next turn number. A stale
   predecessor, a missing local pointer or a concurrent continuation fails.
   Older answers remain readable.
-* Keep other clients from advancing this conversation. COM8 checks the
-  reported turn after launch. A skipped turn, interruption or timeout can
-  leave the provider ahead of the saved answer. Inspect the provider state
-  before proceeding. A failed request stays failed. COM8 never selects the
-  latest conversation by recency or silently starts over.
+* [Transfer ownership](NATIVE-HANDOFF.md) before opening a terminal.
+  Antigravity reports the turn count after submission. COM8 cannot detect
+  uncoordinated external turns in advance. After a skipped turn, interruption
+  or timeout, check the pending request and reconcile any effects. An
+  uncertain outcome blocks further continuation, including with a new ID.
 * If the caller disappears, look up the request first. A `running` result
   has no answer yet. A partial MCP message is rejected before execution.
   An unknown ID alone cannot establish that a different client is idle.

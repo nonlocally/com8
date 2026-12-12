@@ -366,7 +366,13 @@ bus.deliver(record, deliveries[0])
             schemas = {tool["name"]: tool["inputSchema"] for tool in client.rpc("tools/list", {})["tools"]}
             names = schemas.keys()
             require({"com8_claim", "com8_send", "com8_inbox", "com8_status", "bus_status", "route",
-                     "codex_run", "codex_result", "agy_run", "agy_result", "com8_ask"} <= names, "combined MCP tools missing")
+                     "codex_run", "codex_result", "agy_run", "agy_result", "com8_ask",
+                     "native_owner", "native_handoff"} <= names, "combined MCP tools missing")
+            for name in ("native_owner", "native_handoff"):
+                schema = schemas[name]
+                require(set(schema.get("required", [])) == {"provider", "request_id"}
+                        and set(schema["properties"]["provider"].get("enum", [])) == {"codex", "agy"},
+                        "installed MCP lacks provider-specific native ownership checks")
             require(schemas["com8_ask"]["properties"].get("strict", {}).get("type") == "boolean",
                     "installed com8_ask does not advertise strict replies")
             require("com8_ask_strict" in names and "strict" not in schemas["com8_ask_strict"].get("required", []),

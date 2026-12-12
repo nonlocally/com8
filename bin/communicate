@@ -17,6 +17,8 @@
 #   communicate codex  result --request-id ID     recover a local read-only run
 #   communicate agy    run --request-id ID --dir ABS [--resume PRIOR_ID] [--model ID] --stdin
 #   communicate agy    result --request-id ID    recover a local Antigravity turn
+#   communicate {codex|agy} owner --request-id ID    inspect local session ownership
+#   communicate {codex|agy} handoff --request-id ID  transfer once to a terminal without launching it
 #   communicate codex  peer  <device> [name]     present a remote Codex as a native Claude peer
 #   communicate codex  unpeer <device|all>
 #   communicate codex  forget <device|all>
@@ -174,13 +176,13 @@ cmd_codex() {
   local sub="${1:-}"; shift || true
   case "$sub" in
     queue)  codex_queue "$@";;
-    run|result) COMM_STATE="$COMM_STATE" exec python3 -I -B "$COMM_HOME/lib/codex_run.py" "$sub" "$@";;
+    run|result|owner|handoff) COMM_STATE="$COMM_STATE" exec python3 -I -B "$COMM_HOME/lib/codex_run.py" "$sub" "$@";;
     ask)    codex_ask "$@";;
     peer)   codex_peer "$@";;
     unpeer) codex_unpeer "$@";;
     forget) codex_forget "$@";;
     probe)  codex_probe "$@" | comm_show_far;;
-    *) die "usage: communicate codex {queue|ask|run|result|peer|unpeer|forget|probe} ...";;
+    *) die "usage: communicate codex {queue|ask|run|result|owner|handoff|peer|unpeer|forget|probe} ...";;
   esac
 }
 
@@ -219,8 +221,8 @@ main() {
     codex)   cmd_codex "$@";;
     agy)
       case "${1:-}" in
-        run|result) COMM_STATE="$COMM_STATE" exec python3 -I -B "$COMM_HOME/lib/agy_run.py" "$@";;
-        *) die "usage: communicate agy {run|result} ...";;
+        run|result|owner|handoff) COMM_STATE="$COMM_STATE" exec python3 -I -B "$COMM_HOME/lib/agy_run.py" "$@";;
+        *) die "usage: communicate agy {run|result|owner|handoff} ...";;
       esac;;
     send)    peer_send "$@";;
     agents)    router_agents "$@";;

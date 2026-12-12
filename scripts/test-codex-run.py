@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import uuid
 
 
 CLI = Path(__file__).resolve().parents[1] / "bin/com8"
@@ -18,6 +19,7 @@ from pathlib import Path
 
 home = Path.home()
 mode = os.environ.get("MODE", "good")
+THREAD = os.environ.get("FAKE_THREAD_ID", THREAD)
 argv = sys.argv[1:]
 assert argv[0] == "exec" and argv[-1] == "-"
 assert argv[argv.index("--sandbox") + 1] == "read-only"
@@ -128,6 +130,7 @@ class RunTest(unittest.TestCase):
     def test_literal_option_names_are_messages_after_separator(self):
         for index, text in enumerate(("--help", "--stdin", "--timeout=1", "--")):
             with self.subTest(text=text):
+                self.env["FAKE_THREAD_ID"] = str(uuid.uuid4())
                 self.assertTrue(self.cli("literal-" + str(index), text, "--timeout", "5")["ok"])
                 self.assertEqual(self.calls()[-1][1], text)
         for args in (self.cmd("bad", "message", "--stdin"), self.cmd("bad", "one") + ["two"]):
@@ -184,8 +187,9 @@ class RunTest(unittest.TestCase):
     def test_consistent_or_absent_turn_ids(self):
         for mode in ("exact-turn", "legacy", "item-only"):
             with self.subTest(mode=mode):
+                thread = self.env["FAKE_THREAD_ID"] = str(uuid.uuid4())
                 result = self.cli(mode, "check", mode=mode)
-                self.assertEqual((result["thread_id"], result["reply"]), (THREAD, "ok ✓"))
+                self.assertEqual((result["thread_id"], result["reply"]), (thread, "ok ✓"))
                 self.assertEqual(self.cli(mode), result)
 
     def test_no_silent_fallback(self):
@@ -195,9 +199,33 @@ class RunTest(unittest.TestCase):
         self.assertIn("completed", self.cli("retry", "next", "--resume", "mismatch", rc=1)["error"])
         self.assertIn("unknown", self.cli("x", "next", "--resume", "missing", rc=1)["error"])
         self.cli("y", "next", "--dir", str(self.root), "--resume", "seed", rc=1)
-        next((self.root / ".codex/sessions").glob("*.jsonl")).unlink()
-        self.assertIn("unavailable", self.cli("z", "next", "--resume", "seed", rc=1)["error"])
+        self.assertIn("uncertain", self.cli("z", "next", "--resume", "seed", rc=1)["error"])
         self.assertEqual(len(self.calls()), 2)
+
+    def test_external_turn_and_missing_or_ambiguous_session_block_before_launch(self):
+        original = self.cli("seed", "task")
+        session = next((self.root / ".codex/sessions").glob("*.jsonl"))
+        duplicate = session.with_name("extra-" + THREAD + ".jsonl")
+        duplicate.touch()
+        self.assertIn("unavailable", self.cli("duplicate", "next", "--resume", "seed", rc=1)["error"])
+        duplicate.unlink()
+        session.write_text("external terminal appended a turn\n")
+        self.assertIn("changed", self.cli("drift", "next", "--resume", "seed", rc=1)["error"])
+        transfer = subprocess.run([CLI, "native", "codex", "handoff", "--request-id", "seed"],
+                                  cwd=self.work, env=self.env, capture_output=True, timeout=5)
+        self.assertEqual(transfer.returncode, 1)
+        self.assertIn("changed", json.loads(transfer.stdout)["error"])
+        session.unlink()
+        self.assertIn("unavailable", self.cli("gone", "next", "--resume", "seed", rc=1)["error"])
+        self.assertEqual(self.cli("seed"), original)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_old_record_without_guard_is_readable_only(self):
+        original = self.cli("seed", "task")
+        (self.records / ("thread." + THREAD + ".head")).unlink()
+        self.assertIn("owner", self.cli("stale", "next", "--resume", "seed", rc=1)["error"])
+        self.assertEqual(self.cli("seed"), original)
+        self.assertEqual(len(self.calls()), 1)
 
     def test_missing_tools_and_workspace(self):
         self.provider.unlink()

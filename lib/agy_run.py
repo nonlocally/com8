@@ -8,8 +8,7 @@ import shutil
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from native_run import (Provider, RunError, lock, main, nonempty, process, read_record,
-                        save, unique_fields, valid_thread)
+from native_run import Provider, RunError, main, nonempty, process, unique_fields, valid_thread
 
 
 def local_agy():
@@ -105,19 +104,13 @@ class Antigravity(Provider):
         return (type(record["num_turns"]) is int and record["num_turns"] >= 1
                 and nonempty(record["model"]))
 
-    def invoke(self, root, workspace, message, args, parent):
-        # The shared runner holds this conversation's lock for a resume.
-        # Treat a prior request as one specific predecessor, not a loose
-        # pointer to whichever turn happened most recently.
-        if parent:
-            head = root / ("thread." + parent["conversation_id"] + ".head")
-            previous = read_record(head)
-            if (not previous or type(previous.get("num_turns")) is not int
-                    or previous != {k: parent[k] for k in ("request_id", "num_turns", "conversation_id")}):
-                raise RunError("resume requires the latest local Antigravity request for this conversation")
-        binary = local_agy()
-        if not binary:
-            raise RunError("agy is unavailable on PATH")
+    binary = staticmethod(local_agy)
+
+    def terminal(self, binary, record):
+        return [binary, "--mode", "plan", "--sandbox",
+                "--conversation", record["conversation_id"]]
+
+    def invoke(self, binary, workspace, message, args, parent):
         cmd = [binary, "--mode", "plan", "--sandbox", "--disable-slash-commands",
                "--input-format", "stream-json", "--output-format", "stream-json",
                *self.options(args)]
@@ -130,18 +123,6 @@ class Antigravity(Provider):
             "role": "user", "content": message.decode("utf-8")}}).encode("ascii") + b"\n"
         response = process(cmd, workspace, task, args.timeout, "agy",
                            lambda events: completed_turn(events, workspace, args.model, parent))
-        session = response["conversation_id"]
-        marker = dict(request_id=args.request_id, conversation_id=session, num_turns=response["num_turns"])
-        # Advance before publishing the reply. On interruption an unavailable
-        # head blocks a second continuation from the same predecessor.
-        if parent:
-            save(head, marker)
-        else:
-            head = root / ("thread." + session + ".head")
-            with lock(head.with_suffix(".lock")) as acquired:
-                if not acquired or read_record(head) is not None:
-                    raise RunError("Antigravity reused a known conversation")
-                save(head, marker)
         return response
 
 

@@ -70,10 +70,12 @@ is fingerprinted, though Codex can retain it in its own session history.
 ## Continue an exact thread
 
 Wait for completion. Use a new ID for the next turn and point `--resume`
-at the previous **request ID**. Keep the same project directory. Submit
-one turn at a time per thread. The lock coordinates runs sharing the same
-COM8 state. Other clients and queued messages can advance the thread. An
-older request ID resumes the current conversation at that UUID.
+at the latest completed **request ID**. Keep the same project directory.
+COM8 serializes native work sharing its state directory. It checks the
+local session file for changes and refuses an older predecessor.
+Before opening a terminal, [transfer ownership](NATIVE-HANDOFF.md).
+You can recover the answer after transfer. Further native work requires
+a fresh session with an explicit summary.
 
 ```sh
 followup="review-$(uuidgen)"

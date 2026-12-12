@@ -1,4 +1,5 @@
 """One local Codex turn per request ID, independent of the legacy ask cache."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -62,29 +63,35 @@ def completed_turn(stream, expected):
     return thread, answer
 
 
-def invoke(workspace, message, timeout, expected):
-    binary = local_codex()
-    if not binary:
-        raise RunError("codex is unavailable on PATH")
-    cmd = [binary, "exec", "--ignore-user-config", "--sandbox", "read-only",
-           "--json", "--skip-git-repo-check"]
-    if expected:
-        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-        if not any(p.is_file() for p in (home / "sessions").glob("**/*-" + expected + ".jsonl")):
-            raise RunError("prior Codex session is unavailable locally")
-        cmd += ["resume", expected]
-    return process(cmd + ["-"], workspace, message, timeout, "codex exec",
-                   lambda events: completed_turn(events, expected))
-
-
 class Codex(Provider):
     key = "codex"
     title = "Codex"
     session_key = "thread_id"
+    binary = staticmethod(local_codex)
 
-    def invoke(self, root, workspace, message, args, parent):
+    def checkpoint(self, session):
+        # An external terminal can append a turn without telling COM8.
+        # Compare file identity and metadata without copying the transcript.
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
+        paths = list((home / "sessions").glob("**/*-" + session + ".jsonl"))
+        if len(paths) != 1 or paths[0].is_symlink() or not paths[0].is_file():
+            return None
+        info = paths[0].stat()
+        stamp = [str(paths[0]), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+        return hashlib.sha256(json.dumps(stamp).encode()).hexdigest()
+
+    def terminal(self, binary, record):
+        return [binary, "resume", "--no-daemon", "--include-non-interactive",
+                "--sandbox", "read-only", "-C", record["dir"], record["thread_id"]]
+
+    def invoke(self, binary, workspace, message, args, parent):
         expected = parent["thread_id"] if parent else None
-        thread, answer = invoke(workspace, message, args.timeout, expected)
+        cmd = [binary, "exec", "--ignore-user-config", "--sandbox", "read-only",
+               "--json", "--skip-git-repo-check"]
+        if expected:
+            cmd.extend(["resume", expected])
+        thread, answer = process(cmd + ["-"], workspace, message, args.timeout, "codex exec",
+                                 lambda events: completed_turn(events, expected))
         return dict(thread_id=thread, reply=answer)
 
 

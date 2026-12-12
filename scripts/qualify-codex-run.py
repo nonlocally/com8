@@ -250,6 +250,20 @@ def qualify(cli, root, seconds, worker_reply=False, seat=None):
     elapsed("first_turn", started)
     try:
         begin = time.monotonic()
+        if worker_reply:
+            # Both the attached TUI and the direct exec with a bounded MCP
+            # tool set advance the provider outside the native runner.
+            grant = call("native", "codex", "handoff", "--request-id", first)
+            require(grant.get("status") == "transferred" and grant.get("owner") == "terminal"
+                    and grant.get("workspace_bound") is True
+                    and grant.get("head_request_id") == grant.get("request_id") == first
+                    and grant.get("thread_id") == thread and grant.get("dir") == str(work)
+                    and grant.get("terminal_argv") == [
+                        binary, "resume", "--no-daemon", "--include-non-interactive",
+                        "--sandbox", "read-only", "-C", str(work), thread],
+                    "invalid Codex ownership transfer")
+            elapsed("handoff", begin)
+            begin = time.monotonic()
         hub = bus("status", "--json")["hub"]
         require(re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", hub), "expected loopback broker")
         scope = ["--bus", "run-check"]
