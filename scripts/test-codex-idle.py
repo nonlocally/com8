@@ -297,6 +297,9 @@ class IdleReply(unittest.TestCase):
             with self.subTest(field=key), self.assertRaises(idle["Failure"]):
                 self.observe(seat)
             self.assertNotIn("new_turn", seat.report)
+            self.assertNotIn("timeout_stage", seat.report)
+            self.assertIs(seat.report["start_time_verified"], key == "completion")
+            self.assertNotIn("turn_trigger", seat.report)
 
     def test_after_send_wait_for_newline_before_qualifying(self):
         seat = self.observer()
@@ -328,10 +331,48 @@ class IdleReply(unittest.TestCase):
                 seat.verify = verify
                 if valid:
                     self.assertEqual(self.observe(seat), self.receipt)
+                    self.assertIs(seat.report["new_turn"], True)
+                    self.assertNotIn("timeout_stage", seat.report)
                 else:
                     with self.assertRaises(idle["Failure"]):
                         self.observe(seat)
-                    self.assertFalse(seat.report["new_turn"])
+                    self.assertIs(seat.report["new_turn"], False)
+                    self.assertEqual(seat.report["timeout_stage"], "start" if times[0] >= 30 else "completion")
+                    self.assertNotIn("turn_trigger", seat.report)
+                    self.assertNotIn("user_role_frames", seat.report)
+                self.assertIs(seat.report["start_time_verified"], times[0] < 30)
+                self.assertEqual(seat.report.get("start_record_ms_after_send_bound"),
+                                 376.543 if times[0] < 30 else None)
+
+    def test_start_timeout_clears_earlier_success_and_ignores_unterminated_start(self):
+        seat, rows = self.observer(), self.timed_rows()
+        seat.log.write_bytes(seat.prefix_bytes + encode(rows))
+        self.assertEqual(self.observe(seat), self.receipt)
+        for tail in (b"", encode(rows[:1])[:-1]):
+            seat.log.write_bytes(seat.prefix_bytes + tail)
+            with self.subTest(length=len(tail)), patch.object(idle["time"], "sleep"), \
+                    patch.object(idle["time"], "monotonic", side_effect=[0, 0, 1, 30]), \
+                    self.assertRaisesRegex(idle["Failure"], "30 seconds"):
+                self.observe(seat)
+            self.assertEqual(seat.report, dict(queue="accepted", start_time_verified=False,
+                                               new_turn=False, timeout_stage="start"))
+
+    def test_start_at_exact_bound_with_no_completion_does_not_attribute_a_reply(self):
+        seat, rows = self.observer(), self.timed_rows()
+        rows[0]["timestamp"] = "2026-01-01T00:00:00.123456789Z"
+        rows[0]["payload"]["turn_attribution"]["turn_trigger"] = "user"
+        seat.log.write_bytes(seat.prefix_bytes + encode(rows[:1]) + b"{")
+        with patch.object(idle["time"], "sleep"), \
+                patch.object(idle["time"], "monotonic", side_effect=[0, 0, 1, 90]), \
+                self.assertRaisesRegex(idle["Failure"], "90 seconds"):
+            self.observe(seat)
+        self.assertEqual(seat.report, dict(queue="accepted", start_time_verified=True,
+                                           start_record_ms_after_send_bound=0.0,
+                                           new_turn=False, timeout_stage="completion"))
+        seat.log.write_bytes(seat.prefix_bytes + encode(self.timed_rows()))
+        self.assertEqual(self.observe(seat), self.receipt)
+        self.assertNotIn("timeout_stage", seat.report)
+        self.assertEqual(seat.report["turn_trigger"], "queue")
 
     def test_observer_reports_one_user_frame_only_after_validating_context(self):
         seat, rows = self.observer(), self.timed_rows()
