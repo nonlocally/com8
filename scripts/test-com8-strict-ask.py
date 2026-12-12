@@ -405,6 +405,24 @@ class StrictAsk(unittest.TestCase):
                 request.assert_called_once_with({"op": "ask", "to": "bob", "text": " ".join(literal),
                                                  "from": "alice", "timeout": 7}, timeout=22)
 
+    def test_named_strict_command_checks_the_daemons_device_for_qualified_targets(self):
+        for target, via, ok in (("bob@Home", None, True), ("bob@east", "east", True),
+                                ("bob@Home", "east", False), ("bob@east", None, False),
+                                ("bob@east", "west", False)):
+            with self.subTest(target=target, via=via), contextlib.redirect_stdout(io.StringIO()) as out, \
+                    patch.object(com8, "_call", side_effect=[
+                        {"ok": True, "device": "Home"}, {"ok": True, "via": via}]) as send:
+                status = com8.cli_call(["ask-strict", "--json", "--", target, "question"])
+                self.assertEqual([c.args[0]["op"] for c in send.call_args_list], ["user", "ask-strict"])
+                result = json.loads(out.getvalue())
+                self.assertEqual((status, result["ok"]), (int(not ok), ok))
+                if ok:
+                    self.assertEqual(result["local_device"], "Home")
+        for refusal in ({"ok": False}, {"ok": True, "device": ""}):
+            with patch.object(com8, "_call", return_value=refusal) as call, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(com8.cli_call(["ask-strict", "bob@east", "--json", "--", "question"]), 1)
+                call.assert_called_once_with({"op": "user"})
+
     def test_cli_does_not_retry_on_an_older_daemon_or_parse_literal_flags(self):
         for command, op in ((["ask-strict"], "ask-strict"), (["ask", "--strict"], "ask-strict"), (["ask"], "ask")):
             denied = {"ok": False, "err": "unknown op: " + op}

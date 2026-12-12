@@ -261,11 +261,14 @@ const askTool = (required) => ({
     // A local name may be self-qualified. A bare proxy may return over a
     // link, and fleets qualify the sender with that link's local name.
     const route = r?.via === null ? r.from === worker
-      : typeof r?.via === "string" && r.via.trim() && (!device || device === r.via)
+      : typeof r?.via === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(r.via)
         && (r.from === worker || r.from === worker + "@" + r.via);
+    const pinned = !device || (typeof r?.local_device === "string" && r.local_device.trim()
+      && r.via === (r.local_device === device ? null : device));
     if (r?.ok !== true || r.strict !== true || r.correlated !== true || r.reply_mode !== "explicit"
-        || r.target !== a.target || !route
-        || typeof r.corr !== "string" || !r.corr.trim() || typeof r.reply !== "string" || !r.reply.trim()) {
+        || r.target !== a.target || !route || !pinned
+        || typeof r.corr !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(r.corr)
+        || typeof r.reply !== "string" || !r.reply.trim()) {
       throw new Error("No verified strict reply. Inspect the inbox before retrying.");
     }
     return out;

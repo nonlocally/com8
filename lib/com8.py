@@ -7822,11 +7822,26 @@ def cli_call(argv):
                      "[--strict] [--json] -- <question...>")
         # The blocking ask holds the control connection; give the socket slack.
         # A separate op lets older daemons refuse strict asks before sending.
+        local_device = None
+        if not error and op == "ask-strict" and "@" in rest[0]:
+            # The daemon's device can differ from the caller's environment.
+            # The read-only user operation does not probe seats like status.
+            info = _call({"op": "user"})
+            local_device = info.get("device")
+            if info.get("ok") is not True or not isinstance(local_device, str) or not local_device.strip():
+                error = "cannot verify the local device before a qualified strict ask"
         if error:
             r = {"ok": False, "err": error}
         else:
             r = _call({"op": "ask-strict" if strict else "ask", "to": rest[0], "text": " ".join(rest[1:]),
                        "from": frm, "timeout": timeout}, timeout=timeout + 15)
+            if local_device and r.get("ok"):
+                device = rest[0].split("@", 1)[1]
+                expected = None if device == local_device else device
+                if "via" not in r or r["via"] != expected:
+                    r = {"ok": False, "err": "strict reply route mismatch. Inspect the inbox before retrying"}
+                else:
+                    r["local_device"] = local_device
         if want_json:
             print(json.dumps(r))
         elif r.get("ok"):

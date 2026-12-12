@@ -36,6 +36,7 @@ def check_local_reply(reply, name, token, answer, *, device=None):
     require(isinstance(reply, dict) and reply.get("ok") is True and reply.get("reply") == answer
             and reply.get("from") == name and reply.get("target") == target and "via" in reply and reply["via"] is None,
             "durable reply bytes, declared sender or local route do not match")
+    require(not device or reply.get("local_device") == device, "unexpected strict ask device")
     require(reply.get("strict") is True and reply.get("correlated") is True
             and reply.get("reply_mode") == "explicit" and reply.get("corr") == token.rsplit("~", 1)[1],
             "expected explicit strict reply matching the saved token")

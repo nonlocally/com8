@@ -16,10 +16,11 @@ class InstalledReplies(unittest.TestCase):
                   "strict": True, "correlated": True, "reply_mode": "explicit",
                   "corr": "request", "reply": "answer"}
         check(result)
-        checks["check_local_reply"](dict(result, target="worker@local"), "worker",
+        checks["check_local_reply"](dict(result, target="worker@local", local_device="local"), "worker",
                                     "asker@local~request", "answer", device="local")
         with self.assertRaises(RuntimeError):
-            checks["check_local_reply"](result, "worker", "asker@local~request", "answer", device="local")
+            checks["check_local_reply"](dict(result, target="worker@local", local_device="remote"), "worker",
+                                        "asker@local~request", "answer", device="local")
         for key in result:
             with self.subTest(missing=key), self.assertRaises(RuntimeError):
                 check({k: v for k, v in result.items() if k != key})
