@@ -416,9 +416,12 @@ def run(root, args, message, provider, receipt=None):
                     prior_head = current(head, parent, provider, changing=True)
                 workspace_id = workspace_identity(workspace, prior_head)
                 if workspace_id is None:
-                    # No attempt was made. Restoring the original directory
-                    # permits the same request ID to be used again.
-                    return dict(record, status="failed", error="workspace changed, missing or unbound")
+                    # Only a bound resume can retry after restoring the original.
+                    # This refusal precedes both reservation and provider launch.
+                    refusal = dict(record, status="failed", error="workspace changed, missing or unbound")
+                    if prior_head and "workspace_id" in prior_head:
+                        refusal["error_code"] = "workspace_changed"
+                    return refusal
                 save(path, record)
                 if parent:
                     # A provider may advance even if its response is lost.

@@ -108,6 +108,35 @@ class SubmitChecks:
         self.assertIn("terminal", self.call("submit", "again", "--resume", "next", rc=1)["error"])
         self.assertEqual(len(self.fake.calls()), 2)
 
+    def test_swap_after_owner_read_refuses_before_reserving(self):
+        first = self.call("run", "first")
+        head = self.fake.records / ("thread." + first[self.session_key] + ".head")
+        before = head.read_bytes()
+        args = ("--resume", "first", *self.options)
+        self.assertIs(self.call("owner", "first")["workspace_current"], True)
+        project = self.fake.work
+        original = project.with_name("original")
+        project.rename(original)
+        project.mkdir()
+        refused = self.call("submit", "next", *args, rc=1)
+        expected = dict(request_id="next", dir=str(project), resume="first", ok=False, status="failed",
+                        error_code="workspace_changed", error="workspace changed, missing or unbound")
+        if self.provider == "codex":
+            expected.update(requested_model=self.model, requested_effort="xhigh")
+        self.assertEqual(refused, expected)
+        self.assertIs(refused["ok"], False)
+        self.assertEqual(self.call("result", "next", rc=1)["error"], "unknown request ID")
+        self.assertEqual(head.read_bytes(), before)
+        self.assertEqual(self.call("result", "first"), first)
+        self.assertEqual(len(self.fake.calls()), 1)
+        project.rmdir()
+        original.rename(project)
+        self.assertIs(self.call("owner", "first")["workspace_current"], True)
+        self.assertEqual(self.call("submit", "next", *args)["status"], "reserved")
+        self.assertEqual(self.finish("next")[self.session_key], first[self.session_key])
+        self.assertNotIn("error_code", self.call("submit", "next", *args, rc=1))
+        self.assertEqual(len(self.fake.calls()), 2)
+
     def test_bad_input_and_missing_provider_never_reserve(self):
         for task in (TASK[:-1], TASK + b"x"):
             self.assertEqual(self.call("submit", "new", rc=1, task=task)["error"], "incomplete task input")

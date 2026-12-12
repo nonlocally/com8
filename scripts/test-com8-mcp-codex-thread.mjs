@@ -228,8 +228,13 @@ try {
       const owner = await getJSON("native_owner", key);
       assert.equal(owner.workspace_bound, true);
       assert.equal(owner.workspace_current, false);
-      await refused("native_handoff", key);
-      await refused(provider + "_run", { ...followup, request_id: "replaced_project" });
+      assert(!("error_code" in await refused("native_handoff", key)));
+      for (const action of ["run", "submit"]) {
+        const failure = await refused(provider + "_" + action, followup);
+        assert.equal(failure.error_code, "workspace_changed");
+        assert.equal(failure.resume, prior.request_id);
+        assert.equal(failure.dir, project);
+      }
       assert.deepEqual(await getJSON(provider + "_result", { request_id: prior.request_id }), prior);
       assert.equal(readFileSync(launches, "utf8"), before, provider + " ran in a replacement project");
     } finally {

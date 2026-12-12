@@ -49,7 +49,8 @@ and the receipt makes no claim about effective reasoning effort.
   in the same directory. Use a fresh request ID each time. COM8 serializes
   continuations and checks the precise UUID and the next turn number. A stale
   predecessor, a missing local pointer or a concurrent continuation fails.
-  Older answers remain readable. If `error_code` is `resume_busy`,
+  Older answers remain readable. If `error_code` is `resume_busy` or
+  `workspace_changed`, wait for the lock or restore the original folder, then
   [check the result and ownership](NATIVE-HANDOFF.md#recover-after-a-disconnect)
   before retrying the same follow-up ID.
 * [Transfer ownership](NATIVE-HANDOFF.md) before opening a terminal.

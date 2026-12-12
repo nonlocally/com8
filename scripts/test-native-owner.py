@@ -125,8 +125,8 @@ class OwnershipChecks:
         self.assertEqual(self.ownership("handoff", "seed")["owner"], "terminal")
         self.assertEqual(len(self.fixture.calls()), 1)
 
-    def check_workspace_refused(self, before, key="retry"):
-        self.ownership("handoff", "seed", refused=True)
+    def check_workspace_refused(self, before, key="retry", *, changed=False):
+        self.assertNotIn("error_code", self.ownership("handoff", "seed", refused=True))
         self.assertEqual(self.head.read_bytes(), before)
         # Run outside the project so a regular file at its path reaches the
         # CLI's preflight instead of failing in the test's chdir.
@@ -138,6 +138,13 @@ class OwnershipChecks:
         refusal = json.loads(proc.stdout)
         self.assertEqual((refusal["request_id"], refusal["status"]), (key, "failed"))
         self.assertIs(refusal["ok"], False)
+        if changed:
+            self.assertEqual(refusal, dict(request_id=key, status="failed", ok=False, dir=str(self.fixture.work),
+                                           resume="seed", error_code="workspace_changed",
+                                           error="workspace changed, missing or unbound"))
+            self.assertFalse((self.fixture.records / (key + ".json")).exists())
+        else:
+            self.assertNotIn("error_code", refusal)
         self.assertEqual(self.head.read_bytes(), before)
         self.assertEqual(len(self.fixture.calls()), 1)
 
@@ -146,15 +153,15 @@ class OwnershipChecks:
         project = self.fixture.work
         original = project.with_name("original")
 
-        def check_mismatch():
+        def check_mismatch(*, changed=True):
             owner = self.check_owner("seed", "native", "seed")
             self.assertIs(owner["workspace_bound"], True)
             self.assertIs(owner["workspace_current"], False)
             self.assertEqual(self.head.read_bytes(), before)
-            self.check_workspace_refused(before)
+            self.check_workspace_refused(before, changed=changed)
 
         project.rename(original)
-        check_mismatch()
+        check_mismatch(changed=False)  # The initial path lookup failed before the identity check.
         project.mkdir()
         self.assertEqual(self.request("seed"), self.seed)
         check_mismatch()
@@ -210,6 +217,7 @@ class OwnershipChecks:
                 patch.object(adapter, "invoke") as invoke:
             failed = run(self.fixture.records, args, b"continue", adapter)
             self.assertEqual(failed["status"], "failed")
+            self.assertNotIn("error_code", failed)
             with self.assertRaises(run.__globals__["RunError"]):
                 run.__globals__["ownership"](self.fixture.records, "seed", adapter, True)
             invoke.assert_not_called()
@@ -234,6 +242,7 @@ class OwnershipChecks:
                 patch.object(adapter, "invoke", side_effect=replace_after_reply):
             saved = run(self.fixture.records, args, b"continue", adapter)
         self.assertEqual(saved["status"], "completed")
+        self.assertNotIn("error_code", saved)
         self.assertEqual(self.request("abandoned")["reply"], saved["reply"])
         self.assertEqual(json.loads(self.head.read_bytes())["workspace_id"], before)
         self.check_owner("abandoned", "uncertain", "abandoned")

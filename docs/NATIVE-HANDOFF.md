@@ -121,11 +121,16 @@ permissions still apply.
 | Missing, legacy or invalid ownership record | Recover any valid saved answer. If an older owner record lacks directory identity, `workspace_bound` is false. Use a fresh session after accounting for outstanding work. |
 
 A completed answer can become readable while its runner still holds the
-session lock. A `run --resume` or `submit --resume` failure with `error_code` set to `resume_busy`
-means this attempt reserved no follow-up ID and launched no provider.
-Once the lock clears, check the follow-up's `result` and the predecessor's
-`owner`. If the follow-up ID is unknown, `owner` is `native` and `head_request_id`
-matches the predecessor, retry the identical follow-up with the same ID.
+session lock. On `run --resume` or `submit --resume`, two `error_code` values
+confirm that this attempt reserved no follow-up ID and launched no provider.
+For `resume_busy`, wait for the session lock to clear. For `workspace_changed`,
+the final check failed to confirm the original bound directory. Restore it.
+
+After either refusal, check the follow-up's `result` and the predecessor's
+`owner`. Retry the identical follow-up with the same ID only if the ID is
+unknown, the owner is `native`, the workspace matches and `head_request_id`
+matches the predecessor. An unknown ID alone cannot exclude a delayed
+submission. A lost response or untyped failure needs independent review.
 If a different turn won, review that result before assigning any new work.
 A fresh run without `--resume` can encounter the same lock **after** submission.
 It has no `resume_busy` code. Recover its saved failure and reconcile any
