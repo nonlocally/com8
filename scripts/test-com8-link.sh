@@ -4,7 +4,7 @@
 # transport wraps exactly this wire protocol). Covers: envelope delivery with
 # arrival-line attribution, acks emptying the outbound queue, hold-and-retry
 # while the far side is down, dedup by msg_id, proxy identities for remote
-# senders, and reply routing with auto-claimed mailboxes.
+# senders, auto-claimed mailboxes, and strict reply routing by device.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMM="$HERE/bin/communicate"
@@ -86,6 +86,35 @@ python3 "$HERE/lib/cc_peer.py" send --to "$B_SOCKS/com8-tester.sock" --text "rep
 AT="$A_STATE/com8/mail/tester/inbox.jsonl"
 wait_for 10 "reply landed in A's auto-claimed tester mailbox" grep -q "reply back" "$AT"
 if grep -q '"from_name": "remote-x"' "$AT"; then ok "reply attribution preserved"; else bad "reply attribution preserved"; fi
+
+echo "== strict ask requires the dispatched device even with the right token and sender"
+acomm com8 ask remote-x@beta --strict --from tester --timeout 15 --json -- "strict link question" >"$T/ask.json" &
+ask_pid=$!
+if wait_for 10 "strict question reached beta" grep -q 'strict link question' "$BX"; then
+  token="$(python3 - "$BX" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    question, = (row for row in map(json.loads, f) if row["text"].startswith("strict link question"))
+assert question["via"] == "alpha" and question["from_name"] == "tester"
+print(question["text"].split("com8 reply ")[1].split()[0])
+PY
+)"
+  acomm com8 reply "$token" --from remote-x -- "local answer" >/dev/null || bad "local reply"
+  grep -q 'local answer' "$AT" && ok "same-name local reply stored" || bad "local reply missing"
+  bcomm com8 reply "$token" --from remote-x -- "remote answer" >/dev/null || bad "remote reply"
+fi
+if wait "$ask_pid" && python3 - "$T/ask.json" "${token:-}" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    receipt = json.load(f)
+assert receipt["ok"] is True and receipt["strict"] is True
+assert receipt["reply_mode"] == "explicit" and receipt["reply"] == "remote answer"
+assert receipt["correlated"] is True and receipt["target"] == "remote-x@beta"
+assert receipt["from"] == "remote-x" and receipt["via"] == "beta"
+assert sys.argv[2] == "tester@alpha~" + receipt["corr"]
+PY
+then ok "only beta resolved the strict ask with a matching JSON receipt"
+else bad "strict ask did not return the expected beta reply"; fi
 
 echo "== hold + retry while far side down"
 bcomm com8 stop >/dev/null 2>&1; sleep 1

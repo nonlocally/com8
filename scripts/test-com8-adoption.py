@@ -198,16 +198,29 @@ class Adoption(unittest.TestCase):
 
     def test_matching_consult_needs_a_reply_token_and_declared_sender(self):
         app = self.app
+        self.managed_reader()
+        del app._do_ask  # Exercise the real consult -> ask -> send path.
+        app.device = "home"
         app.pending_mu = threading.Lock()
         app.pending, app.pending_by_asker = {}, {}
-        slot = app._register_ask("corr", "consultant", "reader", explicit=True)
-        self.assertFalse(app._resolve_ask_natural("consultant", "other mail", "reader"))
-        self.assertFalse(app._fill_ask("corr", "wrong", "someoneelse"))
-        self.assertFalse(slot["ev"].is_set())
-        app.device = "home"
-        self.assertFalse(app._fill_ask("corr", "answer", "reader", token="other@home~corr"))
-        self.assertTrue(app._fill_ask("corr", "answer", "reader", token="consultant@home~corr"))
-        self.assertEqual(app._drop_ask("corr")["reply"], "answer")
+        app.mail_mu = threading.Lock()
+        app._store = Mock(return_value=True)
+        app._read_cursor = Mock(return_value=0)
+        app._inbox_lines = Mock(return_value=["question"])
+
+        def answer(name):
+            question = app._store.call_args.args[1]
+            self.assertEqual(question["consult_route"], app._adoption_for(name)["route_id"])
+            token = question["text"].split("com8 reply ")[1].split()[0]
+            self.assertFalse(app._resolve_ask_natural("consultant", "other mail", "reader"))
+            self.assertFalse(app._do_reply(token, "wrong", "someoneelse")["resolved"])
+            self.assertFalse(app._do_reply(token.split("~")[1], "bare", name)["resolved"])
+            self.assertTrue(app._do_reply(token, "answer", name)["resolved"])
+
+        app._deliver_pending = answer
+        result = app._do_consult("reader", "claude", "question", .1, adopt=True, cli="claude")
+        self.assertTrue(result["strict"])
+        self.assertEqual((result["reply"], result["reply_mode"], result["via"]), ("answer", "explicit", None))
 
     def test_changed_consult_route_is_refused_before_storage(self):
         app = self.app

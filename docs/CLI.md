@@ -14,7 +14,8 @@ a substitute agent or target another route silently.
 | `com8 model run CONNECTION --cli claude` | Launch the client with that model, preserving ordinary defaults. |
 | `com8 send NAME MESSAGE` | Durable mail. |
 | `com8 inbox NAME` | Stored JSONL inbox; reading does not imply acknowledgement. |
-| `com8 ask NAME QUESTION --timeout SEC` | Existing durable request/reply path. |
+| `com8 ask [--strict] NAME --from ASKER --timeout SEC --json -- QUESTION` | Wait for a durable reply. Use `--strict` to require the supplied token, expected sender and return route. |
+| `com8 ask-strict NAME --from ASKER --timeout SEC --json -- QUESTION` | Require a strict reply using a command that an older CLI will refuse. |
 | `com8 seat ls` | Execution endpoints for the configured seat driver. |
 | `com8 seat ls --json` | Seats plus the configured tmux selector and observed server socket/PID. |
 | `com8 seat spawn --json -- 'bash --norc --noprofile'` | Start a seat and return its pane ID and server coordinates. |
@@ -133,6 +134,58 @@ a reply is never dropped, and a session that asked may see the answer twice. A
 delivered ask ends with how to answer:
 `communicate com8 reply TOKEN "<answer>" --from NAME`, and the `com8_reply` MCP
 tool with its arguments `token`, `from` and `message`.
+
+For assignments, use `com8 ask-strict` or MCP `com8_ask_strict`. Both
+require a correlated reply without an extra option. Before sending, check
+the connected server's `tools/list` for the exact name `com8_ask_strict`.
+If absent, stop. Several builds report version `0.7.1`, and older servers
+can discard `strict: true` on `com8_ask` and deliver an ordinary question.
+Never retry a required match through that tool. The distinct command also
+lets an older CLI or daemon refuse before dispatch. Updated clients still
+accept `com8 ask --strict` and the `strict` option on `com8_ask`.
+
+Confirm the intended device with `com8_status` and the identity with
+`com8_agents`. For example, to pin a task to `reviewer` on the local
+device `desk`, call `com8_ask_strict` with these arguments.
+
+```json
+{"target":"reviewer@desk","from":"controller","message":"Review this result","timeout":90}
+```
+
+Check `ok`, `strict` and `correlated` are true, `reply_mode` is `explicit`,
+`target` is `reviewer@desk`, `from` is `reviewer`, `local_device` is
+`desk` and `via` is null. For a remote task, pin the link in the target
+and require that link in `via`. For qualified targets the named command
+reads `local_device` from the daemon before delivery.
+A fleet reply can qualify the sender with the link name.
+
+The worker must send a nonempty answer
+with the full return token and its expected name. For a linked device, the
+arrival link, destination and correlation ID must match the original request.
+The remote name `unknown` is reserved because older peers use it for missing
+senders. Sender names are self-reported. These checks do not authenticate
+the author. Claude and Codex consultations use the same strict matching.
+A bare name can resolve to a known proxy. For a strict ask addressed to
+`name@this-device`, a proxy to a different device is refused before sending.
+
+Ordinary asks still accept plain mail as a best-effort answer to the oldest
+unanswered ordinary request whose deadline has not passed. Linked peers
+that both support question markers keep incoming questions out of that
+fallback. An older peer may send a question as plain
+mail. A successful JSON result includes the original `target`, declared
+`from`, `via` (the incoming link, or `null` locally), `strict`, `reply_mode`
+(`explicit` or `natural`) and `correlated`. Plain mail and explicit replies
+that fail the full match have `correlated: false`. The outgoing `corr`
+identifies the question even in that case. For a required match, check
+that `strict` and `correlated` are both true and confirm the target.
+Treat results from older daemons without those fields as unverified.
+Use a positive, finite timeout in seconds. The reply deadline includes time
+spent on delivery. Late replies remain in the inbox.
+
+Pass `--from NAME` and `--timeout SEC` as separate arguments. The flags
+`--strict` and `--json` take no values. The CLI rejects missing values and
+forms such as `--strict=true` before sending. Put literal question text after
+`--` to preserve words that look like options.
 
 An agent without a socket pulls: `com8 wait NAME --unread`
 hands over the mail the identity has not been given yet, or waits for the next

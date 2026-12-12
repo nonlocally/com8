@@ -104,7 +104,9 @@ pulls its mail.
 4. For a verified durable recipient, claim an unused per-task sender name with
    `com8_claim` when a reply destination is needed; in a Claude Code session the
    name is then yours, and other mail to it is pushed into this session. Use
-   `com8_ask` with that sender, the actual task and a bounded timeout. Tell the
+   `com8_ask_strict` with that sender, the task and a bounded timeout. Require
+   the exact tool on the connected server before sending. If absent, stop.
+   Older `com8_ask` servers can silently ignore a `strict` field. Tell the
    worker to answer using the supplied exact reply token (`com8_reply` /
    `com8 reply`), which is included in the delivered request. For a native or bus target, use that route's own
    reply mechanism; do not use a spawned Codex agent's durable name as though
@@ -168,16 +170,22 @@ conversation state. Surface that distinction when reporting recovery.
 
 ```sh
 com8 send reviewer --from worker -- "Review this result"
-com8 ask reviewer --from worker --timeout 90 --json -- "What should change?"
+com8 ask-strict reviewer --from worker --timeout 90 --json -- "What should change?"
 com8 inbox reviewer
 com8 wait reviewer --timeout 60 --json
 com8 reply EXACT_RETURN_TOKEN --from reviewer -- "Here is my answer"
 ```
 
 Use a claimed sender so replies have a durable destination. Preserve the exact
-return token. Existing ask also supports a best-effort natural-reply fallback;
-do not describe such a match as explicitly correlated. Timeout means the wait
-ended, not that the request was never stored or will never receive a reply.
+return token. Strict asks require a nonempty reply, matching declared sender
+and the original return route. Names are self-reported. For an assignment,
+check that `strict` and `correlated` are both true and `reply_mode` is
+`explicit`. Pin the target as `name@device` and check the returned
+`target`, `from` and `via`. Expect null locally and the selected link
+remotely. An ordinary ask accepts plain mail as `natural`
+and can accept a token from an unexpected sender. Both are uncorrelated.
+The outgoing `corr` alone cannot establish a match. A timeout ends the wait.
+Check the inbox for late replies.
 
 A plain `wait` returns only mail that arrives after it starts. An agent with no
 socket push, which waits, answers and waits again, uses

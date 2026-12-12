@@ -33,6 +33,9 @@
         "com8_ask": {
           "eager": true
         },
+        "com8_ask_strict": {
+          "eager": true
+        },
         "com8_agents": {
           "eager": true
         },
