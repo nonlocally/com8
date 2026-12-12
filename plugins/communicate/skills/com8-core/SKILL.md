@@ -18,6 +18,7 @@ path that owns the target; a matching label in another path is not a substitute.
 | Durable identity | `com8 agents`, `claim`, `send`, `ask`, `inbox` | A persistent name with saved messages and optional current execution. |
 | Existing native session | `com8 native agents`, `route`, `ask`, `codex queue` | An exact supported Claude Code socket or Codex queue target; no pane required. |
 | Bounded local Codex task | `com8 native codex run`, `com8 native codex result` | Read-only execution, saved reply and exact thread resume by request ID. |
+| Local Antigravity consultation | `com8 native agy run`, `com8 native agy result` | Plan mode, provider tools and exact conversation continuation. |
 | Registered bus agent | `com8 bus status`, `register`, `agents`, `send`, `reply` | Exact registrations under the selected hub's membership rules. |
 | Terminal seat | `com8 seat spawn`, `read`, `send`, `state`, `bind` | Explicit terminal control on the configured tmux server or granted remote link. |
 

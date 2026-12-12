@@ -15,6 +15,8 @@
 #   communicate codex  ask   <device> [--dir D] [--thread N] [--new] [--auto] <message>
 #   communicate codex  run --request-id ID --dir ABS [--resume PRIOR_ID] [--timeout SEC] -- MESSAGE
 #   communicate codex  result --request-id ID     recover a local read-only run
+#   communicate agy    run --request-id ID --dir ABS [--resume PRIOR_ID] [--model ID] --stdin
+#   communicate agy    result --request-id ID    recover a local Antigravity turn
 #   communicate codex  peer  <device> [name]     present a remote Codex as a native Claude peer
 #   communicate codex  unpeer <device|all>
 #   communicate codex  forget <device|all>
@@ -215,6 +217,11 @@ main() {
     down)    cmd_down;;
     claude)  cmd_claude "$@";;
     codex)   cmd_codex "$@";;
+    agy)
+      case "${1:-}" in
+        run|result) COMM_STATE="$COMM_STATE" exec python3 -I -B "$COMM_HOME/lib/agy_run.py" "$@";;
+        *) die "usage: communicate agy {run|result} ...";;
+      esac;;
     send)    peer_send "$@";;
     agents)    router_agents "$@";;
     whereis) router_whereis "$@" && echo;;

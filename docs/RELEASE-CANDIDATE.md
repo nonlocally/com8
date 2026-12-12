@@ -2,7 +2,7 @@
 
 **Unreleased.** Several development builds share the version string `0.7.1`.
 Use the source commit and archive checksum to identify the build. Qualify one
-archive containing all three changes before relying on its results.
+archive containing all changes before relying on its results.
 
 ## Recover a Codex result
 
@@ -19,6 +19,13 @@ the original target, parent and correlation version. Match the hub, bus,
 receiving mailbox, worker ID, conversation and parent before acknowledging.
 Require integer version 1 on both records. Older mail with missing fields
 remains readable but cannot establish this match.
+
+## Continue an Antigravity consultation
+
+Use `com8 native agy run` or MCP `agy_run` on a trusted local project. Save
+the request ID, recover the result and resume the latest completed turn.
+See [Antigravity consultations](ANTIGRAVITY-RUN.md) for permission scope,
+client requirements and the paired recall check.
 
 ## Check the seat before assigning work
 
