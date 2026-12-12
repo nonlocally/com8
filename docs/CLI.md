@@ -331,7 +331,8 @@ already taken it.
 
 Not every transport implements every level. Legacy weak reply fallbacks are not
 strong correlation. Codex queue success does not establish wake or consumption by
-the exact session. Screen capture is execution observation, not an agent reply.
+the exact session. See [what starts another turn](IDLE-CONTINUITY.md) for
+the checks that distinguish queue acceptance, a live reader and a worker reply.
 
 Native filesystem/SSH trust, broker membership, and remote seat control are separate
 capabilities. A bus invitation does not authorize arbitrary shell control. A pane

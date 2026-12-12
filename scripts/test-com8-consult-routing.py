@@ -3,6 +3,8 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import secrets
+import select
 import socket
 import sys
 import tempfile
@@ -83,6 +85,59 @@ class ConsultRouting(unittest.TestCase):
             self.assertEqual([call.args[1] for call in send.call_args_list],
                              ["question-pinned", "question-ordinary"])
         self.assertEqual(a._read_cursor("worker"), 2)
+
+    def test_managed_claude_socket_holds_then_delivers_but_only_a_reply_resolves(self):
+        # Simulate the Claude receiver, keeping the actual socket write and inbox cursor.
+        a = self.app
+        with tempfile.TemporaryDirectory(dir="/tmp") as root, socket.socket(socket.AF_UNIX) as listener:
+            self.rec["messagingSocketPath"] = str(Path(root) / "session.sock")
+            listener.bind(self.rec["messagingSocketPath"])
+            listener.listen()
+            listener.settimeout(5)
+            self.route = a._claude_route_id(self.rec)
+            self.activate()
+
+            def receive():
+                conn, _ = listener.accept()
+                with conn:
+                    frame = json.loads(com8.cc_peer._read_line(conn))
+                self.assertEqual((frame["type"], frame["priority"]), ("user", "next"))
+                header, body = frame["message"]["content"].split("\n", 1)
+                self.assertIn('from-name="consultant"', header)
+                return body.removesuffix("\n</cross-session-message>")
+
+            first, second = secrets.token_hex(16), secrets.token_hex(16)
+            a._seat.claude_composer.return_value = "blocked"
+            self.assertEqual(a._do_send("worker@lab", first, "consultant")["routed"], "inbox")
+            self.assertFalse(self.pull()["ok"])
+            self.assertEqual(a._read_cursor("worker"), 0)
+            self.assertFalse(select.select([listener], [], [], 0)[0])
+            a._seat.claude_composer.return_value = "ready"
+            a._deliver_pending("worker")
+            remembered = receive()
+            self.assertEqual(remembered, first)
+
+            ask = {"op": "ask-strict", "to": "worker@lab", "from": "consultant", "text": second, "timeout": 5}
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                waiting = pool.submit(a.op, ask)
+                question = receive()
+                self.assertNotIn(first, question)
+                token = question.split("com8 reply ")[1].split()[0]
+                self.assertFalse(a._do_reply(token, "wrong sender", "other")["resolved"])
+                answer = remembered + " " + question.splitlines()[0]
+                self.assertTrue(a._do_reply(token, answer, "worker")["resolved"])
+                result = waiting.result(timeout=5)
+            self.assertEqual(result["reply"], first + " " + second)
+            self.assertEqual(token, "consultant@lab~" + result["corr"])
+            self.assertTrue(result["strict"] and result["correlated"])
+            self.assertEqual((result["reply_mode"], result["from"], result["via"]), ("explicit", "worker", None))
+
+            # A successful socket write can advance the cursor without a worker turn.
+            silent = a.op(dict(ask, text="silent", timeout=0.03))
+            self.assertEqual(silent["err"], "timeout")
+            self.assertEqual(receive().splitlines()[0], "silent")
+            self.assertEqual(a._read_cursor("worker"), 3)
+            a._seat.send.assert_not_called()
 
     def test_pull_rechecks_a_new_native_route_after_scanning_for_a_session(self):
         a = self.app
