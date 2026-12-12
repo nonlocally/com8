@@ -72,6 +72,7 @@ bash "$ROOT/scripts/test-bus.sh"
 node "$ROOT/scripts/test-com8-mcp-interface.mjs"
 node "$ROOT/scripts/test-com8-mcp-codex-thread.mjs"
 python3 -B "$ROOT/scripts/test-mcp-run-disconnect.py"
+python3 -B "$ROOT/scripts/test-installed-child.py"
 node "$ROOT/scripts/test-com8-mcp-reply-token.mjs"
 npm --prefix "$ROOT/packages/communicate" test
 printf 'PASS: retained core, namespace, seat, bus and package regressions\n'
