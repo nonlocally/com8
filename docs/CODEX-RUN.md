@@ -112,7 +112,10 @@ Require an attributed answer before relying on a handoff. See [Buses](BUSES.md).
   each operation when multiple local clients are installed.
 - `python3 -B scripts/test-codex-seat-handoff.py` starts an isolated tmux
   server and a deterministic worker. The request stays unread until the
-  worker pulls it and replies with the supplied token.
+  worker pulls it and replies with the supplied token. A second request
+  arrives during a bounded wait and requires context from the first.
+- [Idle seat qualification](IDLE-CONTINUITY.md) tests a real Codex client
+  already attached to the registered thread before the message arrives.
 - `python3 -B scripts/qualify-codex-run.py --run-live` uses two real Codex
   turns with an existing ChatGPT login. The selected CLI's resolver chooses
   Codex before the test switches to a temporary home. The login check, turns

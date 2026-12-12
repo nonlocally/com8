@@ -36,11 +36,15 @@ SERVER = "com8_qualification"
 
 
 def worker_command(cli, env, thread, binary):
+    return [binary, "exec", "--json", "--ignore-user-config", "--ignore-rules",
+            "--sandbox", "read-only", "--skip-git-repo-check",
+            *worker_settings(cli, env, thread), "resume", thread, "-"]
+
+
+def worker_settings(cli, env, thread):
     # Only the standalone artifact MCP is configured. Keep its home separate
     # from the logged-in provider and bind "self" to this exact queue target.
-    cmd = [binary, "exec", "--json", "--ignore-user-config", "--ignore-rules",
-           "--sandbox", "read-only", "--skip-git-repo-check",
-           "-c", "features.shell_tool=false", "-c", 'web_search="disabled"']
+    cmd = ["-c", "features.shell_tool=false", "-c", 'web_search="disabled"']
     settings = {
         "command": str(cli), "args": ["serve"], "required": True,
         "enabled_tools": ["bus_reply"], "tools.bus_reply.approval_mode": "approve",
@@ -51,7 +55,7 @@ def worker_command(cli, env, thread, binary):
     }
     for key, value in settings.items():
         cmd.extend(["-c", f"mcp_servers.{SERVER}.{key}=" + json.dumps(value)])
-    return cmd + ["resume", thread, "-"]
+    return cmd
 
 
 def tool_receipt(lines, completed_turn, thread, hub, sent, sender, expected):
@@ -98,7 +102,10 @@ def tool_receipt(lines, completed_turn, thread, hub, sent, sender, expected):
         if kind == "item.completed":
             call = item
     require(call is not None, "expected one completed bus_reply call")
-    item = call
+    return completed_reply(call, sent, sender)
+
+
+def completed_reply(item, sent, sender):
     result = item.get("result") or {}
     content = result.get("content", [])
     require(item.get("status") == "completed" and not item.get("error") and not result.get("isError")
@@ -149,7 +156,7 @@ def check_mailbox_reply(entry, sent, relay, hub, sender, worker, expected):
             and entry.get("message") == expected, "mailbox reply attribution or content mismatch")
 
 
-def qualify(cli, root, seconds, worker_reply=False):
+def qualify(cli, root, seconds, worker_reply=False, seat=None):
     cli = cli.resolve(strict=True)
     runtime = cli.parents[1]
     packaged = (runtime / "release.json").is_file()
@@ -174,6 +181,9 @@ def qualify(cli, root, seconds, worker_reply=False):
     env = dict(PATH=os.environ.get("PATH", os.defpath), HOME=str(root), CODEX_HOME=str(codex_home),
                COMM_CODEX_PATH=os.path.dirname(binary),
                COMM_STATE=str(state), COMM_BUS_PORT="0", PYTHONDONTWRITEBYTECODE="1")
+    if seat:
+        require(worker_reply, "idle seat requires the worker reply check")
+        seat.prepare(cli, binary, work, env)
     login = subprocess.run([binary, "login", "status"], env=env, cwd=work,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
     require(login.returncode == 0 and "Logged in using ChatGPT" in login.stdout + login.stderr,
@@ -210,8 +220,10 @@ def qualify(cli, root, seconds, worker_reply=False):
     seed, queued = "A_" + uuid.uuid4().hex, "B_" + uuid.uuid4().hex
     started = time.monotonic()
     window = "this turn" if worker_reply else "throughout this test"
-    initial = turn(first, f"Remember this value for the next turn: {seed}. "
-                          f"Use no tools and send no messages {window}. Reply exactly READY.")
+    instruction = f"Remember this value for the next turn: {seed}. "
+    if seat:
+        instruction += seat.instruction
+    initial = turn(first, instruction + f"Use no tools and send no messages {window}. Reply exactly READY.")
     require(initial["reply"] == "READY", "unexpected first answer")
     thread = str(uuid.UUID(initial["thread_id"]))
     elapsed("first_turn", started)
@@ -230,6 +242,10 @@ def qualify(cli, root, seconds, worker_reply=False):
         sender = bus("register", "--kind", "mailbox", "--name", "controller", *scope)["id"]
         elapsed("registration", begin)
 
+        if seat:
+            begin = time.monotonic()
+            seat.start(thread, seed, worker_settings(cli, env, thread))
+            elapsed("seat_ready", begin)
         begin = time.monotonic()
         sent = bus("send", worker, *scope, "--from", sender, "--", "Second test value: " + queued)
         require(sent["target"] == worker and sent["conversation_id"], "wrong outbound route")
@@ -244,7 +260,11 @@ def qualify(cli, root, seconds, worker_reply=False):
 
         begin = time.monotonic()
         expected = seed + " " + queued
-        if worker_reply:
+        if seat:
+            relay = seat.observe(sent, sender, hub, expected, completed_reply)
+            elapsed("idle_reply", begin)
+            begin = time.monotonic()
+        elif worker_reply:
             relay = worker_turn(cli, env, work, binary, completed_turn, thread, hub, sent, sender, expected)
             elapsed("resume_and_tool", begin)
             begin = time.monotonic()

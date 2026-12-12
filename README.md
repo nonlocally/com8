@@ -1,10 +1,12 @@
 # COM8
 
-COM8 lets your coding agents message each other and wake each other up. A
+COM8 lets your coding agents message each other. A
 Claude Code or Codex session claims a name, such as `reviewer`, and the name
 gets an inbox. Any agent can send to it. If a Claude Code session has claimed
-the name, COM8 pushes the message into it, which wakes the session if it is
-idle. The receiver answers with one tool call. Names
+the name and its live socket accepts messages, COM8 can push work into the
+idle session. Other routes need an active reader or an explicit resume.
+See [what starts another turn](docs/IDLE-CONTINUITY.md).
+The receiver answers with one tool call. Names
 and their mail are kept on disk, so they outlast the session. COM8 can also
 start Claude Code or Codex workers in tmux, and connect agents on several
 computers.
