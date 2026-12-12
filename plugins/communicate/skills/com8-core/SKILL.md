@@ -285,9 +285,11 @@ text or Enter. Older daemons can still repeat Enter.
 Keyboard relay requires explicit `seat bind --relay` opt-in and a visibly
 empty prompt on an idle supported client. A concurrent relay opt-in for
 the same name is refused during a keyboard send. A bind without relay can
-still turn it off. Uncertain submission or a failed cursor update pauses
-the relay. Reconcile unread mail against actual work before a new opt-in,
-which can type the same message again.
+still turn it off. An uncertain send, a failed cursor update or a daemon
+restart during a send can leave keyboard relay off. Check `seat_relay`
+and `undelivered` in `com8_agents` or `com8 agents --json` on updated daemons.
+Reconcile unread mail against actual work before a new opt-in, which can
+type the same message again.
 Relay holds mail if the original server or pane process changes or an older
 binding lacks that information. Verify the current pane before renewing any
 authorized opt-in. Restart can leave a busy or unverified old pane running.

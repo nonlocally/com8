@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Check relay ownership and ordered delivery in memory, without a tmux server."""
+"""Check relay ownership and recovery with private fixtures and no tmux server."""
 import copy
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, call, patch
@@ -74,7 +75,7 @@ class RelayOwner(unittest.TestCase):
         self.ent["claimed_at"] = 1.0
         app.path = lambda name: name
         persist = com8.Com8._persist_identities.__get__(app)
-        first, release, disarmed = threading.Event(), threading.Event(), threading.Event()
+        first, release, saving = threading.Event(), threading.Event(), threading.Event()
         writes = []
 
         def write(path, data):
@@ -85,7 +86,7 @@ class RelayOwner(unittest.TestCase):
             writes.append(enabled)
 
         def save_disarm():
-            disarmed.set()
+            saving.set()
             persist()
 
         app._persist_identities = save_disarm
@@ -95,13 +96,14 @@ class RelayOwner(unittest.TestCase):
             try:
                 self.assertTrue(first.wait(5))
                 drain = pool.submit(self.drain)
-                self.assertTrue(disarmed.wait(5))
-                self.assertFalse(self.ent["seat_relay"])
+                self.assertTrue(saving.wait(5))
+                self.drv.send.assert_not_called()
             finally:
                 release.set()
             prior.result(timeout=5)
             drain.result(timeout=5)
         self.assertEqual(writes, [True, False])
+        self.assertFalse(self.ent["seat_relay"])
         self.app._count_delivered.assert_not_called()
 
     def test_failure_before_staging_can_be_retried(self):
@@ -227,15 +229,17 @@ class RelayOwner(unittest.TestCase):
                 self.app._count_delivered.assert_not_called()
                 self.assertFalse(self.ent["seat_relay"])
 
-    def test_unsaved_pause_blocks_another_tick_in_this_daemon(self):
-        self.drv.send.return_value = com8_seat.submission_unknown(entered=True)
+    def test_unsaved_pause_blocks_input_until_storage_recovers(self):
         self.app._persist_identities.side_effect = OSError("no space")
         self.drain()
         self.drain()
-        self.drv.send.assert_called_once()
+        self.drv.send.assert_not_called()
         self.app._count_delivered.assert_not_called()
-        self.assertFalse(self.ent["seat_relay"])
-        self.assertTrue(any("before daemon restart" in str(line) for line in self.app.log.call_args_list))
+        self.assertTrue(self.ent["seat_relay"])
+        self.assertTrue(any("no input sent" in str(line) for line in self.app.log.call_args_list))
+        self.app._persist_identities.side_effect = None
+        self.drain()
+        self.assertEqual(self.drv.send.call_count, 2)
 
     def replay_viewport(self, text, before, after, command="codex", staged=None):
         """Use the real preflight, capture slicing, input driver and relay wrapper."""
@@ -484,6 +488,144 @@ class RelayOwner(unittest.TestCase):
                 self.drv.is_agent_seat.return_value = True
                 self.drv.send.reset_mock()
                 self.app._count_delivered.reset_mock()
+
+
+class RelayRecovery(unittest.TestCase):
+    """Restart from the real identity file, inbox and cursor after simulated exits."""
+
+    def daemon(self, folder, *, restart=False):
+        with patch.object(com8, "state_root", return_value=folder), \
+                patch.object(com8, "resolve_sock_dir", return_value=(folder, "fixture")), \
+                patch.object(com8, "sessions_dir", return_value=folder), \
+                patch.object(com8, "resolve_device", return_value=("test", "fixture")):
+            app = com8.Com8()
+        app.log = Mock()
+        app._scan_sidecars = Mock(return_value={})
+        app._seat = Mock(spec=com8_seat.SeatDriver)
+        app._seat.pane_identity.side_effect = lambda seat: {
+            "seat": seat, "pane_pid": 310, "tmux_server": {"pid": 300, "socket_path": "/fixture/tmux"}}
+        app._seat.state.return_value = "idle"
+        app._seat.is_agent_seat.return_value = True
+        app._seat.send.return_value = OBSERVED
+
+        def claim(name, boxed=False):
+            app.identities[name] = dict(kind="local", sock=app.path(name), claimed_at=1.0)
+            return {"ok": True}
+
+        app._do_claim = claim
+        if restart:
+            app._load_identities()
+        else:
+            for name, seat in (("reader", "%7"), ("neighbor", "%8")):
+                claim(name)
+                self.assertTrue(app._do_seat_bind(seat, name, relay=True)["ok"])
+            Path(app.mail_dir("reader")).mkdir(parents=True)
+            Path(app.inbox_path("reader")).write_text("".join(
+                json.dumps({"from_name": "writer", "text": text}) + "\n" for text in ("first", "second")))
+        return app
+
+    def test_restart_between_keys_and_cursor_does_not_type_again(self):
+        class Interrupted(BaseException):
+            pass
+
+        for target in (1, 2):
+            for phase in ("driver", "snapshot", "cursor", "counted"):
+                with self.subTest(row=target, phase=phase), tempfile.TemporaryDirectory() as folder:
+                    app = self.daemon(folder)
+                    write = app._write_cursor
+
+                    def send(seat, message, *, relay_guard):
+                        if app._seat.send.call_count == target:
+                            if phase == "snapshot":
+                                app.identities["neighbor"]["card"] = {"note": "other change"}
+                                app._persist_identities()
+                            if phase in ("driver", "snapshot"):
+                                raise Interrupted
+                        return OBSERVED
+
+                    def cursor(name, n):
+                        if n == target and phase == "cursor":
+                            raise Interrupted
+                        write(name, n)
+                        if n == target and phase == "counted":
+                            raise Interrupted
+
+                    app._seat.send.side_effect = send
+                    app._write_cursor = cursor
+                    with self.assertRaises(Interrupted):
+                        app._deliver_pending("reader")
+                    self.assertEqual(app._seat.send.call_count, target)
+
+                    restored = self.daemon(folder, restart=True)
+                    self.assertTrue(restored.identities["neighbor"]["seat_relay"])
+                    if phase == "snapshot":
+                        self.assertEqual(restored.identities["neighbor"]["card"]["note"], "other change")
+                    for _ in range(2):
+                        restored._deliver_pending("reader")
+                    restored._seat.send.assert_not_called()
+                    cur = target if phase == "counted" else target - 1
+                    self.assertEqual(restored._read_cursor("reader"), cur)
+                    self.assertIsNone(restored._pull_route_refusal("reader"))
+                    rows, end = restored._pull_batch("reader", restored._inbox_lines("reader"), cur)
+                    self.assertEqual([row["text"] for row in rows], ["first", "second"][cur:])
+                    self.assertEqual(end, 2)
+                    status = restored.build_status(fresh_probe=False)
+                    self.assertIs(status["identities"]["reader"]["seat_relay"], False)
+                    with patch.object(restored, "build_status", return_value=status):
+                        agents = {a["name"]: a for a in restored._do_agents()["agents"]}
+                    self.assertIs(agents["reader"]["seat_relay"], False)
+                    self.assertIs(agents["neighbor"]["seat_relay"], True)
+
+    def test_unreadable_or_invalid_cursor_cannot_replay_older_mail(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = self.daemon(folder)
+            cursor = Path(app.cursor_path("reader"))
+            cursor.mkdir()  # read raises OSError even when running as root
+            app._deliver_pending("reader")
+            app._seat.send.assert_not_called()
+            cursor.rmdir()
+            for bad in ("", "damaged", "-1", "1_0"):
+                cursor.write_text(bad)
+                app._deliver_pending("reader")
+                app._seat.send.assert_not_called()
+            app._write_cursor("reader", 1)
+            app._deliver_pending("reader")
+            app._seat.send.assert_called_once()
+            self.assertIn("second", app._seat.send.call_args.args[1])
+
+    def test_rearm_write_error_never_repeats_a_counted_row(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = self.daemon(folder)
+            save = app._persist_identities
+
+            def checkpoint():
+                if app._read_cursor("reader"):
+                    raise OSError("full")
+                save()
+
+            with patch.object(app, "_persist_identities", side_effect=checkpoint):
+                app._deliver_pending("reader")
+            self.assertEqual(app._read_cursor("reader"), 1)
+            self.assertFalse(json.loads(Path(app.path("identities.json")).read_text())["reader"]["seat_relay"])
+            app._deliver_pending("reader")
+            self.assertEqual(app._read_cursor("reader"), 2)
+            self.assertEqual(app._seat.send.call_count, 2)
+            self.assertIn("second", app._seat.send.call_args.args[1])
+
+    def test_clean_success_and_preflight_refusal_restore_opt_in(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = self.daemon(folder)
+            app._seat.send.side_effect = [OBSERVED, com8_seat.SeatError("preflight")]
+            app._deliver_pending("reader")
+            restored = self.daemon(folder, restart=True)
+            self.assertEqual(restored._read_cursor("reader"), 1)
+            self.assertTrue(restored.identities["reader"]["seat_relay"])
+            restored._deliver_pending("reader")
+            restored._seat.send.assert_called_once()
+            self.assertIn("second", restored._seat.send.call_args.args[1])
+            again = self.daemon(folder, restart=True)
+            self.assertEqual(again._read_cursor("reader"), 2)
+            self.assertTrue(again.identities["reader"]["seat_relay"])
 
 
 if __name__ == "__main__":
