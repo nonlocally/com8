@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Actual inbox and cursor I/O, simulated sessions. No provider or terminal."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import threading
@@ -20,6 +22,7 @@ class ConsultRouting(unittest.TestCase):
         a.root, a.device = tmp.name, "lab"
         a.mu, a.mail_mu, a.pending_mu = threading.Lock(), threading.Lock(), threading.Lock()
         a.mail_cv = threading.Condition()
+        a._pullers, a._pull_callers, a._pull_lost, a._pull_cursor = {}, {}, {}, {}
         a.spawning, a.retiring = set(), set()
         a.seen, a.deliver_mu, a.pending, a.pending_by_asker = {}, {}, {}, {}
         a.identities = {name: {"kind": "local", "sock": "/fixture/" + name}
@@ -43,6 +46,136 @@ class ConsultRouting(unittest.TestCase):
         if route:
             entry["consult_route"] = route
         self.assertTrue(self.app._store("worker", entry))
+
+    def pull(self, *, ack=True):
+        """Exercise the control socket including the acknowledgement boundary."""
+        client, server = socket.socketpair()
+        req = {"name": "worker", "unread": True, "timeout": 1}
+        with ThreadPoolExecutor(max_workers=1) as pool, server, client:
+            client.settimeout(3)
+            future = pool.submit(self.app._serve_pull, server, req)
+            with client.makefile("rb") as stream:
+                response = json.loads(stream.readline())
+            if ack and response["ok"]:
+                client.sendall(b'{"ack":true}\n')
+            client.shutdown(socket.SHUT_WR)
+            future.result(timeout=3)
+        return response
+
+    def test_managed_session_gap_refuses_pull_until_original_route_returns(self):
+        a = self.app
+        self.activate()
+        self.add("pinned", self.route)
+        self.add("ordinary")
+        a._write_cursor("worker", 0)
+        before = a._inbox_lines("worker")
+        a._scan_sidecars.return_value = {}
+        result = self.pull()
+        self.assertFalse(result["ok"], result)
+        self.assertNotIn("messages", result)
+        self.assertIn("managed native route", result["err"])
+        self.assertEqual(a._read_cursor("worker"), 0)
+        self.assertEqual(a._inbox_lines("worker"), before)
+        self.activate()
+        with patch.object(com8.cc_peer, "deliver") as send:
+            a._deliver_pending("worker")
+            a._deliver_pending("worker")
+            self.assertEqual([call.args[1] for call in send.call_args_list],
+                             ["question-pinned", "question-ordinary"])
+        self.assertEqual(a._read_cursor("worker"), 2)
+
+    def test_pull_rechecks_a_new_native_route_after_scanning_for_a_session(self):
+        a = self.app
+        self.add("ordinary")
+        a._write_cursor("worker", 0)
+        def stale_scan():
+            self.activate()
+            self.add("pinned", self.route)
+            return {}
+        a._scan_sidecars.side_effect = stale_scan
+        result = self.pull()
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(a._read_cursor("worker"), 0)
+        self.assertEqual(a._inbox_entries("worker")[1]["text"], "question-pinned")
+        a._scan_sidecars.side_effect = None
+        with patch.object(com8.cc_peer, "deliver") as send:
+            a._deliver_pending("worker")
+            self.assertEqual([c.args[1] for c in send.call_args_list],
+                             ["question-ordinary", "question-pinned"])
+
+    def test_unmanaged_session_gap_allows_ordinary_mail_only_after_ack(self):
+        a = self.app
+        self.add("ordinary")
+        a._write_cursor("worker", 0)
+        first = self.pull(ack=False)
+        self.assertEqual(first["messages"][0]["text"], "question-ordinary")
+        self.assertEqual(a._read_cursor("worker"), 0)
+        self.assertEqual(self.pull()["messages"], first["messages"])
+        self.assertEqual(a._read_cursor("worker"), 1)
+
+    def test_new_owner_does_not_lose_the_first_pull_to_a_previous_caller(self):
+        a = self.app
+        self.add("ordinary")
+        def replace():
+            a.identities["worker"] = dict(a.identities["worker"])
+            return {}
+        a._scan_sidecars.side_effect = replace
+        result = self.pull()
+        self.assertFalse(result["ok"], result)
+        self.assertIn("changed ownership", result["err"])
+        self.assertFalse(Path(a.cursor_path("worker")).exists())
+        self.assertFalse(Path(a.earlier_path("worker")).exists())
+
+    def test_pull_after_reclaim_only_acks_the_marker_and_following_mail(self):
+        a = self.app
+        self.add("stale", "old")
+        self.add("ordinary")
+        a._write_cursor("worker", 0)
+        first = self.pull(ack=False)
+        self.assertNotIn("question-stale", json.dumps(first))
+        self.assertEqual(first["messages"][0]["consult_state"], "quarantined")
+        self.assertEqual(first["messages"][1]["text"], "question-ordinary")
+        self.assertEqual(a._read_cursor("worker"), 0)
+        self.assertEqual(self.pull()["messages"], first["messages"])
+        self.assertEqual(a._read_cursor("worker"), 2)
+
+    def test_torn_native_question_is_never_replayed_as_plain_text(self):
+        a = self.app
+        self.add("private", self.route)
+        path = Path(a.inbox_path("worker"))
+        torn = path.read_text()[:-3]
+        path.write_text(torn)
+        self.add("ordinary")
+        a._write_cursor("worker", 0)
+        pulled = self.pull(ack=False)
+        self.assertNotIn("question-private", json.dumps(pulled))
+        self.assertEqual(pulled["messages"][1]["text"], "question-ordinary")
+        self.assertEqual(a._read_cursor("worker"), 0)
+        record = pulled["messages"][0]
+        archive = path.parent / "quarantine" / record["archive"]
+        self.assertEqual(archive.read_text(), torn + "\n")
+        self.activate()
+        with patch.object(com8.cc_peer, "deliver") as send:
+            a._deliver_pending("worker")
+            self.assertEqual([c.args[1] for c in send.call_args_list], ["question-ordinary"])
+        self.assertEqual(a._read_cursor("worker"), 2)
+
+    def test_relay_skips_a_write_cut_off_before_the_pin(self):
+        a = self.app
+        self.add("private", self.route)
+        path = Path(a.inbox_path("worker"))
+        path.write_text(path.read_text().split(', "consult_route"')[0])
+        self.assertNotIn("consult_route", path.read_text())
+        self.add("ordinary")
+        ent = a.identities["worker"]
+        ent.update(seat="%7", seat_relay=True, relay_pane={"seat": "%7"})
+        a._seat.state.return_value = "idle"
+        a._seat.send.return_value = {"ok": True}
+        a._deliver_via_seat("worker", ent, a._inbox_lines("worker"), 0)
+        a._seat.send.assert_called_once()
+        self.assertIn("question-ordinary", a._seat.send.call_args.args[1])
+        self.assertNotIn("question-private", a._seat.send.call_args.args[1])
+        self.assertEqual(a._read_cursor("worker"), 2)
 
     def test_later_verified_question_drains_once_past_stale_consult(self):
         a = self.app

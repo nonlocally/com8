@@ -217,12 +217,19 @@ arrives unread and is handed over. A session that holds such a name is pushed
 all of its mail, as before, and mail it was pushed is not announced later as
 older mail.
 
-The daemon refuses a pull for a name not claimed on this device as a local
-identity (a proxy included), for a boxed identity, for one whose seat has the
-keyboard relay on, for a name whose session record names a running process
-with a socket file, and for a name bound to a live session by its `com8_claim`:
-their mail goes elsewhere. The check is repeated while a pull waits and ends it. A name whose session is down for a moment is not refused, and
-the mail held for that session can be pulled in the gap.
+Only a locally claimed identity can pull mail. The daemon refuses
+`wait --unread` while a launch is in progress, a container or keyboard
+relay owns delivery, or a live session receives mail through its native
+name or `com8_claim`. The daemon repeats these checks while a pull waits.
+
+For an ordinary session, a pull can take held mail while the session is
+offline. A managed Claude launch keeps its route even when the session
+record disappears. The daemon refuses the whole pull and leaves the cursor
+unchanged, including when a managed route appears during a session check.
+Use `com8 inbox NAME` for inspection. Once the original route is verified
+and ready again, queued mail drains in order. A plain wait skips pinned
+questions. After release and reclaim, a pull can receive a quarantine
+marker and later mail. Only its acknowledgement advances the cursor.
 
 One caller at a time pulls for a name. A second caller is refused: at once when
 the holder ends its wait in the ordinary way, and otherwise after about 12 to 17
@@ -327,6 +334,10 @@ quarantine a native question. Look for `consult_state: "quarantined"` and
 the original message ID in `com8 inbox NAME`. The complete record stays
 on that device under `$COM8_STATE/mail/NAME/quarantine/` in the file named
 by `consult_archive`. The archive does not count as a delivered answer.
+If a write left an incomplete JSON object, COM8 saves the fragment in
+the same directory. A `mail_state: "damaged"` marker names the file in
+`archive`. Automatic delivery withholds the fragment because the missing
+part might contain the route pin.
 
 ## Terminal server coordinates
 
