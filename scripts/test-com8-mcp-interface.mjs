@@ -85,6 +85,7 @@ try {
   const busRegKind = tools.find((tool) => tool.name === "bus_register").inputSchema.properties.kind;
   assert(busRegKind.enum.includes("mailbox") && busRegKind.enum.includes("antigravity"),
     "bus_register supports mailbox and antigravity kinds");
+  assert.equal(tools.find((tool) => tool.name === "bus_register").inputSchema.properties.resume_on_mail.type, "boolean");
   const busWaitInput = tools.find((tool) => tool.name === "bus_wait").inputSchema.properties;
   assert(busWaitInput.timeout.maximum >= 86400, "bus_wait may wait up to a day");
   assert(tools.find((tool) => tool.name === "com8_spawn").inputSchema.properties.model_connection);
@@ -323,6 +324,10 @@ try {
     assert.equal(mboxA.kind, "mailbox");
     assert.equal(mboxB.kind, "mailbox");
     const busHub = mboxA.hub;
+    const invalidWake = (await rpc("tools/call", { name: "bus_register", arguments: {
+      kind: "mailbox", name: "wrong-kind", hub: "local", resume_on_mail: true,
+    } })).result;
+    assert(invalidWake.isError && /--resume-on-mail needs an existing Codex thread/.test(invalidWake.content[0].text));
     const cancelledBusWait = main.begin("tools/call", { name: "bus_wait", arguments: { target: "mcp-mbox-b", hub: busHub, timeout: 120 } });
     await pause(800);
     main.forget(cancelledBusWait.id);

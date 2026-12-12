@@ -8,7 +8,7 @@ need to verify continuity.
 | Address and client | What can start work | What to check if the reply is missing |
 | --- | --- | --- |
 | Managed Claude Code seat | COM8 pushes to the verified live cross-session socket when the composer is ready. | Inspect the [launch result](CLI.md#verify-a-new-worker). After a menu clears, use `com8 spawn NAME --recheck --json` on that seat. Leave prompts and drafts alone. |
-| Codex bus registration for an exact thread | A compatible interactive client already open on that thread can read the native queue while idle. | Confirm the registration and client refer to the returned UUID. A `queued` receipt alone leaves consumption unknown. |
+| Codex bus registration for an exact thread | A compatible interactive client can read its queue while idle. With [explicit opt-in](#request-a-codex-resume-on-bus-mail), a running local Codex server can resume an unloaded chat. | Confirm the registration and client refer to the returned UUID. A `queued` receipt alone leaves consumption unknown. |
 | Completed headless Codex task | The controller starts a new turn by [resuming the saved request](CODEX-RUN.md#continue-an-exact-thread). | Read the saved result first. Use the original directory, a fresh `--request-id` and `--resume PRIOR_REQUEST_ID`. A completed process has no active reader. |
 | [Headless Antigravity consultation](ANTIGRAVITY-RUN.md) | The controller explicitly calls `agy_run` in the same directory with a fresh request ID and `resume` set to that conversation’s latest successful request ID. | Check that the server offers `agy_run` and `agy_result`. Recover the saved result by request ID. Verify the same `conversation_id` and a one-step increase in `num_turns`. |
 | Local COM8 name eligible for pull, including a spawned Codex seat | A worker calls `com8 wait NAME --unread --timeout 60 --json` or `com8_wait` with `unread: true` after `com8_claim` through that MCP server. | Check the binding and unread count. A plain wait sees only new mail. Spawning a pane does not register a native Codex thread. Managed Claude seats keep their push route during outages. |
@@ -30,6 +30,69 @@ an explicit reply with `strict` and `correlated` both true, the expected
 sender, target and device route. On a bus, check the worker registration,
 recipient, parent message, conversation and payload against the receipt.
 Avoid switching address spaces to recover an unanswered request.
+
+## Request a Codex resume on Bus mail
+
+**Use a dedicated thread.** Enabling resume for a Bus lets a message
+on that Bus trigger earlier work already in the same Codex queue.
+The thread can have pending messages from other sources. Check its
+backlog, ownership, local tools, permissions and model budget first.
+If a COM8 native request still owns the conversation, continue it with
+the native owner. Follow the [handoff procedure](NATIVE-HANDOFF.md)
+if you want to transfer control permanently. This option makes no transfer.
+
+For a team that wants that behavior, first check that `codex queue --help`
+lists `--resume` and the COM8 registration help lists `--resume-on-mail`.
+Use a compatible local Codex app server that already serves the same
+account and Codex home. The [Codex app server](https://developers.openai.com/codex/app-server/)
+supports a Unix socket. COM8 relies on normal local discovery and supplies
+no remote endpoint. The adapter does not start or install a Codex daemon.
+
+From within the intended interactive thread, after checking the hub
+and choosing the private team and authorized sender, run
+
+```sh
+com8 bus status --no-start --json
+com8 bus register --kind codex --bus "$team" --allow-from "$sender_user" --resume-on-mail --json
+```
+
+An owner operating from a different shell can supply the verified
+`--session "$thread_uuid"`. With MCP, check that `bus_register`
+advertises `resume_on_mail` and set it to true. Require the exact agent,
+Bus and `resume_on_mail: true` in the result. Shared and guest Buses
+use the existing auto-accept registration rules. Inbound sender restrictions
+apply to the registration on this hub and continue to apply after opting out.
+
+The default is queue only. The latest explicit registration of this
+thread on this hub selects **one** trigger Bus. Registering again without
+`--resume-on-mail` clears the request, including when joining another Bus.
+Leaving the selected Bus or retiring the registration clears it too.
+These actions leave previously queued and running work intact.
+
+For a matching dispatch, the worker asks Codex to enqueue once with
+`--resume`. [Codex CLI 0.177.1](https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/tui/src/session_queue_commands.rs#L85-L95)
+can warn about a failed resume even on a successful enqueue. COM8 keeps
+the receipt at `queued`. Look for the warning or the request in receipt
+details and wait for a correlated reply. If the app server was absent,
+check for another reader and any pending work before opening the exact
+thread. Avoid reposting. The same message may already be waiting.
+
+### Repeat without a provider account
+
+On macOS with Codex CLI 0.177.1, Python 3.12, Node 20+ and Bash,
+use the repository's scripts and a checkout or an extracted release.
+
+```sh
+python3.12 -IBOS scripts/qualify-codex-queue.py --cli /absolute/path/to/bin/com8
+```
+
+The check uses four disposable homes, a local broker, real Codex queue
+commands and synthetic model responses. A plain registration left one
+pending message. With a server and explicit opt-in, the new message
+started one turn. An earlier pending prompt resulted in two separate
+turns, in order. Without the server, Codex warned and left the message
+pending. These checks inspect the queue, context and exact turn records.
+The synthetic endpoint sends no Bus replies.
 
 ## Two finite Codex checks
 

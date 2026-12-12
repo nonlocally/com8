@@ -156,6 +156,9 @@ after a disconnect and reconcile any uncertain attempt before new work.
    reply mechanism; do not use a spawned Codex agent's durable name as though
    it were automatically bound to the Codex queue. An idle Codex client
    already attached to the exact registered thread can consume queued mail.
+   For a dedicated reader with a running local Codex server, see
+   `communicate-bus` for the optional `resume_on_mail` setting.
+   Earlier messages in that same queue can run too.
    For a completed headless task, explicitly resume the saved request.
    Report which route actually produced a reply.
 5. Bring the returned answer to the user. A stored request, queued turn or idle

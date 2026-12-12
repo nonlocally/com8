@@ -867,6 +867,174 @@ class SafetyGuardrailsAndAllowFromTests(unittest.TestCase):
         self.assertEqual(acks["m_ok"][0], "queued")
 
 
+class CodexReaderTests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name).resolve()
+        self.url = "https://bus.example"
+        self.tid = "12345678-9abc-4def-8000-0123456789ab"
+        self.key = self.url + "|codex:" + self.tid
+        self.envelope = dict(bus="one", target="a_worker", id="m_test", message="x\n--resume",
+                             sender={"user": "reader"})
+        self.home = self.root / "codex"
+        self.home.mkdir()
+        self.env = dict(HOME=str(self.root), CODEX_HOME=str(self.home), CODEX_THREAD_ID=self.tid,
+                        COMM_STATE=str(self.root / "state"), PATH=os.defpath)
+        def start(patch):
+            self.addCleanup(patch.stop)
+            return patch.start()
+        start(mock.patch.dict(os.environ, self.env, clear=True))
+        start(mock.patch.object(bus, "sidecars", return_value=[]))
+        start(mock.patch.object(bus, "session_index", return_value={self.tid: dict(thread_name="mutable")}))
+        start(mock.patch.object(bus, "connection", return_value={"url": self.url}))
+        start(mock.patch.object(bus, "device_metadata", return_value={}))
+        start(mock.patch.object(bus, "start_worker"))
+        start(mock.patch.object(bus, "_process_info", return_value=(0, "")))
+        start(mock.patch("codex_path.local_codex", return_value="/bin/fixture"))
+        self.wire = start(mock.patch.object(bus, "request", side_effect=self.request))
+        self.cli = start(mock.patch.object(bus.subprocess, "run", side_effect=self.command))
+        self.help = "  --message <TEXT>\n  --resume\n       Attempt to resume.\n"
+        self.code, self.stderr = 0, b""
+
+    def command(self, args, **kw):
+        if args[1:] == ["queue", "--help"]:
+            return subprocess.CompletedProcess(args, 0, self.help, "")
+        return subprocess.CompletedProcess(args, self.code, b"", self.stderr)
+
+    def request(self, conn, op, **kw):
+        if op == "snapshot":
+            return {"buses": [{"name": "one", "visibility": "private"}]}
+        self.assertNotIn("codex_resume_bus", kw)
+        self.assertNotIn("resume_on_mail", kw)
+        self.assertIn(op, ("register", "leave"))
+        return dict(ok=True, id="a_worker", epoch=1, buses=["one", "two"])
+
+    def register(self, *args, team="one"):
+        return bus.run(bus.parser().parse_args(["register", "--bus", team, *args]))
+
+    def reader(self):
+        return bus.registrations()[self.key]
+
+    def dispatched(self, record, resume):
+        self.cli.reset_mock()
+        result = bus.deliver(record, self.envelope)
+        writes = [c for c in self.cli.call_args_list if "--help" not in c.args[0]]
+        self.assertEqual(len(writes), 1)
+        c, = writes
+        args = c.args[0]
+        self.assertEqual(args[:3], ["/bin/fixture", "queue", "--thread=" + self.tid])
+        self.assertTrue(args[3].startswith("--message=[communicate bus message m_test]"))
+        self.assertIn(self.envelope["message"], args[3])
+        self.assertEqual(args[4:], ["--resume"] if resume else [])
+        self.assertEqual(c.kwargs["env"]["CODEX_HOME"], str(self.home))
+        self.assertEqual(result[0], "queued")
+        self.assertIn("not confirmed", result[1])
+        return result[1]
+
+    def test_scoped_and_replaced(self):
+        self.assertFalse(self.register()["resume_on_mail"])
+        original = self.reader()
+        self.dispatched(original, False)
+        self.assertTrue(self.register("--resume-on-mail")["resume_on_mail"])
+        self.assertFalse(bus.codex_route_current(original))
+        record = self.reader()
+        self.assertNotIn("_queue_resume", record)
+        self.assertIn("resume requested", self.dispatched(record, True))
+        self.envelope["bus"] = "two"
+        self.dispatched(record, False)
+        self.assertFalse(self.register(team="two")["resume_on_mail"])
+        self.assertNotIn("codex_resume_bus", self.reader())
+        self.assertFalse(bus.codex_route_current(record))
+
+    def test_supported_exact_thread(self):
+        for text in ("--resume", "   --resume  Ask the server"):
+            self.assertTrue(bus.supports_queue_resume(text))
+        for text in ("--resume-id", "Usage: queue --resume", "  --resume VALUE", "--resume=<n>"):
+            self.assertFalse(bus.supports_queue_resume(text))
+        with self.assertRaisesRegex(bus.BusError, "exact Codex"):
+            self.register("--resume-on-mail", "mutable")
+        with self.assertRaisesRegex(bus.BusError, "needs an existing Codex"):
+            self.register("--kind", "mailbox", "--name", "box", "--resume-on-mail")
+        self.help = "--resume-id"
+        with self.assertRaisesRegex(bus.BusError, "support"):
+            self.register("--resume-on-mail")
+        self.wire.assert_not_called()
+        self.assertFalse(self.register()["resume_on_mail"])
+
+    def test_existing_guard_and_allowlist(self):
+        with self.assertRaisesRegex(bus.BusError, "shared bus"):
+            self.register("--resume-on-mail", team="general")
+        self.assertTrue(self.register("--resume-on-mail", "--allow-from", "alice", team="general")["resume_on_mail"])
+        self.assertFalse(bus.resume_route(self.reader(), dict(self.envelope, bus="general")))
+        self.assertTrue(self.register("--kind", "codex", "--session", self.tid,
+                                      "--resume-on-mail", "--allow-from", "reader")["resume_on_mail"])
+        record = self.reader()
+        self.assertTrue(bus.resume_route(record, self.envelope))
+        self.assertFalse(bus.resume_route(record, dict(self.envelope, target="a_other")))
+        self.assertFalse(bus.resume_route(dict(record, buses="one"), self.envelope))
+        self.cli.reset_mock()
+        with self.assertRaisesRegex(bus.BusError, "allow-from"):
+            bus.deliver(record, dict(self.envelope, sender={"user": "other"}))
+        self.cli.assert_not_called()
+        self.register("--resume-on-mail", "--allow-from", "other")
+        self.cli.reset_mock()
+        self.assertIsNone(bus.deliver(record, self.envelope))
+        self.assertEqual([c.args[0][1:] for c in self.cli.call_args_list], [["queue", "--help"]])
+
+    def test_downgrade_warning_failure_and_timeout(self):
+        self.register("--resume-on-mail")
+        record = self.reader()
+        self.stderr = b"Warning: message was queued, but could not resume thread <private>"
+        note = self.dispatched(record, True)
+        self.assertIn("resume failed", note)
+        self.assertNotIn("private", note)
+        self.help = "queue help"
+        self.assertIn("resume unavailable", self.dispatched(record, False))
+        self.help = "--resume"
+        self.code = 1
+        self.cli.reset_mock()
+        with self.assertRaisesRegex(bus.BusError, "rejected"):
+            bus.deliver(record, self.envelope)
+        self.assertEqual(self.cli.call_count, 2)
+        self.cli.reset_mock()
+        self.cli.side_effect = [subprocess.CompletedProcess([], 0, self.help),
+                                subprocess.TimeoutExpired(["queue", "private"], 20)]
+        with self.assertRaisesRegex(bus.BusError, "outcome unknown") as caught:
+            bus.deliver(record, self.envelope)
+        self.assertNotIn("private", str(caught.exception))
+        self.assertEqual(self.cli.call_count, 2)
+
+    def test_leave_and_retire(self):
+        self.register("--resume-on-mail")
+        bus.run(bus.parser().parse_args(["leave", "--bus", "one"]))
+        self.assertNotIn("codex_resume_bus", self.reader())
+        self.register("--resume-on-mail")
+        bus.apply_retirement({"url": self.url}, {"agent": "a_worker", "epoch": 2})
+        self.assertNotIn("codex_resume_bus", self.reader())
+
+    def test_recorded_native_ownership(self):
+        from codex_run import Codex
+        from native_run import result_head, workspace_identity
+        registry = self.root / "state/codex-runs"
+        registry.mkdir(parents=True)
+        p = registry / ("thread." + self.tid + ".head")
+        record = dict(ok=True, request_id="prior", status="completed", thread_id=self.tid,
+                      fingerprint="c"*64, dir=str(self.root), resume=None, reply="answer")
+        (registry / "prior.json").write_text(json.dumps(record))
+        owner = result_head(record, Codex(), "a"*64, workspace_identity(record["dir"]))
+        for state in (owner, dict(owner, owner="uncertain"), {}, dict(owner, owner="terminal", result_digest="bad")):
+            p.write_text(json.dumps(state))
+            with self.assertRaisesRegex(bus.BusError, "owner"):
+                self.register("--resume-on-mail")
+        self.wire.assert_not_called()
+        p.write_text(json.dumps(dict(owner, owner="terminal")))
+        self.register("--resume-on-mail")
+        self.dispatched(self.reader(), True)
+        p.write_text("broken")
+        self.assertIn("resume unavailable", self.dispatched(self.reader(), False))
+
+
 class SupervisedWorkerAndInstallerTests(unittest.TestCase):
     def setUp(self):
         self.temp = Path(tempfile.mkdtemp(prefix="bus-v08-svc-")).resolve()
