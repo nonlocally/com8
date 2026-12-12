@@ -57,6 +57,7 @@ REQUEST_TIMEOUT = 12
 LONG_POLL_WAIT_MS = 25000
 LONG_POLL_TIMEOUT_SLACK = 10
 POLL_INTERVAL = 2
+DELIVERY_HISTORY = 172800
 BACKOFF_INITIAL = 0.5
 BACKOFF_MAX = 30.0
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -1329,6 +1330,7 @@ def apply_retirement(conn, result):
             if epoch >= row.get("epoch", 0):
                 row["buses"], row["reply_until"], row["retired"], row["epoch"] = [], 0, True, epoch
                 row.pop("codex_resume_bus", None)
+                row.pop("codex_resume_generation", None)
         write_json(state_dir() / "registrations.json", regs)
     agent_id = result.get("agent")
     if isinstance(agent_id, str) and MAILBOX_AGENT_ID_RE.fullmatch(agent_id):
@@ -1403,6 +1405,8 @@ def register(args):
             raise BusError("check the saved native owner and handoff before enabling --resume-on-mail")
         # Local only. A subsequent registration replaces the entire choice.
         ident["codex_resume_bus"] = args.bus
+        # The hub epoch need not change when the owner replaces a local opt-in.
+        ident["codex_resume_generation"] = secrets.token_hex(16)
     conn = connection(hub=args.hub)
     auto_accept_reasons = detect_auto_accept(ident)
     if resume:
@@ -1640,16 +1644,84 @@ def resume_route(record, envelope):
             and sender_allowed(record, envelope))
 
 
-def codex_route_current(record):
+_CODEX_ROUTE = ("url", "session_key", "id", "epoch", "kind", "thread", "codex_home", "binary",
+                "retired", "buses", "codex_resume_bus", "codex_resume_generation", "allow_from")
+
+
+def codex_route_current(record, rows=None):
     # The poll can hold a snapshot across a leave, opt-out or re-registration.
-    matches = [row for row in registrations().values()
+    matches = [row for row in (registrations() if rows is None else rows).values()
                if active_adapter(row) and row["url"] == record["url"] and row["id"] == record["id"]]
-    fields = ("url", "session_key", "id", "epoch", "kind", "thread", "codex_home", "binary",
-              "retired", "buses", "codex_resume_bus", "allow_from")
-    return len(matches) == 1 and all(matches[0].get(k) == record.get(k) for k in fields)
+    return len(matches) == 1 and all(matches[0].get(k) == record.get(k) for k in _CODEX_ROUTE)
 
 
-def deliver(record, envelope):
+def _dispatch_route(record, message_id, team):
+    """Bind the registration and provider directory, without storing their contents in receipts."""
+    try:
+        thread = record["thread"]
+        home = Path(record["codex_home"])
+        if (record["kind"] != "codex" or record.get("retired") or not home.is_absolute()
+                or not all(isinstance(k, str) and k for k in (record["id"], record["url"], message_id, team))
+                or team != record["codex_resume_bus"] or not isinstance(record["buses"], list) or team not in record["buses"]
+                or type(record["epoch"]) is not int or record["epoch"] < 0
+                or not re.fullmatch("[0-9a-f]{32}", record["codex_resume_generation"])
+                or str(uuid.UUID(thread)) != thread or record["session_key"] != "codex:" + thread):
+            return None
+        path = home.resolve(strict=True)
+        info = path.stat()
+        if not stat.S_ISDIR(info.st_mode):
+            return None
+        scope = [record.get(k) for k in _CODEX_ROUTE]
+        data = [scope, message_id, team, str(path), info.st_dev, info.st_ino]
+        return hashlib.sha256(json.dumps(data).encode()).hexdigest()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        return None
+
+
+def _dispatch_checksum(route, submission, digest, at):
+    return hashlib.sha256(json.dumps([route, submission, digest, at]).encode()).hexdigest()
+
+
+def codex_dispatch(root, record, message_id, team):
+    """Read one private Bus state directory using the exact current Codex registration.
+
+    Returns the queue submission ID, frame SHA-256 and local acceptance time (Unix seconds).
+    None means unavailable. Neither result establishes consumption or authorizes a retry.
+    Re-registering replaces the opt-in even when the hub epoch stays the same.
+    """
+    try:
+        if type(record["epoch"]) is not int:
+            return None
+        root = Path(root)
+        path, registry = root / "receipts.sqlite", root / "registrations.json"
+        for item in (root, path, registry):
+            st = item.lstat()
+            if (st.st_uid != os.getuid() or st.st_mode & 0o077 or
+                    not (stat.S_ISDIR(st.st_mode) if item == root else stat.S_ISREG(st.st_mode))):
+                return None
+        with contextlib.closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+            row = db.execute("""SELECT c.binding,c.submission,c.digest,c.at FROM codex_dispatch_v1 c
+                JOIN delivered d USING(hub,id) WHERE c.hub=? AND c.id=? AND d.status='queued'
+                AND c.at<=d.at""", (record["url"], message_id)).fetchone()
+        if not row:
+            return None
+        binding, submission, digest, at = row
+        if (not 0 <= time.time() - at <= DELIVERY_HISTORY or not re.fullmatch("[0-9a-f]{64}", digest)
+                or not re.fullmatch("[a-zA-Z0-9_-]{1,128}", submission)):
+            return None
+        rows = read_json(registry)
+        if not rows or not codex_route_current(record, rows):
+            return None
+        current = rows[record["url"] + "|" + record["session_key"]]
+        route = _dispatch_route(current, message_id, team)
+        if route and binding == _dispatch_checksum(route, submission, digest, at):
+            return {"submission": submission, "digest": digest, "at": at}
+    except (OSError, sqlite3.Error, KeyError, ValueError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def deliver(record, envelope, *, _observe=False):
     if record["kind"] in ("mailbox", "codex") and not sender_allowed(record, envelope):
         raise BusError("blocked by recipient local allow-from policy", "forbidden")
     if record["kind"] == "mailbox":
@@ -1669,6 +1741,7 @@ def deliver(record, envelope):
         env["CODEX_HOME"] = record["codex_home"]
     cmd = [record["binary"], "queue", "--thread=" + record["thread"], "--message=" + content]
     detail = ""
+    route = None
     if resume_route(record, envelope):
         # A user may replace the CLI after registration. Probe before the only
         # enqueue. Never retry a real queue command to work around an error.
@@ -1684,6 +1757,9 @@ def deliver(record, envelope):
             cmd.append("--resume")
         else:
             detail = "resume unavailable, queued only; "
+        epoch = envelope.get("recipient_epoch")
+        if _observe and (epoch is None or (type(epoch) is int and epoch == record.get("epoch"))):
+            route = _dispatch_route(record, envelope["id"], envelope["bus"])
     try:
         result = subprocess.run(cmd, env=env, capture_output=True, timeout=20)
     except subprocess.TimeoutExpired:
@@ -1695,7 +1771,15 @@ def deliver(record, envelope):
         # accepted but the resume failed. Never copy diagnostics to the hub.
         detail = ("resume failed, queued only; " if b"could not resume thread" in result.stderr
                   else "resume requested; ")
-    return "queued", "enqueued in the existing Codex thread; " + detail + "consumption/answer not confirmed"
+    receipt = ("queued", "enqueued in the existing Codex thread; " + detail + "consumption/answer not confirmed")
+    if route and isinstance(getattr(result, "stdout", None), bytes):
+        match = re.fullmatch(rb"Queued message ([a-zA-Z0-9_-]{1,128}) for thread "
+                             + record["thread"].encode() + rb"\.(?:\r?\n)?", result.stdout)
+        if match and route == _dispatch_route(record, envelope["id"], envelope["bus"]):
+            submission = match[1].decode()
+            digest, at = hashlib.sha256(os.fsencode(content)).hexdigest(), float(time.time())
+            return (*receipt, (_dispatch_checksum(route, submission, digest, at), submission, digest, at))
+    return receipt
 
 
 # ---- Canonical shared on-disk mailbox store (interoperable with nl-bus 0.9.0) ----
@@ -3040,6 +3124,45 @@ def worker_main(supervised=False):
     return result
 
 
+def _journal_delivery(db, hub, message_id, outcome, detail, dispatch=None):
+    # Mandatory dedup survives a lost ACK even if optional observation fails.
+    # Update in place so an ACK retry cannot fire a DELETE trigger on SQLite
+    # builds with recursive triggers enabled.
+    db.execute("""INSERT INTO delivered VALUES (?,?,?,?,?) ON CONFLICT(hub,id) DO UPDATE SET
+                  status=excluded.status,detail=excluded.detail,at=excluded.at""",
+               (hub, message_id, outcome, detail, time.time()))
+    db.commit()
+    if dispatch is None or outcome != "queued":
+        return
+    with contextlib.suppress(sqlite3.Error), db:
+        db.execute("BEGIN")
+        db.execute("""CREATE TABLE IF NOT EXISTS codex_dispatch_v1
+            (hub TEXT,id TEXT,binding TEXT,submission TEXT,digest TEXT,at REAL,PRIMARY KEY(hub,id))""")
+        db.execute("INSERT OR REPLACE INTO codex_dispatch_v1 VALUES (?,?,?,?,?,?)",
+                   (hub, message_id, *dispatch))
+        # Older workers also delete delivered rows. Do not change the five-column
+        # layout or copy an observation when rehome copies dedup to another origin.
+        db.execute("""CREATE TRIGGER IF NOT EXISTS forget_codex_dispatch_v1 AFTER DELETE ON delivered
+            BEGIN DELETE FROM codex_dispatch_v1 WHERE hub=OLD.hub AND id=OLD.id; END""")
+
+
+def _prune_deliveries(db):
+    cutoff = time.time() - DELIVERY_HISTORY
+    # A trigger belongs to its source table. Removing only the optional table
+    # would leave SQLite unable to compile even an ordinary delivered DELETE.
+    schema = dict(db.execute("""SELECT name,type FROM sqlite_master
+        WHERE name IN ('codex_dispatch_v1','forget_codex_dispatch_v1')"""))
+    has_dispatch = schema.get("codex_dispatch_v1") == "table"
+    if not has_dispatch and schema.get("forget_codex_dispatch_v1") == "trigger":
+        db.execute("DROP TRIGGER forget_codex_dispatch_v1")
+    db.execute("DELETE FROM delivered WHERE at < ?", (cutoff,))
+    db.commit()
+    # A repeated ACK can refresh delivered.at, never the original dispatch time.
+    if has_dispatch:
+        with contextlib.suppress(sqlite3.Error), db:
+            db.execute("DELETE FROM codex_dispatch_v1 WHERE at < ?", (cutoff,))
+
+
 def worker(supervised=False):
     from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
@@ -3225,6 +3348,8 @@ def worker(supervised=False):
                 return None
             if record.get("kind") == "codex" and not codex_route_current(record):
                 return None
+            if record.get("codex_resume_generation"):
+                return deliver(record, envelope, _observe=True)
             return deliver(record, envelope)
 
         def lookup_delivered(url, message_id):
@@ -3234,14 +3359,12 @@ def worker(supervised=False):
                 return db.execute("SELECT status,detail FROM delivered WHERE hub=? AND id=?",
                                   (url, message_id)).fetchone()
 
-        def record_and_ack(conn, record, envelope, outcome, detail):
+        def record_and_ack(conn, record, envelope, outcome, detail, dispatch=None):
             # Journal before ACK. An ACK failure must not lose the outcomes of
             # other deliveries in this batch or cause their re-execution.
             with db_lock:
                 if not db_closed:
-                    db.execute("INSERT OR REPLACE INTO delivered VALUES (?,?,?,?,?)",
-                               (record["url"], envelope["id"], outcome, detail, time.time()))
-                    db.commit()
+                    _journal_delivery(db, record["url"], envelope["id"], outcome, detail, dispatch)
             selectors = {"expected_epoch": service_epoch(record)} if service_epoch(record) is not None else {}
             request(conn, "ack", agent=record["id"], id=envelope["id"],
                     status=outcome, detail=detail, lease=envelope["lease"], **selectors)
@@ -3249,8 +3372,7 @@ def worker(supervised=False):
         def prune_delivered():
             with db_lock:
                 if not db_closed:
-                    db.execute("DELETE FROM delivered WHERE at < ?", (time.time() - 172800,))
-                    db.commit()
+                    _prune_deliveries(db)
 
         try:
             with ThreadPoolExecutor(max_workers=32, thread_name_prefix="bus-delivery") as delivery_pool:
@@ -4299,6 +4421,7 @@ def run_command(args):
                         row["buses"] = [b for b in row["buses"] if b != args.bus]
                         if row.get("codex_resume_bus") == args.bus:
                             row.pop("codex_resume_bus", None)
+                            row.pop("codex_resume_generation", None)
                         updated_row = dict(row)
                 write_json(state_dir() / "registrations.json", regs)
             if record.get("kind") == "mailbox" and updated_row is not None:
