@@ -3,7 +3,9 @@ import json
 from pathlib import Path
 import runpy
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 import uuid
 
 
@@ -18,6 +20,12 @@ SENT = dict(id="m_" + uuid.uuid4().hex, target="a_" + uuid.uuid4().hex,
             conversation_id="c_" + uuid.uuid4().hex, correlation_version=1, in_reply_to=None)
 SEED, CHALLENGE = "A_" + uuid.uuid4().hex, "B_" + uuid.uuid4().hex
 ANSWER = SEED + " " + CHALLENGE
+SECOND = 1767225600  # 2026-01-01 00:00:00 UTC
+BOUND = SECOND * 10**9 + 123_456_789
+
+
+def encode(rows):
+    return b"".join(json.dumps(row).encode() + b"\n" for row in rows)
 
 
 def event(kind, **fields):
@@ -213,16 +221,98 @@ class IdleReply(unittest.TestCase):
         with self.assertRaises(idle["Failure"]):
             self.check(rows)
 
-    def test_observer_reports_one_user_frame_only_after_validating_context(self):
+    def observer(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
         seat = idle["IdleSeat"]({})
         seat.thread, seat.prior_turn = THREAD, PRIOR
         seat.verify = lambda: None
-        seat.prefix = [dict(type="earlier")]
+        seat.log = Path(home.name) / "record.jsonl"
+        seat.prefix_bytes = encode([dict(type="earlier")])
+        seat.log.write_bytes(seat.prefix_bytes)
+        seat.prefix = seat.rows()
+        with patch.object(idle["time"], "time_ns", return_value=BOUND):
+            seat.before_send()
+        self.assertEqual(seat.send_bound_ns, BOUND)
+        return seat
+
+    def timed_rows(self):
         rows = self.rows()
+        rows[0]["timestamp"] = "2026-01-01T00:00:00.500Z"
+        rows[0]["payload"]["started_at"] = SECOND
+        return rows
+
+    def observe(self, seat):
+        with patch.object(idle["time"], "time_ns", return_value=BOUND + 2 * 10**9):
+            return seat.observe(SENT, SENDER, HUB, ANSWER, idle["gate"]["completed_reply"])
+
+    def test_baseline_requires_full_lines_unchanged_through_send(self):
+        seat = self.observer()
+        start = encode(self.timed_rows()[:1])
+        for tail in (start[:-2], start[:-1]):
+            seat.log.write_bytes(seat.prefix_bytes + tail)
+            with self.assertRaisesRegex(idle["Failure"], "incomplete transcript line"):
+                seat.rows()
+        for change in (start, start[:-2], b" "):
+            seat.log.write_bytes(seat.prefix_bytes + change)
+            with self.assertRaisesRegex(idle["Failure"], "changed before send"):
+                seat.before_send()
+        # Even a byte change that preserves the parsed JSON invalidates the proof.
+        seat.log.write_bytes(seat.prefix_bytes)
+        seat.before_send()
+        seat.log.write_bytes(b" " + seat.prefix_bytes + encode(self.timed_rows()))
+        with self.assertRaisesRegex(idle["Failure"], "changed under observation"):
+            self.observe(seat)
+
+    def test_record_timestamp_and_whole_second_turn_start(self):
+        rows = self.timed_rows()
+        check = idle["check_start_time"]
+        def delta(stamp, started=SECOND):
+            rows[0]["timestamp"] = stamp
+            rows[0]["payload"]["started_at"] = started
+            return check(rows[0], BOUND, BOUND + 2 * 10**9)
+
+        self.assertEqual(delta("2026-01-01T00:00:00.123456790Z"), 1)
+        self.assertEqual(delta("2026-01-01T01:00:00.124+01:00"), 543211)
+        self.assertEqual(delta("2026-01-01T00:00:01Z"), 876543211)
+        for stamp in ("2025-12-31T23:59:01Z", "2026-01-01T00:00:00.123456788Z",
+                      "2026-01-01T00:00:00.123Z", "2026-01-01T00:00:00Z", "2026-01-01T00:00:03Z",
+                      "2026-01-01T00:00:01", "2026-02-31T00:00:01Z", True, None):
+            with self.subTest(stamp=stamp), self.assertRaises(idle["Failure"]):
+                delta(stamp)
+        for started in (SECOND - 1, SECOND + 1, float(SECOND), str(SECOND), True, None):
+            with self.subTest(started=started), self.assertRaises(idle["Failure"]):
+                delta("2026-01-01T00:00:00.500Z", started)
+
+    def test_older_start_cannot_be_qualified_by_late_append(self):
+        for key in ("timestamp", "started_at", "completion"):
+            seat, rows = self.observer(), self.timed_rows()
+            if key == "timestamp":
+                rows[0]["timestamp"] = "2025-12-31T23:59:01Z"
+            elif key == "started_at":
+                rows[0]["payload"]["started_at"] = SECOND - 59
+            else:
+                rows[-1]["payload"]["started_at"] = SECOND - 59
+            seat.log.write_bytes(seat.prefix_bytes + encode(rows))
+            with self.subTest(field=key), self.assertRaises(idle["Failure"]):
+                self.observe(seat)
+            self.assertNotIn("new_turn", seat.report)
+
+    def test_after_send_wait_for_newline_before_qualifying(self):
+        seat = self.observer()
+        data = seat.prefix_bytes + encode(self.timed_rows())
+        seat.log.write_bytes(data[:-1])
+        with patch.object(idle["time"], "sleep", side_effect=lambda _: seat.log.write_bytes(data)) as sleep:
+            self.assertEqual(self.observe(seat), self.receipt)
+        sleep.assert_called_once()
+        self.assertEqual(seat.report["start_record_ms_after_send_bound"], 376.543)
+
+    def test_observer_reports_one_user_frame_only_after_validating_context(self):
+        seat, rows = self.observer(), self.timed_rows()
 
         def observe(records):
-            seat.rows = lambda: seat.prefix + records
-            return seat.observe(SENT, SENDER, HUB, ANSWER, idle["gate"]["completed_reply"])
+            seat.log.write_bytes(seat.prefix_bytes + encode(records))
+            return self.observe(seat)
 
         context = dict(type="response_item", payload=dict(type="message", role="developer",
                        content=[dict(type="input_text", text="Use " + ANSWER)]))

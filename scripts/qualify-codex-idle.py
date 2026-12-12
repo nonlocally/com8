@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Opt-in idle Codex seat check. No terminal input or controller turn after dispatch."""
 import argparse
+import calendar
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -21,6 +23,28 @@ require, Failure = gate["require"], gate["Failure"]
 
 def events(rows):
     return [r["payload"] for r in rows if r.get("type") == "event_msg"]
+
+
+def check_start_time(start, bound_ns, observed_ns):
+    """Check the timestamp of the start record, preserving its fractional digits."""
+    stamp = start.get("timestamp")
+    match = isinstance(stamp, str) and re.fullmatch(
+        r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", stamp)
+    require(match, "missing or malformed start timestamp")
+    try:
+        instant = datetime.fromisoformat(match[1] + ("+00:00" if match[3] == "Z" else match[3]))
+        second = calendar.timegm(instant.utctimetuple())
+    except (ValueError, OverflowError):
+        raise Failure("invalid start timestamp") from None
+    stamp_ns = second * 10**9 + int((match[2] or "").ljust(9, "0"))
+    # A stamp rounded down into the bucket containing dispatch is ambiguous.
+    # An older whole-second started_at also contradicts a delayed log write.
+    started = start["payload"].get("started_at")
+    require(type(bound_ns) is int and bound_ns <= stamp_ns <= observed_ns,
+            "start record predates the send bound or lies in the future")
+    require(type(started) is int and bound_ns // 10**9 <= started <= second,
+            "turn start contradicts the send bound or record timestamp")
+    return stamp_ns - bound_ns
 
 
 def check_input(text, sent, sender, hub, expected):
@@ -221,6 +245,8 @@ class IdleSeat:
         self.report = report
         self.daemon = None
         self.server_info = None
+        self.prefix_bytes = None
+        self.send_bound_ns = None
 
     def prepare(self, cli, binary, work, env):
         root = work.parent.resolve()
@@ -303,7 +329,8 @@ class IdleSeat:
                 time.sleep(1)
                 self.verify()
                 require(self.run(self.cli, "seat", "state", self.seat) == "idle", "seat still busy")
-                rows = self.rows()
+                self.prefix_bytes = self.log.read_bytes()
+                rows = self.rows(self.prefix_bytes)
                 starts = [e["turn_id"] for e in events(rows) if e["type"] == "task_started"]
                 require(len(starts) == 1 and starts[0] and rows[:len(initial)] == initial
                         and all(row["type"] == "event_msg" and row["payload"]["type"] == "thread_settings_applied"
@@ -316,9 +343,17 @@ class IdleSeat:
             time.sleep(.3)
         raise Failure("could not verify idle composer and seeded context")
 
-    def rows(self):
-        lines = self.log.read_bytes().split(b"\n")
-        return [gate["evidence_json"](line) for line in lines[:-1] if line]
+    def rows(self, raw=None):
+        data = self.log.read_bytes() if raw is None else raw
+        require(data.endswith(b"\n"), "incomplete transcript line")
+        return [gate["evidence_json"](line) for line in data[:-1].split(b"\n")]
+
+    def before_send(self):
+        self.send_bound_ns = None
+        self.verify()
+        require(self.prefix_bytes and self.prefix_bytes.endswith(b"\n")
+                and self.log.read_bytes() == self.prefix_bytes, "transcript changed before send")
+        self.send_bound_ns = time.time_ns()
 
     def identity(self):
         info = self.tmux("display-message", "-p", "-t", self.seat,
@@ -331,27 +366,44 @@ class IdleSeat:
         require(self.identity() == self.binding, "seat changed")
 
     def observe(self, sent, sender, hub, expected, completed_reply):
+        require(self.prefix_bytes and self.prefix and self.send_bound_ns is not None,
+                "missing pre-send baseline or clock bound")
         self.report["queue"] = "accepted"
         begin = time.monotonic()
-        started = False
-        while time.monotonic() - begin < (90 if started else 30):
+        after_ns = None
+        previous = self.prefix_bytes
+        while time.monotonic() - begin < (90 if after_ns is not None else 30):
             self.verify()
-            rows = self.rows()
-            require(self.prefix and rows[:len(self.prefix)] == self.prefix, "missing or changed pre-dispatch transcript")
-            delta = rows[len(self.prefix):]
+            snapshot = self.log.read_bytes()
+            require(snapshot.startswith(previous), "transcript changed under observation")
+            previous = snapshot
+            tail = snapshot[len(self.prefix_bytes):]
+            if not tail.endswith(b"\n"):
+                # The writer may still be appending. Never accept a partial snapshot.
+                time.sleep(.3)
+                continue
+            delta = self.rows(tail)
             kinds = [event["type"] for event in events(delta)]
-            if "task_started" in kinds and not started:
-                started = True
-                self.report["new_turn"] = True
+            if "task_started" in kinds and after_ns is None:
+                require(delta[0]["type"] == "event_msg" and delta[0]["payload"]["type"] == "task_started",
+                        "unexpected records before turn start")
+                after_ns = check_start_time(delta[0], self.send_bound_ns, time.time_ns())
             if "task_complete" in kinds:
+                require(after_ns is not None, "turn completion without a start")
+                if "started_at" in delta[-1]["payload"]:
+                    reported = delta[-1]["payload"]["started_at"]
+                    require(type(reported) is int and reported == delta[0]["payload"]["started_at"],
+                            "completion contradicts start time")
                 receipt = idle_receipt(delta, self.thread, sent, sender, hub, expected,
                                        completed_reply, self.prior_turn, self.prefix[-1])
+                self.report["new_turn"] = True
+                self.report["start_record_ms_after_send_bound"] = round(after_ns / 10**6, 3)
                 self.report["user_role_frames"] = ["queued bus message"]
                 self.report["turn_trigger"] = "queue"
                 return receipt
             time.sleep(.3)
-        self.report["new_turn"] = started
-        raise Failure("follow-up incomplete" if started else "queued, no turn observed within 30 seconds")
+        self.report["new_turn"] = False
+        raise Failure("follow-up incomplete" if after_ns is not None else "queued, no turn observed within 30 seconds")
 
     def close(self):
         try:

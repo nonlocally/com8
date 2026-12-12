@@ -2,7 +2,9 @@
 import json
 from pathlib import Path
 import runpy
+import time
 import unittest
+from unittest.mock import Mock, call, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,6 +14,54 @@ THREAD = "12345678-9abc-4def-8000-0123456789ab"
 HUB = "http://127.0.0.1:1234"
 SENT = {"id": "m_in", "conversation_id": "c_first"}
 ANSWER = "A_seed B_queued"
+
+
+class QueueReceipt(unittest.TestCase):
+    def setUp(self):
+        self.worker = "a_worker01"
+        self.root = dict(SENT, ok=True, in_reply_to=None, correlation_version=1)
+        self.sent = dict(self.root, status="accepted", target=self.worker)
+        # The broker's receipt operation omits the target, even when queued.
+        self.queued = dict(self.root, status="queued")
+
+    def wait(self, bus, sent):
+        with patch.object(time, "sleep"):
+            gate["wait_for_queue"](bus, sent, self.worker, time.monotonic())
+
+    def invalid(self, record, **changes):
+        changes.update(in_reply_to=["m_parent"], correlation_version=[True, 1.0, 0, 2, None])
+        for key, values in changes.items():
+            missing = record.copy()
+            del missing[key]
+            yield missing
+            for value in values:
+                yield dict(record, **{key: value})
+
+    def test_direct_and_interim_queue_receipts(self):
+        for states in (["queued"], ["accepted", "leased", "queued"]):
+            with self.subTest(states=states):
+                bus = Mock(side_effect=[dict(self.root, status=s) for s in states])
+                self.wait(bus, self.sent)
+                self.assertEqual(bus.call_args_list, [call("receipt", self.sent["id"])] * len(states))
+
+    def test_send_must_identify_an_accepted_root_message(self):
+        for sent in self.invalid(self.sent, id=["", 123], conversation_id=[" ", True],
+                                 target=["a_other"], status=["failed"]):
+            with self.subTest(sent=sent):
+                bus = Mock(return_value=self.queued)
+                with self.assertRaises(gate["Failure"]):
+                    self.wait(bus, sent)
+                bus.assert_not_called()
+
+    def test_mismatched_interim_or_queued_receipt_fails_immediately(self):
+        for status in ("accepted", "leased", "queued"):
+            poll = dict(self.root, status=status)
+            for receipt in self.invalid(poll, id=["m_other"], conversation_id=["c_other"]):
+                with self.subTest(receipt=receipt):
+                    bus = Mock(side_effect=[receipt, self.queued])
+                    with self.assertRaises(gate["Failure"]):
+                        self.wait(bus, self.sent)
+                    bus.assert_called_once_with("receipt", self.sent["id"])
 
 
 class WorkerReply(unittest.TestCase):

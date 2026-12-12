@@ -268,15 +268,10 @@ def qualify(cli, root, seconds, worker_reply=False, seat=None):
             seat.start(thread, seed, worker_settings(cli, env, thread))
             elapsed("seat_ready", begin)
         begin = time.monotonic()
+        if seat:
+            seat.before_send()
         sent = bus("send", worker, *scope, "--from", sender, "--", "Second test value: " + queued)
-        require(sent["target"] == worker and sent["conversation_id"], "wrong outbound route")
-        while True:
-            receipt = bus("receipt", sent["id"])
-            if receipt["status"] == "queued":
-                break
-            require(receipt["status"] in ("accepted", "leased") and time.monotonic() - begin < 60,
-                    "delivery failed or timed out before queue acceptance")
-            time.sleep(0.25)
+        wait_for_queue(bus, sent, worker, begin)
         elapsed("queue", begin)
 
         begin = time.monotonic()
@@ -315,6 +310,30 @@ def qualify(cli, root, seconds, worker_reply=False, seat=None):
                 break
         else:
             raise Failure("fixture bus did not stop")
+
+
+def wait_for_queue(bus, sent, worker, begin):
+    """Require each receipt, including interim states, to describe the original send."""
+    # Only send reports the target. Both send and receipt must name the same
+    # root message with an explicit null parent and integer version 1.
+    require(sent.get("target") == worker and sent.get("status") == "accepted"
+            and isinstance(sent.get("id"), str) and sent["id"].strip()
+            and isinstance(sent.get("conversation_id"), str) and sent["conversation_id"].strip()
+            and "in_reply_to" in sent and sent["in_reply_to"] is None
+            and type(sent.get("correlation_version")) is int and sent["correlation_version"] == 1,
+            "invalid outbound send receipt")
+    while True:
+        receipt = bus("receipt", sent["id"])
+        require(receipt.get("id") == sent["id"] and receipt.get("conversation_id") == sent["conversation_id"]
+                and "in_reply_to" in receipt and receipt["in_reply_to"] == sent["in_reply_to"]
+                and type(receipt.get("correlation_version")) is int
+                and receipt["correlation_version"] == sent["correlation_version"],
+                "queue receipt does not match the original send")
+        if receipt.get("status") == "queued":
+            return
+        require(receipt.get("status") in ("accepted", "leased") and time.monotonic() - begin < 60,
+                "delivery failed or timed out before queue acceptance")
+        time.sleep(0.25)
 
 
 def main():

@@ -56,7 +56,9 @@ register its exact UUID. The controller sends only a new value B. The
 worker must call the packaged `bus_reply` tool with A and B together. The
 check allows 60 seconds for mailbox delivery and matches that tool result
 to the single unread reply. Both receipts and the mailbox entry must carry
-integer `correlation_version` 1.
+integer `correlation_version` 1. Every queue receipt, including interim
+states, must match the original message ID, conversation, explicit null
+parent and integer version.
 
 * **Idle client.** The first turn includes the reply instructions. Before
   sending B the fixture attaches an interactive `codex resume --no-daemon`
@@ -69,6 +71,16 @@ integer `correlation_version` 1.
   the final answer after the successful tool call. Observation allows
   30 seconds for a new turn and 90 seconds from queue acceptance for
   the completed transcript.
+
+  Before sending, the controller rechecks the exact bytes of the complete,
+  newline-terminated transcript. It then records a wall-clock bound just
+  before invoking send. The `task_started` record timestamp must fall between
+  that bound and observation. The whole-second `started_at` must also agree
+  at its own precision. A timestamp rounded below the bound leaves the trial
+  unqualified. The reported `start_record_ms_after_send_bound` measures
+  when the start was logged relative to that bound. It includes dispatch
+  and logging time. It cannot isolate model latency.
+
 * **Headless control.** After queue acceptance the controller explicitly
   resumes the thread with the reply instructions. This checks the worker's
   reply and memory with that intervention.
