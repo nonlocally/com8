@@ -69,3 +69,25 @@ service activation or reboot persistence, Ghostty rendering, interactive tmux,
 remote network access, registry publication, or Homebrew's installation path.
 Those require their own environment-specific checks. The repository's focused
 profile tests cover isolated tmux behavior separately.
+
+## Check an active Antigravity mailbox reader
+
+From a checkout, point the separate reader test at an extracted release.
+
+```sh
+python3 -B scripts/test-antigravity-wait.py --runtime /path/to/com8-VERSION
+```
+
+The test verifies the artifact and launches the MCP server through the
+Antigravity plugin configuration. It uses two MCP clients, one private
+loopback broker and temporary state. A first message remains unread across
+two inbox checks until the receiver explicitly acknowledges it. The test
+then verifies an outstanding `bus_wait` on the empty mailbox before
+generating a second value. The same reader receives it and replies with
+both values. The controller checks the exact registrations, parent,
+conversation, version, device and reply bytes.
+
+Both registrations share one local device. A deterministic client handles
+the wait result. The test covers the plugin launcher and the mailbox path.
+Proving a model turn also requires observing a running Antigravity client
+process the result without further input.
