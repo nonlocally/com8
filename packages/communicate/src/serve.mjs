@@ -229,6 +229,11 @@ const busTarget = z.string().min(1).max(256).regex(/^[^-\x00-\x1f\x7f][^\x00-\x1
 const codexThread = z.string().regex(/^[A-Za-z0-9._-]+$/, "a codex thread name uses letters, digits and . _ - only");
 const nativeRequestId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/, "use 1–64 letters, digits, _ or -, starting with a letter or digit");
 const nativeProvider = z.enum(["codex", "agy"]);
+// Reject text that would change when Node encodes argv or stdin as UTF-8.
+// A replacement character in a directory can select a different workspace.
+const nativeTextRefusal = (args) => Object.values(args).some(
+  (v) => typeof v === "string" && !v.isWellFormed()
+) ? "Native turn arguments must contain well-formed Unicode." : null;
 // A reply token is <asker>@<device>~<corr> as the asking daemon wrote it (or a
 // bare corr). Its asker names a mailbox, so it is an identity name; the daemon
 // refuses anything else too. This makes the error early.
@@ -338,6 +343,7 @@ export const TOOLS = [
   { name: "bus_retire", desc: "Retire a bus agent owned by this device, leaving every bus, stopping worker heartbeats/polling, removing its unread summary entry, and releasing registration quota. History is kept and the same session can register again.", schema: { target: busTarget.optional().describe("self (default), registered mailbox/agent name, or agent ID"), hub: z.string().optional().describe("connected broker origin, or local; selects this operation only") }, argv: (a) => ["bus", ...(a.hub ? [`--hub=${a.hub}`] : []), "retire", "--", a.target ?? "self"], result: releaseClaimedBus },
 
   { name: "codex_run", desc: "Run one local Codex task in a read-only sandbox. Pass model or effort to request them for this turn. Returns JSON with request_id, status and, on completion, thread_id and reply. Output fields requested_model and requested_effort record caller choices without verifying what ran. Repeat the same options to retrieve a saved request. Resume requires native ownership, the latest completed request ID for this thread and the same directory. No tmux seat or bus registration.",
+    refusal: nativeTextRefusal,
     // Silently stripping a misspelled selection could launch a default turn.
     schema: z.object({
       request_id: nativeRequestId.describe("unique ID for this task, including each follow-up"),
@@ -356,6 +362,7 @@ export const TOOLS = [
     schema: { request_id: nativeRequestId }, argv: (a) => ["codex", "result", "--request-id", a.request_id] },
   { name: "com8_ask_strict", desc: "Require an explicit reply to a durable task using the exact token, declared sender and return route. Check target, from and via. Names are self-reported. Never fall back to an ordinary ask.", ...askTool(true) },
   { name: "agy_run", desc: "Run one Antigravity CLI turn in plan mode with the provider's configured tools and permissions. Use a trusted local project. Returns JSON with request_id, status and, on completion, conversation_id, model, num_turns and reply. An identical retry recovers the saved status. Resume requires native ownership, the latest completed request ID for this conversation and the same directory. No seat, registration or automatic wake.",
+    refusal: nativeTextRefusal,
     schema: {
       request_id: nativeRequestId.describe("unique ID for this task, including each follow-up"),
       dir: z.string().startsWith("/").describe("absolute local project directory"),
