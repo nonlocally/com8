@@ -71,8 +71,11 @@ Use `--stdin` to keep the task out of shell history and argument lists.
 The provider receives a single JSON user message. COM8 keeps private
 `$COMM_STATE/agy-runs` files containing result text, workspace, IDs, status
 and a task fingerprint. Treat the answers and provider history as sensitive.
-A native answer does not establish who replied on a Bus or whether an
-unattended client can be woken.
+The adapter rejects ambiguous event payloads, inconsistent session IDs,
+nonfinite numbers and conflicting terminal errors. A successful turn can
+still explain that a tool was denied. Verify any claimed action separately.
+For Bus, check the delivered message and its broker correlation. To test
+wake, send a new challenge after confirming the participant is idle.
 
 ## Check an artifact
 
