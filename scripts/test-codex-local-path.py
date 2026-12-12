@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from unittest.mock import patch
 CLI = Path(__file__).resolve().parents[1] / "bin/com8"
 sys.path.insert(0, str(CLI.parents[1] / "lib"))
 import bus
+from codex_path import local_codex
 
 THREAD = "12345678-9abc-4def-8000-0123456789ab"
 FAKE = r'''
@@ -84,16 +86,41 @@ class LocalCodexPath(unittest.TestCase):
                 actual = json.loads(result.stdout)["reply"] if args[0] == "run" else result.stdout.strip()
                 self.assertEqual(actual, output)
 
+    def check_qualifier(self, selected):
+        # Stop at the first status check. No login, provider or bus is used.
+        gate = runpy.run_path(str(CLI.parents[1] / "scripts/qualify-codex-run.py"))
+        root = self.home / "disposable home"
+        root.mkdir()
+        with patch.dict(os.environ, {**self.env, "OPENAI_API_KEY": "must-not-pass"}, clear=True), \
+                patch.object(subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], 0, "Logged in using ChatGPT", ""),
+                    subprocess.CompletedProcess([], 1, "", ""),
+                ]) as run, self.assertRaisesRegex(gate["Failure"], "status failed"):
+            gate["qualify"](CLI, root, {})
+        login, child = run.call_args_list
+        self.assertEqual(login.args[0], [str(selected / "codex"), "login", "status"])
+        self.assertEqual(child.args[0][1:5], ["bus", "--hub", "local", "status"])
+        for invocation in (login, child):
+            env = invocation.kwargs["env"]
+            self.assertEqual(env["HOME"], str(root))
+            self.assertEqual(env["PATH"], self.env["PATH"])
+            self.assertEqual(env["COMM_CODEX_PATH"], str(selected))
+            self.assertNotIn("OPENAI_API_KEY", env)
+            with patch.dict(os.environ, env, clear=True):
+                self.assertEqual(local_codex(), str(selected / "codex"))
+
     def test_caller_path_precedes_home(self):
         self.client(self.caller, "caller")
         self.client(self.local, "home")
         self.check_selection("caller")
+        self.check_qualifier(self.caller)
 
     def test_explicit_directory_precedes_caller_path(self):
         self.client(self.caller, "caller")
         self.client(self.local, "selected")
         self.env["COMM_CODEX_PATH"] = str(self.local)
         self.check_selection("selected")
+        self.check_qualifier(self.local)
 
     def test_override_is_a_literal_directory(self):
         self.client(self.caller, "caller")
@@ -101,15 +128,18 @@ class LocalCodexPath(unittest.TestCase):
         self.client(custom, "custom")
         self.env["COMM_CODEX_PATH"] = str(custom)
         self.check_selection("custom", "localhost")
+        self.check_qualifier(custom)
 
     def test_home_fallback_prefers_local_bin_over_standalone(self):
         self.client(self.local, "home")
         self.client(self.standalone, "standalone")
         self.check_selection("home")
+        self.check_qualifier(self.local)
 
     def test_standalone_fallback(self):
         self.client(self.standalone, "standalone")
         self.check_selection("standalone", "localhost")
+        self.check_qualifier(self.standalone)
 
     def test_local_bus_queue_keeps_the_probed_absolute_path(self):
         custom = self.home / "configured client"

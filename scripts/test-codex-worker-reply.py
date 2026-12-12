@@ -23,13 +23,39 @@ class WorkerReply(unittest.TestCase):
                          arguments={"id": "m_in", "from": "self", "hub": HUB, "message": ANSWER})
 
     def check(self, copies=1, thread=THREAD, phase="item.completed"):
-        self.item["result"] = {"content": [{"type": "text", "text": json.dumps(self.receipt)}]}
         events = [dict(type="thread.started", thread_id=thread), dict(type="turn.started"),
                   *[dict(type=phase, item=self.item)] * copies,
                   dict(type="item.completed", item=dict(type="agent_message", text="DONE")),
                   dict(type="turn.completed")]
+        return self.check_events(events)
+
+    def check_events(self, events):
+        self.item["result"] = {"content": [{"type": "text", "text": json.dumps(self.receipt)}]}
         return gate["tool_receipt"](list(map(json.dumps, events)), parser["completed_turn"],
                                     THREAD, HUB, SENT, "a_controller", ANSWER)
+
+    def test_worker_call_must_finish_in_order_before_the_final_answer(self):
+        thread = dict(type="thread.started", thread_id=THREAD)
+        turn = dict(type="turn.started")
+        start = dict(type="item.started", item=dict(self.item, status="in_progress"))
+        update = dict(start, type="item.updated")
+        done = dict(type="item.completed", item=self.item)
+        final = dict(type="item.completed", item=dict(type="agent_message", phase="final_answer", text="DONE"))
+        comment = dict(final, item=dict(final["item"], phase="commentary"))
+        end = dict(type="turn.completed")
+        for body in ([turn, done, final], [turn, comment, start, update, done, comment, final]):
+            self.assertEqual(self.check_events([thread, *body, end]), self.receipt)
+        for case, body in (
+            ("before turn", [start, turn, done, final]),
+            ("late start", [turn, done, start, final]),
+            ("late completion", [turn, start, final, done]),
+            ("after final", [turn, final, start, done]),
+            ("late update", [turn, done, update, final]),
+            ("duplicate start", [turn, start, start, done, final]),
+            ("different id", [turn, dict(start, item=dict(start["item"], id="other")), done, final]),
+        ):
+            with self.subTest(case=case), self.assertRaises(gate["Failure"]):
+                self.check_events([thread, *body, end])
 
     def test_only_one_successful_tool_event_on_the_original_thread(self):
         self.assertEqual(self.check(), self.receipt)

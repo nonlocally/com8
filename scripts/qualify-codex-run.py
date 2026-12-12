@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import re
 import runpy
-import shutil
 import signal
 import subprocess
 import sys
@@ -59,25 +58,36 @@ def tool_receipt(lines, completed_turn, thread, hub, sent, sender, expected):
     # Reuse the release's strict turn and thread checks. Prose or a started
     # call alone cannot establish who submitted the reply.
     completed_turn(lines, thread)
-    calls = []
-    started = []
+    active = False
+    call_id = call = None
     for line in lines:
         if not line.strip():
             continue
         event = json.loads(line)
+        kind = event["type"]
+        if kind == "turn.started":
+            active = True
         item = event.get("item")
-        if not item or item["type"] in ("reasoning", "agent_message"):
+        if not item or item["type"] == "reasoning":
+            continue
+        if item["type"] == "agent_message":
+            if kind == "item.completed" and item.get("phase") in (None, "final_answer"):
+                active = False
             continue
         require(isinstance(item.get("id"), str) and item["id"].strip()
                 and item["type"] == "mcp_tool_call" and item.get("server") == SERVER
                 and item.get("tool") == "bus_reply", "unexpected worker tool")
-        if event["type"] == "item.started":
-            started.append(item["id"])
-        if event["type"] == "item.completed":
-            calls.append(item)
-    require(len(calls) == 1 and (not started or started == [calls[0]["id"]]),
-            "expected one completed bus_reply call")
-    item = calls[0]
+        # Older clients can omit item.started. Every event they do emit must
+        # belong to one call, inside this turn and before the final answer.
+        require(active and call is None and kind in ("item.started", "item.updated", "item.completed"),
+                "out-of-order bus_reply event")
+        if call_id is not None:
+            require(call_id == item["id"] and kind != "item.started", "expected one bus_reply call")
+        call_id = item["id"]
+        if kind == "item.completed":
+            call = item
+    require(call is not None, "expected one completed bus_reply call")
+    item = call
     args = item["arguments"]
     if isinstance(args, str):
         args = json.loads(args)
@@ -134,23 +144,30 @@ def check_mailbox_reply(entry, sent, relay, hub, sender, worker, expected):
 
 
 def qualify(cli, root, seconds, worker_reply=False):
+    cli = cli.resolve(strict=True)
+    runtime = cli.parents[1]
+    packaged = (runtime / "release.json").is_file()
     if worker_reply:
-        cli = cli.resolve(strict=True)
-        runtime = cli.parents[1]
-        require(cli == runtime / "bin/com8" and (runtime / "release.json").is_file(),
+        require(cli == runtime / "bin/com8" and packaged,
                 "--worker-reply requires --cli pointing to an extracted release's bin/com8")
+    if packaged:
         runpy.run_path(str(Path(__file__).with_name("qualify-installed.py")))["artifact"](runtime)
-        completed_turn = runpy.run_path(str(runtime / "vendor/lib/codex_run.py"))["completed_turn"]
+    lib = runtime / ("vendor/lib" if packaged else "lib")
+    # Resolve with the selected CLI's policy and the caller's real home. Pin
+    # only Codex for child commands, leaving interpreter lookup on the caller PATH.
+    binary = runpy.run_path(str(lib / "codex_path.py"))["local_codex"]()
+    require(binary and os.path.isabs(binary), "requires an absolute Codex path")
+    if worker_reply:
+        completed_turn = runpy.run_path(str(lib / "codex_run.py"))["completed_turn"]
     work = root / "work"
     work.mkdir()
     state = root / "state"
     # Allowlist instead of inheriting API credentials, provider session IDs,
     # daemon selectors or the caller's bus configuration.
     codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
-    env = dict(PATH=os.environ["PATH"], HOME=str(root), CODEX_HOME=str(codex_home),
+    env = dict(PATH=os.environ.get("PATH", os.defpath), HOME=str(root), CODEX_HOME=str(codex_home),
+               COMM_CODEX_PATH=os.path.dirname(binary),
                COMM_STATE=str(state), COMM_BUS_PORT="0", PYTHONDONTWRITEBYTECODE="1")
-    binary = shutil.which("codex", path=env["PATH"])
-    require(binary and os.path.isabs(binary), "requires an absolute Codex path")
     login = subprocess.run([binary, "login", "status"], env=env, cwd=work,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
     require(login.returncode == 0 and "Logged in using ChatGPT" in login.stdout + login.stderr,

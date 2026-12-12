@@ -114,7 +114,9 @@ Require an attributed answer before relying on a handoff. See [Buses](BUSES.md).
   server and a deterministic worker. The request stays unread until the
   worker pulls it and replies with the supplied token.
 - `python3 -B scripts/qualify-codex-run.py --run-live` uses two real Codex
-  turns with an existing ChatGPT login. The first remembers a random value.
+  turns with an existing ChatGPT login. The selected CLI's resolver chooses
+  Codex before the test switches to a temporary home. The login check, turns
+  and queue registration use that selection. The first turn remembers a random value.
   A private loopback bus queues a second value to that exact thread.
   The controller explicitly resumes it, checks both values and relays
   the answer using the worker's registered ID. The test checks attribution
@@ -124,6 +126,8 @@ Require an attributed answer before relying on a handoff. See [Buses](BUSES.md).
   to the live command. The qualifier resumes the exact thread directly
   with a temporary MCP configuration exposing just the package's `bus_reply`.
   The model combines its remembered value and the queued value. The test
+  requires one completed tool call during the turn, before the final answer.
+  An optional start must precede completion and identify the same call. The test
   matches the completed tool call to the broker receipt and mailbox record,
   including the broker target, local mailbox registration, worker ID,
   integer correlation version, conversation, parent message and exact bytes.
