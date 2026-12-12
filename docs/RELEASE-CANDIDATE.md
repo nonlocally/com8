@@ -1,8 +1,9 @@
-# Worker results and reliable replies
+# COM8 0.8.0 candidate for worker results and reliable replies
 
-**Unreleased.** Several development builds share the version string `0.7.1`.
-Use the source commit and archive checksum to identify the build. Qualify one
-archive containing all changes before relying on its results.
+**Unreleased.** The combined candidate is versioned 0.8.0. Earlier
+development builds shared the version string `0.7.1` with a published release.
+Use the source commit and archive checksum to identify the exact build.
+Qualify the CLI, MCP server and daemon from that same archive.
 
 ## Choose how the worker receives a follow-up
 
@@ -40,6 +41,16 @@ the request ID, recover the result and resume the latest completed turn.
 See [Antigravity consultations](ANTIGRAVITY-RUN.md) for permission scope,
 client requirements and the paired recall check.
 
+## Recover a busy follow-up
+
+For either native provider, `resume_busy` means this attempt could not take
+the session lock and reserved no follow-up ID. After the lock clears, check
+the follow-up's saved result and the previous request's owner. Retry the
+identical follow-up with the same ID only if the ID remains unknown and
+the native head still matches the previous request. For a changed head,
+an uncertain submission or a transfer to a terminal, follow the
+[ownership checks](NATIVE-HANDOFF.md#recover-after-a-disconnect).
+
 ## Check the seat before assigning work
 
 Claude launch verification observes the pane and its live session without
@@ -49,6 +60,12 @@ Managed mail waits for a verified route. A stale consultation is quarantined
 so later mail can proceed. Restart and keyboard relay require evidence that
 the server and pane still belong to the recorded session. Older bindings may
 require inspection and a new explicit relay binding. See [seat handling](CLI.md).
+
+If `com8 seat send` reports `Submission unknown` (exit 2), inspect the
+task result before sending anything else. Keyboard relay pauses before
+typing each message. An interruption can leave the relay off with the
+message still unread even if the client accepted it. Compare the inbox
+with the task result before [enabling relay again](CLI.md#rebinding-a-keyboard-relay).
 
 ## Require an explicit answer
 

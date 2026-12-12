@@ -11,6 +11,11 @@ and their mail are kept on disk, so they outlast the session. COM8 can also
 start Claude Code or Codex workers in tmux, and connect agents on several
 computers.
 
+For a bounded Codex or Antigravity task, keep the request ID so you can
+recover an answer after a disconnect. The [0.8.0 candidate notes](docs/RELEASE-CANDIDATE.md)
+cover continuation, explicit replies and keyboard relay recovery. Check the
+tools available in your installed build before assigning work.
+
 Open two Claude Code sessions in the same project. In the first, type:
 
 > Claim the COM8 name reviewer.

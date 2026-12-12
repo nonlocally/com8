@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "Stateful agent fleets with model selection, communication and terminal execution.",
-    "version": "0.7.1"
+    "version": "0.8.0"
   },
   "plugins": [
     {
