@@ -64,9 +64,20 @@ COMM_HOME="$(cd "$(dirname "$_SELF")/.." && pwd)"
 export COMM_HOME
 # Keep a passive reader check inert even when the owner has no local state.
 # Match only the verb, never a later positional (e.g. the body of a send).
-if [ "${1:-}" = bus ] && { [ "${2:-}" = reader-status ] ||
-    { [ "${2:-}" = --hub ] && [ "${4:-}" = reader-status ]; } ||
-    { [[ "${2:-}" = --hub=* ]] && [ "${3:-}" = reader-status ]; }; }; then
+is_passive_reader_request() {
+  [ "${1:-}" = bus ] || return 1
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --hub|--hu) [ "$#" -ge 2 ] || return 1; shift 2 ;;
+      --hub=*|--hu=*) shift ;;
+      reader-status) return 0 ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+if is_passive_reader_request "$@"; then
   shift
   COMM_STATE="${COMM_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/communicate}" \
     exec python3 -IBS "$COMM_HOME/lib/bus.py" "$@"

@@ -62,7 +62,7 @@ class Observe(unittest.TestCase):
         path.lstat.return_value = endpoint.stat.return_value = path.stat.return_value = same
         with patch.object(s, "reader", return_value=nullcontext(MockReader())) as connect:
             self.assertEqual(s.inspect_reader(path, THREAD).state, "active")
-            connect.assert_called_once_with(endpoint)
+            connect.assert_called_once_with(endpoint, None)
             path.stat.return_value = changed
             self.assertIsNone(s.inspect_reader(path, THREAD))
             path.lstat.side_effect = FileNotFoundError()
@@ -243,6 +243,41 @@ class Correlation(unittest.TestCase):
             self.assertEqual(s.status(self.scope, self.lookup), pending)
             calls.assert_called_once()
 
+    def test_no_extra_observation_at_deadline(self):
+        pending = dict(s.NONE, assignment="pending", waiting=[])
+        with patch.object(s.Observation, "check", return_value=pending) as check, \
+                patch.object(s.time, "sleep") as pause, \
+                patch.object(s.time, "monotonic", side_effect=(0, 0, .01)):
+            self.assertEqual(s.status(self.scope, self.lookup, .01), pending)
+            check.assert_called_once()
+            pause.assert_called_once_with(.01)
+
+
+class Budget(unittest.TestCase):
+    def test_slow_bytes_share_a_deadline(self):
+        with patch.object(s.socket, "socket") as factory, \
+                patch.object(s.time, "monotonic", side_effect=(0, 0, .01, .02, .06, .11)):
+            sock = factory.return_value.__enter__.return_value
+            sock.recv.return_value = b"a"
+            with self.assertRaises(TimeoutError), s.reader("fixture", deadline=.1):
+                self.fail("reader finished after expiry")
+            self.assertEqual(sock.recv.call_count, 2)
+
+    def test_large_id_from_local_reply_cannot_overflow_frame(self):
+        accept = s.base64.b64encode(s.hashlib.sha1(
+            s.base64.b64encode(b"x"*16) + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+        init = b'{"id":1,"result":{}}'
+        with patch.object(s.socket, "socket") as factory, patch.object(s.os, "urandom", lambda n: b"x"*n):
+            sock = factory.return_value.__enter__.return_value
+            sock.recv.return_value = (b"HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: "
+                                      + accept + b"\r\n\r\n" + bytes([129, len(init)]) + init)
+            with s.reader("fixture") as read:
+                with self.assertRaisesRegex(ValueError, "oversized control request"):
+                    read("thread/items/list", {"turnId": "a"*65536})
+                with self.assertRaisesRegex(ValueError, "read operations only"):
+                    read("thread/resume", {})
+            self.assertEqual(sock.sendall.call_count, 3)
+
 
 class Passive(unittest.TestCase):
     def test_cli_does_not_initialize_state_or_return_identifiers(self):
@@ -253,7 +288,8 @@ class Passive(unittest.TestCase):
             exe = ROOT / "bin/com8"
             hub = "https://example.invalid"
             for head in (["reader-status", "--hub", hub], ["--hub", hub, "reader-status"],
-                         ["--hub=" + hub, "reader-status"]):
+                         ["--hu", hub, "reader-status"], ["--hu=" + hub, "reader-status"],
+                         ["--hub", hub, "--hub", hub, "reader-status"], ["--hub=" + hub, "reader-status"]):
                 args = [exe, "bus", *head, "m_sensitive", "--bus", "private", "--target", "worker", "--json"]
                 result = subprocess.run(args, env=env, cwd=temp, capture_output=True, timeout=10, check=True)
                 self.assertEqual(json.loads(result.stdout), s.NONE)
