@@ -37,6 +37,11 @@ class OwnershipChecks:
         self.assertIs(record["ok"], not refused)
         self.assertNotIn("reply", record)
         self.assertNotIn("fingerprint", record)
+        if action == "owner" and not refused:
+            self.assertIs(type(record["submit_version"]), int)
+            self.assertEqual(record["submit_version"], 1)
+        else:
+            self.assertNotIn("submit_version", record)
         if action == "handoff" and not refused:
             self.assertEqual(record["terminal_argv"], self.terminal_argv())
         else:
@@ -54,6 +59,15 @@ class OwnershipChecks:
         record = self.ownership("owner", key)
         self.assertEqual((record["owner"], record["head_request_id"]), (owner, head))
         return record
+
+    def test_submit_capability_is_local_to_owner_response(self):
+        request = self.fixture.records / "seed.json"
+        before = (request.read_bytes(), self.head.read_bytes())
+        self.assertNotIn("submit_version", self.seed)
+        self.check_owner("seed", "native", "seed")
+        self.assertEqual((request.read_bytes(), self.head.read_bytes()), before)
+        self.assertEqual(self.request("seed"), self.seed)
+        self.assertEqual(len(self.fixture.calls()), 1)
 
     def test_latest_only_and_one_way_across_request_ids(self):
         self.check_owner("seed", "native", "seed")

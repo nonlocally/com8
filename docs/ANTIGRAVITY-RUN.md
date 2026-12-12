@@ -3,6 +3,8 @@
 Use a local `agy` conversation for a consultation that may benefit from a
 follow-up. Each new turn starts a process. COM8 records a result you can
 recover even after the original caller disconnects. A terminal seat is optional.
+To return after reservation, [submit one turn](NATIVE-HANDOFF.md#submit-one-turn-before-leaving)
+using `com8 native agy submit` or `agy_submit`.
 
 For a repeatable calculation, keep a script and its inputs. For independent
 reviews, start separate conversations. When the reviewer has useful context,
@@ -40,7 +42,7 @@ client, the `conversation_id` and `num_turns`. A requested model must match.
 When omitted, the provider chooses the model. The effort flag is forwarded,
 and the receipt makes no claim about effective reasoning effort.
 
-* Repeating the same ID, canonical directory, message bytes, model and effort
+* Repeating `run` with the same ID, canonical directory, message bytes, model and effort
   arguments and predecessor returns the saved status. A change to the timeout
   alone leaves the assignment unchanged. Changing the task needs a new ID.
 * A continuation needs the latest successful request from that conversation,

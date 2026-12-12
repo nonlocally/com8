@@ -203,7 +203,8 @@ class Controller:
         [server] = [row for row in servers if row["name"] == "communicate"]
         tools = server["tools"]
         self.tools = set(tools)
-        require({"codex_run", "codex_result", "native_owner", "native_handoff"} <= tools.keys(),
+        require({"codex_run", "codex_result", "codex_submit", "agy_submit",
+                 "native_owner", "native_handoff"} <= tools.keys(),
                 "installed worker tools missing")
         require({"model", "effort"} <= tools["codex_run"]["inputSchema"]["properties"].keys(),
                 "installed server lacks explicit Codex options")
@@ -341,14 +342,48 @@ def exercise(q, server):
                 "Codex could not recover Claude's task")
         require(reader.call("codex_run", second) == saved, "completed replay changed result")
         require(reader.call("codex_result", request) == answer, "first answer changed")
-    tasks = [task, second]
+    # A caller can also exit normally. The new reply does not exist when
+    # the installed Claude client exits with the reservation in hand.
+    server.pending.clear()
+    server.release.clear()
+    follow = dict(second, request_id="submit-" + secrets.token_hex(10),
+                  resume=second["request_id"], message="Continue. Ω " + secrets.token_hex(16))
+    key = {"request_id": follow["request_id"]}
+    _, receipt = claude_call(q, server, reader.tools, "codex_submit", follow)
+    require(receipt == dict(key, status="reserved", ok=True, dir=follow["dir"], resume=follow["resume"],
+                            requested_model=follow["model"], requested_effort=follow["effort"])
+            and receipt["ok"] is True and server.pending.wait(70) and not server.release.is_set(),
+            "expected exactly one reservation before completion")
+    with Controller(q) as last:
+        require(last.discover() == count and last.tid not in (parent.tid, successor.tid, reader.tid),
+                "no fresh controller for the reserved turn")
+        status = last.call("codex_result", key)
+        require(status == dict(receipt, status="running", ok=False) and status["ok"] is False,
+                "expected the unfinished continuation")
+        last.call("codex_submit", follow, refusal="already exists")
+        server.answer = "resumed-" + secrets.token_hex(24)
+        server.release.set()
+        until = time.monotonic() + 80
+        while True:
+            continued = last.call("codex_result", key)
+            if continued["status"] != "running":
+                break
+            require(time.monotonic() < until, "reserved turn did not complete")
+            time.sleep(.4)
+        require(continued == dict(receipt, status="completed", reply=server.answer, thread_id=saved["thread_id"])
+                and continued["ok"] is True, "wrong reserved answer or session")
+        last.call("codex_submit", follow, refusal="already exists")
+        require(last.call("codex_result", {"request_id": follow["resume"]}) == saved,
+                "background turn replaced the earlier result")
+    tasks = [task, second, follow]
     require(server.inputs == [[dict(type="input_text", text=t["message"])] for t in tasks],
             "child received another task")
     require(server.calls == [[t["model"], t["effort"]] for t in tasks], "unexpected wire requests")
-    require(q.child.read_text().splitlines() == ["launched"] * 2, "unexpected child launch count")
+    require(q.child.read_text().splitlines() == ["launched"] * len(tasks), "unexpected child launch count")
     return dict(tools=count, codex=q.version, claude_code=version, first_exited_before_reply=True, observed_running=True,
                 answer_preserved_after_transfer=True, claude_read_codex=True, codex_read_claude=True,
-                launches=2, requests=2, synthetic_responses=True)
+                normal_exit_before_answer=True, reserved_resume=True, launches=len(tasks),
+                requests=len(server.calls), synthetic_responses=True)
 
 
 def drain(root):

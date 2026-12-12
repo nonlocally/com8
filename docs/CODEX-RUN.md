@@ -7,6 +7,9 @@ signed-in Codex CLI with `exec --json`, `--ignore-user-config` and read-only
 sandbox support. It skips your user configuration. For a named model
 connection or an interactive worker, use [a terminal seat](CLI.md).
 
+To leave before the answer, [submit one turn](NATIVE-HANDOFF.md#submit-one-turn-before-leaving)
+using `com8 native codex submit` or `codex_submit`. Save the ID first.
+
 Local native `probe`, `run`, `queue`, `ask` and new Codex bus registrations
 look for the client in the directories in `COMM_CODEX_PATH`, then the
 caller's `PATH`, then `~/.local/bin` and `~/.codex/packages/standalone/current/bin`.
@@ -110,7 +113,7 @@ work is ambiguous and fails verification. A malformed saved record returns
 a structured failure on lookup, replay or resume. COM8 leaves the record
 intact and starts no provider for that request.
 
-Once a request record exists, repeating the same ID, resolved directory,
+Once a request record exists, repeating `run` with the same ID, resolved directory,
 message, resume target and model and effort choices retrieves the saved
 state, including a failure. Adding, removing or changing a choice under
 the same ID is refused before another provider launch.
