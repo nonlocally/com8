@@ -2,7 +2,9 @@
 import json
 from pathlib import Path
 import runpy
+import time
 import unittest
+from unittest.mock import Mock, call, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,6 +14,71 @@ THREAD = "12345678-9abc-4def-8000-0123456789ab"
 HUB = "http://127.0.0.1:1234"
 SENT = {"id": "m_in", "conversation_id": "c_first"}
 ANSWER = "A_seed B_queued"
+
+
+class QueueReceipt(unittest.TestCase):
+    def setUp(self):
+        self.worker = "a_worker01"
+        self.root = dict(SENT, ok=True, in_reply_to=None, correlation_version=1)
+        self.sent = dict(self.root, status="accepted", target=self.worker)
+        # The broker's receipt operation omits the target, even when queued.
+        self.queued = dict(self.root, status="queued")
+
+    def wait(self, bus, sent):
+        with patch.object(time, "sleep"):
+            gate["wait_for_queue"](bus, sent, self.worker, time.monotonic())
+
+    def invalid(self, record, **changes):
+        changes.update(in_reply_to=["m_parent"], correlation_version=[True, 1.0, 0, 2, None])
+        for key, values in changes.items():
+            missing = record.copy()
+            del missing[key]
+            yield missing
+            for value in values:
+                yield dict(record, **{key: value})
+
+    def test_direct_and_interim_queue_receipts(self):
+        for states in (["queued"], ["accepted", "leased", "queued"]):
+            with self.subTest(states=states):
+                bus = Mock(side_effect=[dict(self.root, status=s) for s in states])
+                self.wait(bus, self.sent)
+                self.assertEqual(bus.call_args_list, [call("receipt", self.sent["id"])] * len(states))
+
+    def test_late_success_is_not_evidence_of_timely_delivery(self):
+        for args in (("receipt", self.sent["id"]), ("inbox", "a_controller", "--json")):
+            with self.subTest(args=args), patch.object(time, "monotonic", return_value=59.9) as clock:
+                def delayed(*args):
+                    clock.return_value = 60.1
+                    return self.queued if args[0] == "receipt" else {"messages": [self.queued]}
+                with self.assertRaisesRegex(gate["Failure"], "timed out"):
+                    next(gate["poll_bus"](delayed, 0, "timed out", *args))
+
+    def test_no_poll_after_deadline(self):
+        bus = Mock(side_effect=[dict(self.root, status="leased"), self.queued])
+        with patch.object(time, "monotonic", return_value=59.85) as clock, \
+                patch.object(time, "sleep", side_effect=lambda _: setattr(clock, "return_value", 60.1)), \
+                self.assertRaisesRegex(gate["Failure"], "timed out"):
+            gate["wait_for_queue"](bus, self.sent, self.worker, 0)
+        bus.assert_called_once_with("receipt", self.sent["id"])
+
+    def test_send_must_identify_an_accepted_root_message(self):
+        for sent in self.invalid(self.sent, id=["", 123], conversation_id=[" ", True],
+                                 target=["a_other"], status=["failed"]):
+            with self.subTest(sent=sent):
+                bus = Mock(return_value=self.queued)
+                with self.assertRaises(gate["Failure"]):
+                    self.wait(bus, sent)
+                bus.assert_not_called()
+
+    def test_mismatched_interim_or_queued_receipt_fails_immediately(self):
+        for status in ("accepted", "leased", "queued"):
+            poll = dict(self.root, status=status)
+            for receipt in self.invalid(poll, id=["m_other"], conversation_id=["c_other"]):
+                with self.subTest(receipt=receipt):
+                    bus = Mock(side_effect=[receipt, self.queued])
+                    with self.assertRaises(gate["Failure"]):
+                        self.wait(bus, self.sent)
+                    bus.assert_called_once_with("receipt", self.sent["id"])
 
 
 class WorkerReply(unittest.TestCase):
@@ -87,6 +154,24 @@ class WorkerReply(unittest.TestCase):
                     with self.assertRaises(gate["Failure"]):
                         self.check_events(stream)
 
+    def test_unambiguous_worker_evidence(self):
+        for bad in ('{"target":"wrong","target":"right"}', '{"item":{"id":"x","id":"y"}}',
+                    '{"value":NaN}', '[]', 'null'):
+            with self.subTest(value=bad), self.assertRaises(gate["Failure"]):
+                gate["evidence_json"](bad)
+        self.assertEqual(self.check(), self.receipt)
+        tool = self.item
+        for key, value in (("isError", 0), ("isError", None), ("is_error", True), ("error", {})):
+            with self.subTest(key=key, value=value), self.assertRaises(gate["Failure"]):
+                gate["completed_reply"](dict(tool, result=dict(tool["result"], **{key: value})), SENT, "a_controller")
+        for error in ({}, "", False, []):
+            with self.subTest(error=error), self.assertRaises(gate["Failure"]):
+                gate["completed_reply"](dict(tool, error=error), SENT, "a_controller")
+        args = json.dumps(tool["arguments"])
+        tool["arguments"] = '{"message":"wrong",' + args[1:]
+        with self.assertRaises(gate["Failure"]):
+            self.check()
+
     def test_only_one_successful_tool_event_on_the_original_thread(self):
         self.assertEqual(self.check(), self.receipt)
         for change in (dict(copies=0), dict(copies=2), dict(phase="item.started")):
@@ -148,6 +233,9 @@ class WorkerReply(unittest.TestCase):
             with self.subTest(missing=key), self.assertRaises(gate["Failure"]):
                 verify()
             row[key] = old
+        del sent["in_reply_to"]
+        with self.subTest(missing="send receipt parent"), self.assertRaises(gate["Failure"]):
+            verify()
 
 
 if __name__ == "__main__":

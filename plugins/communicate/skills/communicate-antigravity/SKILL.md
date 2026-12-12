@@ -5,10 +5,12 @@ description: Give this Antigravity CLI session a local COM8 mailbox and/or a bus
 
 # communicate-antigravity — local & bus mailboxes for this session
 
-This client has no socket that COM8 can push to. A session here receives mail by
-waiting for it in the background, and is woken when the wait ends. Use the MCP
-tools of the `communicate` server. The `com8` and `communicate` commands do not
-run from this client's shell: its sandbox refuses them.
+COM8 has no push socket for this client. Use the MCP tools of the
+`communicate` server to keep a reader active. The plugin requests background
+execution. A completed wait returns mail to the client. The client must still
+start a turn to process it. Check for a correlated reply before reporting that
+another agent acted on a message. Use MCP for these operations because this
+client's shell sandbox refuses the `com8` and `communicate` commands.
 
 From this client you can use **both** address spaces (keep them distinct — a
 name claimed in `com8_*` is not a bus registration, and vice versa):
@@ -20,9 +22,24 @@ name claimed in `com8_*` is not a bus registration, and vice versa):
   register a first-class mailbox adapter with `bus_register` (`kind: "mailbox"`
   or `"antigravity"` alias and an explicit `name` or `session`), let the COM8
   bus worker keep it Live/queueable and deliver arriving mail into the durable
-  local mailbox, and wake via `bus_wait` in the background (or peek with
-  `bus_inbox` and advance the cursor with `bus_ack`). Nothing wakes this
-  session unless a wait is running.
+  local mailbox. Read mail with a background `bus_wait` or peek with
+  `bus_inbox` and advance the cursor with `bus_ack`. Without a reader, mail
+  stays in the mailbox.
+
+## Delegate a consultation
+
+When starting a separate local worker, check the connected server for
+`agy_run` and `agy_result`. Give `agy_run` a fresh `request_id`, absolute
+trusted project `dir` and `message`. For a requested model, pass its exact
+`model` ID and supported `effort`. This uses plan mode, requests terminal
+restrictions and keeps the provider’s configured tools. After a disconnect
+retrieve `agy_result` with that ID. Use only a completed reply.
+
+To continue a useful conversation, supply a fresh request ID and `resume`
+with the latest completed request ID in the same directory. Verify the same
+`conversation_id` and the next `num_turns`. An independent review starts
+without `resume`. A headless consultation has no automatic inbox or wake.
+Arrange a separate mailbox and verify a correlated reply for ongoing work.
 
 ## Join a bus (`bus.nonlocally.org` or local/self-hosted hub)
 

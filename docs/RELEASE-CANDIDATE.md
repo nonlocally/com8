@@ -2,7 +2,15 @@
 
 **Unreleased.** Several development builds share the version string `0.7.1`.
 Use the source commit and archive checksum to identify the build. Qualify one
-archive containing all three changes before relying on its results.
+archive containing all changes before relying on its results.
+
+## Choose how the worker receives a follow-up
+
+For a bounded local consultation, keep the request ID and explicitly
+resume the conversation. For ongoing work, check the worker's live route
+or arrange an active mailbox reader. The [continuity guide](IDLE-CONTINUITY.md)
+covers the verified idle Codex path and explains what an unread message,
+a delivered socket write and a completed background wait each establish.
 
 ## Recover a Codex result
 
@@ -20,6 +28,13 @@ receiving mailbox, worker ID, conversation and parent before acknowledging.
 Require integer version 1 on both records. Older mail with missing fields
 remains readable but cannot establish this match.
 
+## Continue an Antigravity consultation
+
+Use `com8 native agy run` or MCP `agy_run` on a trusted local project. Save
+the request ID, recover the result and resume the latest completed turn.
+See [Antigravity consultations](ANTIGRAVITY-RUN.md) for permission scope,
+client requirements and the paired recall check.
+
 ## Check the seat before assigning work
 
 Claude launch verification observes the pane and its live session without
@@ -32,12 +47,12 @@ require inspection and a new explicit relay binding. See [seat handling](CLI.md)
 
 ## Require an explicit answer
 
-Use `com8 ask-strict NAME --from ASKER --timeout 90 --json -- QUESTION`
+Use `com8 ask-strict NAME@DEVICE --from ASKER --timeout 90 --json -- QUESTION`
 or check the active server's tool list for `com8_ask_strict` and call
 that exact tool. If it is missing, stop before dispatch. Older servers
 may ignore a `strict` option on ordinary asks. Follow the
 [route check](CLI.md) to verify both `strict` and `correlated`, explicit
-reply mode, declared sender, target and return route. Claude and
+reply mode, declared sender, target, `local_device` and return route. Claude and
 Codex consultations also require an explicit reply. Ordinary asks still
 accept plain mail and label it `correlated: false`. Names are self-reported.
 Strict matching alone cannot authenticate an operator or prove model authorship.
@@ -51,6 +66,8 @@ upgrade with the owners of active sessions before changing running services.
 Run [installed qualification](INSTALLED-QUALIFICATION.md) against the exact
 archive with the previous runtime supplied for upgrade and rollback coverage.
 The offline checks use synthetic Bus envelopes and a private local daemon.
-[Live seat acceptance](SEAT-PROVIDER-QUALIFICATION.md), real Codex execution,
-cross-device delivery and deployed broker compatibility require separate
-evidence.
+The separate [reader check](INSTALLED-QUALIFICATION.md#check-an-active-antigravity-mailbox-reader)
+exercises the packaged Antigravity plugin against a loopback broker.
+[Live Claude acceptance](SEAT-PROVIDER-QUALIFICATION.md), real provider
+turns, cross-device delivery and deployed broker compatibility require
+separate evidence.

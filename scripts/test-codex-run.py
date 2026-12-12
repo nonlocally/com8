@@ -125,6 +125,17 @@ class RunTest(unittest.TestCase):
         path = self.root / "calls"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
+    def test_literal_option_names_are_messages_after_separator(self):
+        for index, text in enumerate(("--help", "--stdin", "--timeout=1", "--")):
+            with self.subTest(text=text):
+                self.assertTrue(self.cli("literal-" + str(index), text, "--timeout", "5")["ok"])
+                self.assertEqual(self.calls()[-1][1], text)
+        for args in (self.cmd("bad", "message", "--stdin"), self.cmd("bad", "one") + ["two"]):
+            result = subprocess.run(args, env=self.env, cwd=self.work, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 2)
+        self.assertEqual(len(self.calls()), 4)
+        self.assertFalse((self.records / "bad.json").exists())
+
     def test_recover_resume_and_replay(self):
         task = "--help $(false) 'secret'\nΩ"
         first = self.cli("a", task)
@@ -142,6 +153,21 @@ class RunTest(unittest.TestCase):
         path = self.records / "a.json"
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertNotIn("secret", path.read_text())
+
+    def test_short_mcp_input_leaves_request_unused(self):
+        message = "prefix Ω and the rest".encode("utf-8")
+        command = self.cmd("retry", "")[:-2] + ["--stdin", "--stdin-bytes", str(len(message))]
+        for payload in (message[:9], message):
+            p = subprocess.run(command, env=self.env, input=payload, cwd=self.work,
+                               capture_output=True, timeout=10)
+            if payload != message:
+                self.assertNotEqual(p.returncode, 0)
+                self.assertEqual(json.loads(p.stdout)["error"], "incomplete task input")
+                self.assertFalse((self.records / "retry.json").exists())
+                self.assertFalse(self.calls())
+            else:
+                self.assertEqual(p.returncode, 0)
+                self.assertEqual(self.calls()[0][1], message.decode("utf-8"))
 
     def test_failed_or_ambiguous_is_never_an_answer(self):
         for mode in ("partial", "commentary", "nonzero", "failed", "duplicate-thread",

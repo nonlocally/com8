@@ -32,15 +32,37 @@ def require(condition, reason):
         raise Failure(reason)
 
 
+def evidence_json(raw):
+    """Do not let a later JSON field overwrite contradictory evidence."""
+    def unique(pairs):
+        record = dict(pairs)
+        require(len(record) == len(pairs), "duplicate JSON field in qualification evidence")
+        return record
+
+    def invalid(_):
+        raise Failure("invalid numeric value in qualification evidence")
+
+    try:
+        result = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid)
+    except (TypeError, ValueError, RecursionError):
+        raise Failure("invalid JSON in qualification evidence") from None
+    require(isinstance(result, dict), "expected a JSON object in qualification evidence")
+    return result
+
+
 SERVER = "com8_qualification"
 
 
 def worker_command(cli, env, thread, binary):
+    return [binary, "exec", "--json", "--ignore-user-config", "--ignore-rules",
+            "--sandbox", "read-only", "--skip-git-repo-check",
+            *worker_settings(cli, env, thread), "resume", thread, "-"]
+
+
+def worker_settings(cli, env, thread):
     # Only the standalone artifact MCP is configured. Keep its home separate
     # from the logged-in provider and bind "self" to this exact queue target.
-    cmd = [binary, "exec", "--json", "--ignore-user-config", "--ignore-rules",
-           "--sandbox", "read-only", "--skip-git-repo-check",
-           "-c", "features.shell_tool=false", "-c", 'web_search="disabled"']
+    cmd = ["-c", "features.shell_tool=false", "-c", 'web_search="disabled"']
     settings = {
         "command": str(cli), "args": ["serve"], "required": True,
         "enabled_tools": ["bus_reply"], "tools.bus_reply.approval_mode": "approve",
@@ -51,7 +73,7 @@ def worker_command(cli, env, thread, binary):
     }
     for key, value in settings.items():
         cmd.extend(["-c", f"mcp_servers.{SERVER}.{key}=" + json.dumps(value)])
-    return cmd + ["resume", thread, "-"]
+    return cmd
 
 
 def tool_receipt(lines, completed_turn, thread, hub, sent, sender, expected):
@@ -64,7 +86,7 @@ def tool_receipt(lines, completed_turn, thread, hub, sent, sender, expected):
     for line in lines:
         if not line.strip():
             continue
-        event = json.loads(line)
+        event = evidence_json(line)
         kind = event["type"]
         if kind == "turn.started":
             active = True
@@ -90,25 +112,31 @@ def tool_receipt(lines, completed_turn, thread, hub, sent, sender, expected):
         if kind == "item.completed" or "arguments" in item:
             args = item.get("arguments")
             if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except (ValueError, RecursionError):
-                    raise Failure("invalid model reply arguments") from None
+                args = evidence_json(args)
             require(args == expected_args, "unexpected model reply arguments")
         if kind == "item.completed":
             call = item
     require(call is not None, "expected one completed bus_reply call")
-    item = call
-    result = item.get("result") or {}
-    content = result.get("content", [])
-    require(item.get("status") == "completed" and not item.get("error") and not result.get("isError")
-            and len(content) == 1 and content[0]["type"] == "text", "worker tool failed")
-    receipt = json.loads(content[0]["text"])
-    require(receipt.get("ok") is True and receipt.get("status") == "accepted" and receipt.get("id")
-            and receipt["target"] == sender and type(receipt.get("correlation_version")) is int
-            and receipt["correlation_version"] == 1
-            and receipt["conversation_id"] == sent["conversation_id"]
-            and receipt["in_reply_to"] == sent["id"], "mismatched worker tool receipt")
+    return completed_reply(call, sent, sender)
+
+
+def completed_reply(item, sent, sender):
+    result = item.get("result")
+    require(item.get("status") == "completed" and item.get("error") is None
+            and isinstance(result, dict) and result.get("error") is None
+            and result.get("isError", False) is False and result.get("is_error", False) is False,
+            "worker tool failed")
+    content = result.get("content")
+    require(isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
+            and content[0].get("type") == "text" and isinstance(content[0].get("text"), str),
+            "invalid worker tool result")
+    receipt = evidence_json(content[0]["text"])
+    require(receipt.get("ok") is True and receipt.get("status") == "accepted"
+            and isinstance(receipt.get("id"), str) and receipt["id"].strip() and receipt["id"] != sent["id"]
+            and receipt.get("target") == sender and type(receipt.get("correlation_version")) is int
+            and receipt["correlation_version"] == 1 and receipt.get("error") is None
+            and receipt.get("conversation_id") == sent["conversation_id"]
+            and receipt.get("in_reply_to") == sent["id"], "mismatched worker tool receipt")
     return receipt
 
 
@@ -136,7 +164,7 @@ def check_mailbox_reply(entry, sent, relay, hub, sender, worker, expected):
         require(type(record.get("correlation_version")) is int and record["correlation_version"] == 1,
                 "missing or invalid broker correlation version")
     require(sent.get("target") == worker and sent.get("id") and sent.get("conversation_id")
-            and sent.get("in_reply_to") is None and relay.get("target") == sender
+            and "in_reply_to" in sent and sent["in_reply_to"] is None and relay.get("target") == sender
             and relay.get("id") and relay["id"] != sent["id"]
             and relay.get("in_reply_to") == sent["id"]
             and relay.get("conversation_id") == sent["conversation_id"],
@@ -149,7 +177,7 @@ def check_mailbox_reply(entry, sent, relay, hub, sender, worker, expected):
             and entry.get("message") == expected, "mailbox reply attribution or content mismatch")
 
 
-def qualify(cli, root, seconds, worker_reply=False):
+def qualify(cli, root, seconds, worker_reply=False, seat=None):
     cli = cli.resolve(strict=True)
     runtime = cli.parents[1]
     packaged = (runtime / "release.json").is_file()
@@ -174,6 +202,9 @@ def qualify(cli, root, seconds, worker_reply=False):
     env = dict(PATH=os.environ.get("PATH", os.defpath), HOME=str(root), CODEX_HOME=str(codex_home),
                COMM_CODEX_PATH=os.path.dirname(binary),
                COMM_STATE=str(state), COMM_BUS_PORT="0", PYTHONDONTWRITEBYTECODE="1")
+    if seat:
+        require(worker_reply, "idle seat requires the worker reply check")
+        seat.prepare(cli, binary, work, env)
     login = subprocess.run([binary, "login", "status"], env=env, cwd=work,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
     require(login.returncode == 0 and "Logged in using ChatGPT" in login.stdout + login.stderr,
@@ -184,7 +215,7 @@ def qualify(cli, root, seconds, worker_reply=False):
                               capture_output=True, text=True, timeout=timeout)
         op = args[2] if args[0] == "native" else args[3]
         require(proc.returncode == 0, op + " failed")
-        result = json.loads(proc.stdout)
+        result = evidence_json(proc.stdout)
         require(result.get("ok") is True, op + " did not succeed")
         return result
 
@@ -210,8 +241,10 @@ def qualify(cli, root, seconds, worker_reply=False):
     seed, queued = "A_" + uuid.uuid4().hex, "B_" + uuid.uuid4().hex
     started = time.monotonic()
     window = "this turn" if worker_reply else "throughout this test"
-    initial = turn(first, f"Remember this value for the next turn: {seed}. "
-                          f"Use no tools and send no messages {window}. Reply exactly READY.")
+    instruction = f"Remember this value for the next turn: {seed}. "
+    if seat:
+        instruction += seat.instruction
+    initial = turn(first, instruction + f"Use no tools and send no messages {window}. Reply exactly READY.")
     require(initial["reply"] == "READY", "unexpected first answer")
     thread = str(uuid.UUID(initial["thread_id"]))
     elapsed("first_turn", started)
@@ -222,7 +255,7 @@ def qualify(cli, root, seconds, worker_reply=False):
         scope = ["--bus", "run-check"]
         target = bus("register", "--kind", "codex", "--name", "worker", "--session", thread, *scope)
         worker = target["id"]
-        registrations = json.loads((state / "bus" / "registrations.json").read_text())
+        registrations = evidence_json((state / "bus" / "registrations.json").read_text())
         record = registrations[hub + "|codex:" + thread]
         require(record["id"] == worker and record["thread"] == thread and record["buses"] == ["run-check"]
                 and record.get("binary") == binary,
@@ -230,21 +263,24 @@ def qualify(cli, root, seconds, worker_reply=False):
         sender = bus("register", "--kind", "mailbox", "--name", "controller", *scope)["id"]
         elapsed("registration", begin)
 
+        if seat:
+            begin = time.monotonic()
+            seat.start(thread, seed, worker_settings(cli, env, thread))
+            elapsed("seat_ready", begin)
         begin = time.monotonic()
+        if seat:
+            seat.before_send()
         sent = bus("send", worker, *scope, "--from", sender, "--", "Second test value: " + queued)
-        require(sent["target"] == worker and sent["conversation_id"], "wrong outbound route")
-        while True:
-            receipt = bus("receipt", sent["id"])
-            if receipt["status"] == "queued":
-                break
-            require(receipt["status"] in ("accepted", "leased") and time.monotonic() - begin < 60,
-                    "delivery failed or timed out before queue acceptance")
-            time.sleep(0.25)
+        wait_for_queue(bus, sent, worker, begin)
         elapsed("queue", begin)
 
         begin = time.monotonic()
         expected = seed + " " + queued
-        if worker_reply:
+        if seat:
+            relay = seat.observe(sent, sender, hub, expected, completed_reply)
+            elapsed("idle_reply", begin)
+            begin = time.monotonic()
+        elif worker_reply:
             relay = worker_turn(cli, env, work, binary, completed_turn, thread, hub, sent, sender, expected)
             elapsed("resume_and_tool", begin)
             begin = time.monotonic()
@@ -257,12 +293,9 @@ def qualify(cli, root, seconds, worker_reply=False):
             elapsed("resume", begin)
             begin = time.monotonic()
             relay = bus("reply", sent["id"], "--from", worker, "--", answer["reply"])
-        while True:
-            inbox = bus("inbox", sender, "--json")
+        for inbox in poll_bus(bus, begin, "mailbox delivery timed out", "inbox", sender, "--json"):
             if inbox["messages"]:
                 break
-            require(time.monotonic() - begin < 60, "mailbox delivery timed out")
-            time.sleep(0.25)
         require(inbox["acked_seq"] == 0 and len(inbox["messages"]) == 1, "unexpected mailbox state")
         check_mailbox_reply(inbox["messages"][0], sent, relay, hub, sender, worker, expected)
         elapsed("mailbox" if worker_reply else "controller_relay", begin)
@@ -274,6 +307,39 @@ def qualify(cli, root, seconds, worker_reply=False):
                 break
         else:
             raise Failure("fixture bus did not stop")
+
+
+def poll_bus(bus, begin, timeout_message, *args):
+    """A poll started within the window can still return too late."""
+    deadline = begin + 60
+    while time.monotonic() < deadline:
+        result = bus(*args)
+        if time.monotonic() >= deadline:
+            break
+        yield result
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+    raise Failure(timeout_message)
+
+
+def wait_for_queue(bus, sent, worker, begin):
+    """Require each receipt, including interim states, to describe the original send."""
+    # Only send reports the target. Both send and receipt must name the same
+    # root message with an explicit null parent and integer version 1.
+    require(sent.get("target") == worker and sent.get("status") == "accepted"
+            and isinstance(sent.get("id"), str) and sent["id"].strip()
+            and isinstance(sent.get("conversation_id"), str) and sent["conversation_id"].strip()
+            and "in_reply_to" in sent and sent["in_reply_to"] is None
+            and type(sent.get("correlation_version")) is int and sent["correlation_version"] == 1,
+            "invalid outbound send receipt")
+    for receipt in poll_bus(bus, begin, "queue acceptance timed out", "receipt", sent["id"]):
+        require(receipt.get("id") == sent["id"] and receipt.get("conversation_id") == sent["conversation_id"]
+                and "in_reply_to" in receipt and receipt["in_reply_to"] == sent["in_reply_to"]
+                and type(receipt.get("correlation_version")) is int
+                and receipt["correlation_version"] == sent["correlation_version"],
+                "queue receipt does not match the original send")
+        if receipt.get("status") == "queued":
+            return
+        require(receipt.get("status") in ("accepted", "leased"), "delivery failed before queue acceptance")
 
 
 def main():

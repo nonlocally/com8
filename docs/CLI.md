@@ -31,6 +31,8 @@ a substitute agent or target another route silently.
 | `com8 bus worker install\|uninstall\|status [--dry-run]` | Manage the supervised outbound bus worker (macOS `com.communicate.bus-worker` LaunchAgent or Linux `com8-bus-worker.service` systemd user unit). |
 | `com8 native codex run --request-id ID --dir DIR [--resume PRIOR_ID] --stdin` | Run a local read-only task and [save its attributed answer](CODEX-RUN.md). |
 | `com8 native codex result --request-id ID` | Retrieve the saved status and answer without launching a worker. |
+| `com8 native agy run --request-id ID --dir DIR [--resume PRIOR_ID] [--model MODEL] [--effort LEVEL] --stdin` | [Start or continue an Antigravity consultation](ANTIGRAVITY-RUN.md) in plan mode. |
+| `com8 native agy result --request-id ID` | Read an Antigravity status or reply without running a provider. |
 | `com8 native agents` | Existing native socket/SSH routing table. |
 | `com8 native route NAME MESSAGE` | Native session route. |
 | `com8 profile preview --terminal --mesh` | Preview optional configuration. |
@@ -329,7 +331,8 @@ already taken it.
 
 Not every transport implements every level. Legacy weak reply fallbacks are not
 strong correlation. Codex queue success does not establish wake or consumption by
-the exact session. Screen capture is execution observation, not an agent reply.
+the exact session. See [what starts another turn](IDLE-CONTINUITY.md) for
+the checks that distinguish queue acceptance, a live reader and a worker reply.
 
 Native filesystem/SSH trust, broker membership, and remote seat control are separate
 capabilities. A bus invitation does not authorize arbitrary shell control. A pane

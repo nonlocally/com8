@@ -2,7 +2,8 @@
 // The MCP codex_ask `thread` names a file in the codex state folder, so the
 // tool refuses anything but letters, digits and . _ - before the CLI runs.
 // Exercise codex_run and codex_result through the CLI with the same fake
-// provider. No real codex, ssh or network runs.
+// provider. Exercise the Antigravity pair with a separate fixture using
+// the same request IDs. No real providers, ssh or network run.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -43,9 +44,25 @@ print('{"type":"turn.completed"}')
 writeFileSync(path.join(bin, "ssh"), "#!/bin/sh\necho 'fixture: no ssh' >&2\nexit 97\n");
 chmodSync(path.join(bin, "codex"), 0o755);
 chmodSync(path.join(bin, "ssh"), 0o755);
+const conversationId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+writeFileSync(path.join(bin, "agy"), `#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+argv = sys.argv[1:]
+turn = 2 if "--conversation" in argv else 1
+line, = sys.stdin
+with open(Path.home() / "agy.jsonl", "a") as stream:
+    print(json.dumps({"argv": argv, "input": json.loads(line)}), file=stream)
+cid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+print(json.dumps({"event":"init", "conversation_id":cid, "init":{
+    "cwd":os.getcwd(), "model":argv[argv.index("--model")+1], "permission_mode":"request-review"}}))
+print(json.dumps({"event":"result", "result":{"conversation_id":cid, "num_turns":turn,
+    "response":"another answer", "status":"SUCCESS"}}))
+`);
+chmodSync(path.join(bin, "agy"), 0o755);
 const env = { ...process.env, HOME: temp, COMM_STATE: path.join(temp, "state"), COMMUNICATE_DATA: path.join(temp, "data"),
   COM8_SOCK_DIR: path.join(temp, "sockets"), COM8_SESSIONS_DIR: path.join(temp, "sessions"),
-  COMM_CODEX_PATH: bin, PATH: bin + path.delimiter + process.env.PATH };
+  COMM_CODEX_PATH: bin, COMM_AGY_PATH: bin, PATH: bin + path.delimiter + process.env.PATH };
 for (const key of ["CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "CODEX_THREAD_ID", "TMUX", "TMUX_PANE"]) delete env[key];
 
 const child = spawn(process.execPath, [entry, "serve"], { env, stdio: ["pipe", "pipe", "pipe"] });
@@ -158,6 +175,45 @@ try {
     "only the new mismatched turn invoked the provider");
   console.log("PASS: MCP refuses malformed saved state and conflicting turn IDs without returning an answer");
   console.log("PASS: MCP codex_run preserves stdin, rejects ID conflicts, recovers replies and resumes the exact thread");
+
+  const agy = { ...task, model: "test-model", effort: "xhigh" };
+  const agyInput = tools.find((tool) => tool.name === "agy_run").inputSchema.properties;
+  assert.equal(agyInput.request_id.pattern, tools.find((tool) => tool.name === "agy_result").inputSchema.properties.request_id.pattern);
+  assert.equal(agyInput.timeout.maximum, 1800);
+  for (const invalid of [{ request_id: "../file" }, { resume: "--flag" }, { dir: "." },
+    { timeout: 1801 }, { model: "--option" }, { effort: "invalid" }, { message: "" }]) {
+    const before = listing();
+    const rejected = await invoke("agy_run", { ...agy, ...invalid });
+    assert(rejected.error || rejected.result.isError, JSON.stringify(invalid));
+    assert.equal(listing(), before);
+  }
+  const agyFirst = await getJSON("agy_run", agy);
+  assert.equal(agyFirst.status, "completed");
+  assert.equal(agyFirst.request_id, task.request_id);
+  assert.equal(agyFirst.conversation_id, conversationId);
+  assert.equal(agyFirst.num_turns, 1);
+  assert.equal(agyFirst.model, agy.model);
+  assert.equal(agyFirst.reply, "another answer");
+  assert.deepEqual(await getJSON("agy_result", { request_id: task.request_id }), agyFirst);
+  assert.deepEqual(await getJSON("agy_run", agy), agyFirst);
+  for (const change of [{ model: "another-model" }, { effort: "low" }, { message: "edited" }]) {
+    const conflict = await refused("agy_run", { ...agy, ...change });
+    assert(!("conversation_id" in conflict));
+  }
+  const agyNext = await getJSON("agy_run", { ...agy, ...nextTask });
+  assert.equal(agyNext.conversation_id, conversationId);
+  assert.equal(agyNext.num_turns, 2);
+  assert.equal(agyNext.resume, agy.request_id);
+  const agyCalls = readFileSync(path.join(temp, "agy.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.equal(agyCalls.length, 2);
+  for (const [i, call] of agyCalls.entries()) {
+    assert.deepEqual(call.input, { event: "user", message: { role: "user", content: i ? nextTask.message : task.message } });
+    assert.deepEqual(call.argv, ["--mode", "plan", "--sandbox", "--disable-slash-commands",
+      "--input-format", "stream-json", "--output-format", "stream-json",
+      "--model", agy.model, "--effort", agy.effort,
+      ...(i ? ["--conversation", conversationId] : []), "--print="]);
+  }
+  console.log("PASS: MCP agy_run isolates request IDs, preserves stdin, recovers results and resumes the exact conversation");
 } finally {
   child.stdin.end();
   child.kill();

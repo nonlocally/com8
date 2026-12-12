@@ -82,7 +82,8 @@ for scripts and debugging:
 com8 start | status | agents                     # daemon and durable roster
 com8 claim NAME                                  # create a persistent identity
 com8 send NAME 'message' --from NAME             # send and save a message
-com8 ask NAME 'question' --timeout SEC           # blocks for a correlated reply
+com8 ask NAME 'question' --timeout SEC           # also accepts ordinary mail
+com8 ask-strict NAME@DEVICE --from ASKER --timeout 90 -- 'question'
 com8 reply TOKEN 'answer' --from NAME            # answer a received question
 com8 wait NAME --timeout SEC --json              # wait for messages arriving after this call starts
 com8 inbox NAME                                  # stored JSONL; reading does not acknowledge it
@@ -90,8 +91,16 @@ com8 spawn NAME --cli claude|codex --cwd DIR     # run a model as an identity in
 com8 seat ls | read | send | state | interrupt | kill
 com8 bus register | agents | send | reply | receipt | dashboard | connect | use
 com8 native agents | route | ask | whereis       # native session routes, local and SSH
+com8 native codex run | result                   # local Codex task or saved reply
+com8 native agy run | result                     # local Antigravity consultation or saved reply
 com8 profile preview | install | status | uninstall
 ```
+
+When an assignment needs an explicit reply, check that the connected MCP
+server lists `com8_ask_strict` and call it directly. Pin the target to the
+intended device. Check the returned sender, target, `local_device`, `via`
+and `reply_mode` together with `strict` and `correlated`. A version number
+alone cannot establish this capability.
 
 Default verbs address durable identities. `com8 bus` addresses registered
 sessions on the configured broker with membership checks and receipts.

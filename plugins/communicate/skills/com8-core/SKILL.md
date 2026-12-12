@@ -18,6 +18,7 @@ path that owns the target; a matching label in another path is not a substitute.
 | Durable identity | `com8 agents`, `claim`, `send`, `ask`, `inbox` | A persistent name with saved messages and optional current execution. |
 | Existing native session | `com8 native agents`, `route`, `ask`, `codex queue` | An exact supported Claude Code socket or Codex queue target; no pane required. |
 | Bounded local Codex task | `com8 native codex run`, `com8 native codex result` | Read-only execution, saved reply and exact thread resume by request ID. |
+| Local Antigravity consultation | `com8 native agy run`, `com8 native agy result` | Plan mode, provider tools and exact conversation continuation. |
 | Registered bus agent | `com8 bus status`, `register`, `agents`, `send`, `reply` | Exact registrations under the selected hub's membership rules. |
 | Terminal seat | `com8 seat spawn`, `read`, `send`, `state`, `bind` | Explicit terminal control on the configured tmux server or granted remote link. |
 
@@ -41,7 +42,8 @@ alone does not start it, and neither action joins a remote bus.
 
 `com8_claim` claims a name for the session that calls it. In a Claude Code
 session it binds the name to this session: mail to the name is pushed into the
-session and wakes it when idle, with no `/rename` and no `com8 adopt`.
+session through its live socket, with no `/rename` and no `com8 adopt`.
+Check for a correlated reply before reporting that the worker handled it.
 `com8 status --json` shows the binding as the identity's `bound_session`. A live
 session that carries the name natively is pushed first, and a name that another
 live session already receives is refused. The binding ends when the name is
@@ -122,7 +124,10 @@ exact thread, pass its completed request ID as `resume` with a new
    worker to answer using the supplied exact reply token (`com8_reply` /
    `com8 reply`), which is included in the delivered request. For a native or bus target, use that route's own
    reply mechanism; do not use a spawned Codex agent's durable name as though
-   it were automatically bound to the Codex queue.
+   it were automatically bound to the Codex queue. An idle Codex client
+   already attached to the exact registered thread can consume queued mail.
+   For a completed headless task, explicitly resume the saved request.
+   Report which route actually produced a reply.
 5. Bring the returned answer to the user. A stored request, queued turn or idle
    screen is not a completed investigation. If blocked or timed out, report the
    measured state and what remains; do not invent an answer or repeatedly send
