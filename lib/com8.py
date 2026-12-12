@@ -1374,8 +1374,28 @@ class Com8:
                 return ent["sock"]
         return self.path("drop.sock")
 
-    def _quarantine_consult(self, name, index, original, entry, *, advance=True):
-        """Retain an unroutable question privately and leave its ID in the inbox.
+    @staticmethod
+    def _delivery_entry(line):
+        """Retain legacy text mail, but never treat a torn record as plain text.
+
+        A partial JSON object can contain the question before its route pin.
+        """
+        try:
+            entry = json.loads(line)
+        except (ValueError, RecursionError):
+            if line.lstrip().startswith("{"):
+                return None
+            entry = None
+        return entry if isinstance(entry, dict) else {"text": line.strip()}
+
+    @staticmethod
+    def _needs_quarantine(entry, route=None):
+        return (entry is None or entry.get("mail_state") == "damaged"
+                or entry.get("consult_state") == "quarantined"
+                or bool(entry.get("consult_route") and entry["consult_route"] != route))
+
+    def _quarantine_entry(self, name, index, original, entry, *, advance=True):
+        """Retain an unroutable question or damaged record and leave a marker.
 
         Caller owns the per-name delivery lock. Re-read under mail_mu to keep
         concurrent appends. Publish the archive before the marker and the
@@ -1405,18 +1425,23 @@ class Com8:
             lines = self._inbox_lines(name)
             if index >= len(lines) or lines[index] != original:
                 return False
-            if entry.get("consult_state") != "quarantined":
+            if entry is None or (entry.get("consult_state") != "quarantined" and entry.get("mail_state") != "damaged"):
                 archive = os.path.join(self.mail_dir(name), "quarantine")
                 os.makedirs(archive, mode=0o700, exist_ok=True)
-                filename = hashlib.sha256(original.encode("utf-8")).hexdigest() + ".json"
+                digest = hashlib.sha256(original.encode("utf-8")).hexdigest()
+                filename = digest + (".txt" if entry is None else ".json")
                 replace(os.path.join(archive, filename), original)
-                entry = dict(entry, consult_state="quarantined", consult_archive=filename,
-                             text="[consultation quarantined: original route changed]")
+                if entry is None:
+                    entry = dict(mail_state="damaged", archive=filename, msg_id="damaged-" + digest,
+                                 text="[incomplete inbox record quarantined]")
+                else:
+                    entry = dict(entry, consult_state="quarantined", consult_archive=filename,
+                                 text="[consultation quarantined: original route changed]")
                 lines[index] = json.dumps(entry) + "\n"
                 replace(self.inbox_path(name), "".join(lines))
             if advance and self._read_cursor(name) < index + 1:
                 self._write_cursor(name, index + 1)
-        self.log("quarantined consultation for", name, "at inbox line", index + 1)
+        self.log("quarantined inbox record for", name, "at line", index + 1)
         return entry
 
     def _deliver_pending(self, name, sess=None):
@@ -1468,10 +1493,7 @@ class Com8:
                 return
             delivered = 0
             for i in range(cur, len(lines)):
-                try:
-                    obj = json.loads(lines[i])
-                except Exception:
-                    obj = {"text": lines[i].strip()}
+                obj = self._delivery_entry(lines[i])
                 if adoption is not None:
                     # Check each write, including later messages of a long drain.
                     pid = adoption["pid"]
@@ -1488,10 +1510,9 @@ class Com8:
                     if (current is not ent or name in self.spawning or current.get("seat") != sup["seat"]
                             or (current.get("supervision") or {}).get("adoption") != adoption):
                         return
-                if obj.get("consult_route") and (obj.get("consult_state") == "quarantined"
-                        or obj["consult_route"] != (adoption or {}).get("route_id")):
+                if self._needs_quarantine(obj, (adoption or {}).get("route_id")):
                     try:
-                        if not self._quarantine_consult(name, i, lines[i], obj):
+                        if not self._quarantine_entry(name, i, lines[i], obj):
                             return
                     except OSError as exc:
                         self.log("quarantine failed for", name, "(hold):", exc)
@@ -2204,23 +2225,31 @@ class Com8:
     PULL_BATCH_LINES = 100   # one answer hands over at most this many messages
     PULL_BATCH_CHARS = 1 << 20   # and about this much of the inbox, but at least one unread message
 
-    def _pull_refusal(self, name):
-        """Why `name`'s mail may not be pulled now, or None.
-
-        A pull moves the read cursor, so it is kept to a local identity
-        claimed here whose mail does not go anywhere else. This control socket
-        has no proof of who holds a name: any process of this user may pull
-        for a local identity, as it may read its inbox or release it."""
+    def _pull_route_refusal(self, name, owner=None):
+        """Check the current binding without a session scan or socket I/O."""
         with self.mu:
             ent = self.identities.get(name)
-        if not ent or ent.get("kind", "local") != "local":
-            return "%s is not claimed here as a local identity" % name
-        if ent.get("boxed"):
-            return "%s is boxed; its mail is pushed to its container" % name
-        if ent.get("seat") and ent.get("seat_relay"):
-            return "%s has a seat relay; its mail is typed into its seat" % name
-        if self._adoption_for(name) is not None:
-            return "%s has a managed native route; its mail waits for verification" % name
+            if not ent or ent.get("kind", "local") != "local":
+                return "%s is not claimed here as a local identity" % name
+            if owner is not None and ent is not owner:
+                return "%s changed ownership during the pull" % name
+            if ent.get("boxed"):
+                return "%s is boxed; its mail is pushed to its container" % name
+            if ent.get("seat") and ent.get("seat_relay"):
+                return "%s has a seat relay; its mail is typed into its seat" % name
+            if name in self.spawning or (ent.get("supervision") or {}).get("adoption") is not None:
+                return "%s has a managed native route; its mail waits for verification" % name
+        return None
+
+    def _pull_refusal(self, name):
+        """Only a local identity with no other receiver may pull mail.
+
+        The control socket has no proof of who holds a name. Any process of
+        this user may request a pull, read the inbox or release the name.
+        """
+        refusal = self._pull_route_refusal(name)
+        if refusal:
+            return refusal
         if self._choose_session(self._scan_sidecars().get(name) or []):
             return "%s has a live session; its mail is pushed there" % name
         bound = self._bound_session(name)
@@ -2238,18 +2267,11 @@ class Com8:
             if messages and (len(messages) >= self.PULL_BATCH_LINES
                              or size + len(line) > self.PULL_BATCH_CHARS):
                 break
-            try:
-                entry = json.loads(line)
-            except Exception:
-                entry = None
-            if not isinstance(entry, dict):
-                # As a push does: a line that is not a message is still handed
-                # over, as text, and not passed over in silence.
-                entry = {"text": line.strip()}
-            if entry.get("consult_route"):
+            entry = self._delivery_entry(line)
+            if self._needs_quarantine(entry):
                 # A pull after release/reclaim or a move cannot stand in for
                 # the original native recipient. Only its marker can be pulled.
-                entry = self._quarantine_consult(name, upto, line, entry, advance=False)
+                entry = self._quarantine_entry(name, upto, line, entry, advance=False)
                 if not entry:
                     raise OSError("inbox changed during quarantine")
             messages.append(entry)
@@ -2352,6 +2374,8 @@ class Com8:
         began = time.monotonic()
         deadline = began + timeout
         behind = False   # another caller held the name when this one looked
+        with self.mu:
+            owner = self.identities.get(name)
 
         def leave():
             """Give the name up, and say whether this caller was there to the end."""
@@ -2427,6 +2451,15 @@ class Com8:
                     if mine:
                         with self.mail_mu:
                             lines = self._inbox_lines(name)
+                        # A launch can publish a route and append a pinned
+                        # question while the sidecar scan is in flight. Check
+                        # after freezing the batch and before changing any
+                        # cursor or quarantining any question. Later appends
+                        # are outside this snapshot and stay unread.
+                        refusal = self._pull_route_refusal(name, owner)
+                        if refusal:
+                            return answer({"ok": False, "err": refusal, "name": name})
+                        with self.mail_mu:
                             if not os.path.isfile(self.cursor_path(name)):
                                 # No record of what this name has read: its
                                 # unread mail starts here, whatever becomes of
@@ -2461,7 +2494,7 @@ class Com8:
                                 messages, upto = self._pull_batch(name, lines, cur)
                             except OSError as exc:
                                 self.log("quarantine failed for", name, "(hold):", exc)
-                                return answer({"ok": False, "name": name, "err": "cannot quarantine stale consultation"})
+                                return answer({"ok": False, "name": name, "err": "cannot quarantine inbox record"})
                             batch = {"ok": True, "name": name, "messages": messages,
                                      "more": len(lines) - upto}
                             if earlier:
@@ -4399,10 +4432,7 @@ class Com8:
             return
         typed = 0
         for i in range(cur, len(lines)):
-            try:
-                obj = json.loads(lines[i])
-            except Exception:
-                obj = {"text": lines[i].strip()}
+            obj = self._delivery_entry(lines[i])
             try:
                 # A previous submit can change the foreground process or open
                 # an approval prompt. Recheck the pane and binding after the
@@ -4411,8 +4441,8 @@ class Com8:
                 if (not drv.is_agent_seat(seat) or drv.state(seat) != "idle"
                         or not self._same_spawn_pane(guard) or not still_bound()):
                     return
-                if obj.get("consult_route"):
-                    if not self._quarantine_consult(name, i, lines[i], obj):
+                if self._needs_quarantine(obj):
+                    if not self._quarantine_entry(name, i, lines[i], obj):
                         return
                     continue  # A native question is never a keyboard prompt.
                 if not (obj.get("text") or "").strip():

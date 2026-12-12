@@ -205,7 +205,13 @@ that older mail at its first pull: `earlier` says how many such messages there
 are, and `com8 inbox NAME` shows them. Keep one such wait running per name: a
 second is refused. A pull is also refused for a name not claimed here and for an
 identity whose mail is pushed to a session (the one that claimed it included), a
-container or a seat. A pull that says the daemon predates it took nothing:
+container or a seat. During a managed Claude session gap the whole pull
+is refused and the cursor stays put. Inspect with `com8 inbox NAME` and
+recheck the original seat when ready. After reclaim, a pull can return
+a quarantine marker for an earlier session's question. A damaged record
+also yields a marker. Neither marker is an answer.
+
+A pull that says the daemon predates it took nothing:
 restart the daemon (`com8 stop`, then `com8 start`) and pull again. For a name
 with no record of what it has read, mail from before the restart is then counted
 in `earlier`, and `com8 inbox NAME` shows it.
