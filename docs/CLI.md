@@ -28,6 +28,8 @@ a substitute agent or target another route silently.
 | `com8 bus reply MSG_ID [--from AGENT] -- ANSWER` | Reply within an existing bus conversation (`--from` accepts registered Claude, Codex, or mailbox agent names/IDs). |
 | `com8 bus retire [TARGET]` | Leave every bus, stop worker heartbeats/polling, clear any mailbox summary entry, and release registration quota. |
 | `com8 bus worker install\|uninstall\|status [--dry-run]` | Manage the supervised outbound bus worker (macOS `com.communicate.bus-worker` LaunchAgent or Linux `com8-bus-worker.service` systemd user unit). |
+| `com8 native codex run --request-id ID --dir DIR [--resume PRIOR_ID] --stdin` | Run a local read-only task and [save its attributed answer](CODEX-RUN.md). |
+| `com8 native codex result --request-id ID` | Retrieve the saved status and answer without launching a worker. |
 | `com8 native agents` | Existing native socket/SSH routing table. |
 | `com8 native route NAME MESSAGE` | Native session route. |
 | `com8 profile preview --terminal --mesh` | Preview optional configuration. |
@@ -79,6 +81,18 @@ qualification limits. These commands require release 0.5 or later
 - **Submitted:** a provider socket, queue or terminal accepted input; retain any
   uncertainty about consumption.
 - **Replied:** a response correlated to the request arrived.
+
+When sending from a bus mailbox, save the hub, bus, mailbox ID, worker ID and
+send receipt. After a disconnect, run `com8 bus --hub URL inbox MAILBOX_ID --all --json`
+to read retained mail without advancing the cursor. Verify the hub and bus.
+The local `agent_id` and broker `target` must both identify the receiving mailbox.
+Match `sender.id` to the worker ID in the send receipt's `target`. Require the
+integer `correlation_version` 1 on both records, the receipt's `conversation_id`,
+and `in_reply_to` equal to the receipt's `id`. Deduplicate by `msg_id`. The
+mailbox preserves missing fields, nulls and malformed versions separately.
+Leave these unverified, including boolean and floating-point values that
+some languages compare equal to 1. Save the result
+before acknowledging it because compaction can remove acknowledged mail.
 
 A session with a socket has its mail pushed, and the identity's read cursor moves
 when the socket accepts it. A Claude Code session is pushed a name's mail when it
