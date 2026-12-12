@@ -33,7 +33,7 @@ terminal alone is insufficient. The seat driver's public contract normalizes new
 returns and tabs to spaces and strips control characters; this check uses one
 line containing quotes, shell metacharacters, a backslash and Unicode.
 
-For the second challenge, the controller starts a durable `ask --strict`. In command mode
+For the second challenge, the controller starts a durable `ask-strict`. In command mode
 it reads the saved request and forwards it through `seat send`. CLI mode instead
 requires the request to arrive natively as a cross-session message in the exact
 provider transcript, with no manual forwarding fallback. The model calls the installed MCP

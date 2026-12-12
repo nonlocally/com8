@@ -265,7 +265,7 @@ def main():
         question = ("Use only mcp__seatproof__com8_reply once. Use the exact token in the appended reply instruction, "
                     "from=" + name + ". Set message to the string decoded from this JSON: " + json.dumps(answer) +
                     ". Do not run the shown shell command. After a successful tool result, answer DONE.")
-        ask = subprocess.Popen([str(cli), "ask", "--strict", name, "--from", asker,
+        ask = subprocess.Popen([str(cli), "ask-strict", name, "--from", asker,
                                 "--timeout", str(args.timeout), "--json", "--", question],
                                cwd=work, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
 

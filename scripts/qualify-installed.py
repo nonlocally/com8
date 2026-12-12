@@ -28,12 +28,13 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def check_local_reply(reply, name, token, answer):
+def check_local_reply(reply, name, token, answer, *, device=None):
     """Check the local strict ask outcome against the token saved with the request."""
     require(isinstance(token, str) and re.fullmatch(r"[^@~\s]+@[^@~\s]+~[^@~\s]+", token),
             "missing full local reply token")
+    target = f"{name}@{device}" if device else name
     require(isinstance(reply, dict) and reply.get("ok") is True and reply.get("reply") == answer
-            and reply.get("from") == reply.get("target") == name and "via" in reply and reply["via"] is None,
+            and reply.get("from") == name and reply.get("target") == target and "via" in reply and reply["via"] is None,
             "durable reply bytes, declared sender or local route do not match")
     require(reply.get("strict") is True and reply.get("correlated") is True
             and reply.get("reply_mode") == "explicit" and reply.get("corr") == token.rsplit("~", 1)[1],
@@ -330,10 +331,11 @@ bus.deliver(record, deliveries[0])
 
     def strict_ask(self, client):
         asker, worker = "qualification-sender", "qualification-receiver"
-        args = {"from": asker, "target": worker, "message": "strict delivery test", "strict": True, "timeout": 15}
+        device = self.env["COM8_SELF"]
+        args = {"from": asker, "target": f"{worker}@{device}", "message": "strict delivery test", "timeout": 15}
         # Keep one outstanding RPC on the MCP connection. Reply through the installed CLI.
         with ThreadPoolExecutor(max_workers=1) as pool:
-            waiting = pool.submit(client.call, "com8_ask", args)
+            waiting = pool.submit(client.call, "com8_ask_strict", args)
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
                 if waiting.done():
@@ -353,7 +355,7 @@ bus.deliver(record, deliveries[0])
             self.cli(self.data, "reply", token.split("~")[-1], "--from", worker, "--", "bare ID")
             self.cli(self.data, "reply", token, "--from", asker, "--", "wrong sender")
             self.cli(self.data, "reply", token, "--from", worker, "--", "matched")
-            check_local_reply(json.loads(waiting.result()), worker, token, "matched")
+            check_local_reply(json.loads(waiting.result()), worker, token, "matched", device=device)
 
     def mcp(self, root, mail=False):
         # Exercise the packed plugin launcher, not a repository test helper.
@@ -366,6 +368,8 @@ bus.deliver(record, deliveries[0])
                      "codex_run", "codex_result", "com8_ask"} <= names, "combined MCP tools missing")
             require(schemas["com8_ask"]["properties"].get("strict", {}).get("type") == "boolean",
                     "installed com8_ask does not advertise strict replies")
+            require("com8_ask_strict" in names and "strict" not in schemas["com8_ask_strict"].get("required", []),
+                    "installed MCP lacks a dedicated com8_ask_strict tool usable without flags")
             if (root / "vendor/lib/model_connections.py").exists():
                 require({"com8_model_list", "com8_model_doctor"} <= names, "model MCP tools missing")
                 connections = json.loads(client.call("com8_model_list", {}))

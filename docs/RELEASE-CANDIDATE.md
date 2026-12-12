@@ -32,9 +32,12 @@ require inspection and a new explicit relay binding. See [seat handling](CLI.md)
 
 ## Require an explicit answer
 
-Use `com8 ask --strict NAME --from ASKER --timeout 90 --json -- QUESTION`
-or set `strict` to true on MCP `com8_ask`. Verify both `strict` and
-`correlated`, the declared sender, target and return route. Claude and
+Use `com8 ask-strict NAME --from ASKER --timeout 90 --json -- QUESTION`
+or check the active server's tool list for `com8_ask_strict` and call
+that exact tool. If it is missing, stop before dispatch. Older servers
+may ignore a `strict` option on ordinary asks. Follow the
+[route check](CLI.md) to verify both `strict` and `correlated`, explicit
+reply mode, declared sender, target and return route. Claude and
 Codex consultations also require an explicit reply. Ordinary asks still
 accept plain mail and label it `correlated: false`. Names are self-reported.
 Strict matching alone cannot authenticate an operator or prove model authorship.
