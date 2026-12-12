@@ -32,7 +32,57 @@ TASK
 The directory must be absolute. The timeout is an integer from 1 to 1800
 seconds and defaults to 120. Use `--stdin` for multiline input or pass one
 quoted message after `--`. The equivalent MCP tool is `codex_run` with
-`request_id`, `dir`, `message` and optional `timeout` and `resume`.
+`request_id`, `dir`, `message` and optional `timeout`, `resume`, `model` and
+`effort`.
+
+## Choose a model and reasoning effort
+
+Set either option independently, or specify both when the assignment
+requires a particular combination. Use a model ID available to this Codex
+client. The example expects `CODEX_MODEL` to contain that ID.
+
+```sh
+selected="review-$(uuidgen)"
+com8 native codex run --request-id "$selected" --dir "$PWD" \
+  --model "${CODEX_MODEL:?set CODEX_MODEL to an available ID}" --effort high \
+  -- "Read the parser and identify one missing test. Cite the file and line."
+com8 native codex result --request-id "$selected"
+```
+
+- `--model` takes an ASCII letter or digit followed by letters, digits,
+  periods, underscores, colons, slashes or hyphens.
+- `--effort` accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+  `max` or `ultra`. Check the selected model's
+  [supported reasoning levels](https://learn.chatgpt.com/docs/config-file/config-reference).
+  Clients can reject or adjust unsupported choices.
+- COM8 passes the supplied options to `codex exec` as `--model ID` and
+  `-c 'model_reasoning_effort="high"'` for the example above. No profile or
+  user configuration is changed. Omitting both keeps the previous command
+  and request fingerprint. Repeat desired choices on **every** `--resume`.
+  Codex can choose different defaults on a follow-up. A terminal handoff
+  does not add these flags to the returned launch command.
+
+**Before MCP dispatch**, inspect the active server's `tools/list` response.
+Require each field you need under `codex_run.inputSchema.properties`.
+Send `model` and `effort` as inputs. This build rejects unrecognized
+arguments, including the output field names, before launching a turn.
+An older server with the same package version can silently drop these fields
+and start a default turn. If a field is absent, use a CLI whose
+`com8 native codex run --help` lists that option.
+
+**After dispatch**, compare the saved `requested_model` and
+`requested_effort` with the supplied values. Omitted choices have no field.
+These fields describe caller intent even on a failed request. A missing
+field after a call to an older server leaves the selection unconfirmed.
+Recover the original result before deciding whether to launch more work.
+Older readers can reject records containing the new fields, so use the
+selecting build or a compatible reader for recovery.
+
+Codex CLI 0.177.1 completed a local replay without exposing the synthetic
+server's response model or reasoning level in its `exec --json` answer.
+With a synthetic model using fallback metadata, the local turn context
+recorded `ultra` while the outgoing request contained `medium`. A completed
+answer alone cannot verify which model or reasoning level executed.
 
 ## Recover a result
 
@@ -61,7 +111,9 @@ a structured failure on lookup, replay or resume. COM8 leaves the record
 intact and starts no provider for that request.
 
 Once a request record exists, repeating the same ID, resolved directory,
-message and resume target retrieves the saved state, including a failure.
+message, resume target and model and effort choices retrieves the saved
+state, including a failure. Adding, removing or changing a choice under
+the same ID is refused before another provider launch.
 Changing the timeout does not re-execute it. Reusing that ID for different
 work is an error.
 
@@ -132,7 +184,14 @@ Require an attributed answer before relying on a handoff. See [Buses](BUSES.md).
 ## Reproduce the checks from a checkout
 
 - `python3 -B scripts/test-codex-run.py` uses a fake provider to exercise
-  disconnect, duplicate requests, missing tools, timeouts and wrong replies.
+  exact arguments, default fingerprints, disconnect, duplicate requests,
+  missing tools, timeouts and wrong replies.
+- On macOS, `python3 -IB scripts/qualify-codex-options.py --cli /path/to/extracted/bin/com8`
+  runs the installed Codex executable with a temporary home and a synthetic
+  Responses endpoint. It restricts that client to the local fixture port,
+  checks fresh and resumed requests, and counts extra requests on replay,
+  conflicting input and a stale predecessor. It reports a separate fallback
+  model observation. This exercises the CLI without model inference.
 - `python3 -B scripts/test-codex-local-path.py` checks which client receives
   each operation when multiple local clients are installed.
 - `python3 -B scripts/test-native-owner.py` checks same-ID retry after

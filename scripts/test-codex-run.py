@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Native read-only Codex runs with an isolated fake provider. No real credentials or services."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,8 @@ import uuid
 
 CLI = Path(__file__).resolve().parents[1] / "bin/com8"
 THREAD = "12345678-9abc-4def-8000-0123456789ab"
+BASE = ["exec", "--ignore-user-config", "--sandbox", "read-only", "--json", "--skip-git-repo-check"]
+MODEL = "fixture/v2.1:review-fast"
 FAKE = r'''
 import json, os, subprocess, sys, time
 from pathlib import Path
@@ -45,6 +48,8 @@ def send(kind, **fields):
 send("thread.started", thread_id=other if mode == "wrong" else THREAD)
 if mode == "duplicate-thread":
     send("thread.started", thread_id=THREAD)
+for row in json.loads(os.environ.get("BEFORE_TURN", "[]")):
+    print(json.dumps(row))
 turn = {"turn_id": "one"} if mode in ("exact-turn", "mixed-turn", "mixed-item", "mixed-end") else {}
 send("turn.started", **turn)
 if mode == "invalid":
@@ -83,6 +88,8 @@ if mode == "unfinished":
     send("item.started", item={"type": "command_execution"})
 if mode == "ambiguous":
     send("item.completed", item=item)
+for row in json.loads(os.environ.get("AFTER_ANSWER", "[]")):
+    print(json.dumps(row))
 if mode == "mixed-end":
     turn = {"turn_id": "two"}
 if mode != "partial":
@@ -156,6 +163,106 @@ class RunTest(unittest.TestCase):
         path = self.records / "a.json"
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertNotIn("secret", path.read_text())
+
+    def test_default_invocations_and_legacy_fingerprints_are_unchanged(self):
+        for key, parent in (("first", None), ("next", "first")):
+            message = "original Ω " + key
+            task = (key, message, *(["--resume", parent] if parent else []))
+            answer = self.cli(*task)
+            resume = ["resume", THREAD] if parent else []
+            self.assertEqual(self.calls()[-1][0], BASE + resume + ["-"])
+            self.assertNotIn("requested_model", answer)
+            self.assertNotIn("requested_effort", answer)
+            identity = json.dumps([str(self.work), parent]).encode()
+            legacy = hashlib.sha256(identity + message.encode()).hexdigest()
+            record = json.loads((self.records / (key + ".json")).read_bytes())
+            self.assertEqual(record, dict(answer, fingerprint=legacy))
+            self.assertEqual(self.cli(*task), answer)
+            for extra in (("--model", MODEL), ("--effort", "high")):
+                self.assertIn("different task", self.cli(*task, *extra, rc=1)["error"])
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_requested_choices_on_fresh_turn_resume_and_replay(self):
+        first = self.cli("seed", "read Ω", "--effort", "xhigh", "--model", MODEL)
+        self.assertEqual(self.calls()[0][:2], [BASE + ["--model", MODEL, "-c",
+                         'model_reasoning_effort="xhigh"', "-"], "read Ω"])
+        self.assertEqual((first["requested_model"], first["requested_effort"]), (MODEL, "xhigh"))
+        self.assertNotIn("model", first)
+        self.assertNotIn("effort", first)
+        self.assertEqual(self.cli("seed"), first)
+        self.assertEqual(self.cli("seed", "read Ω", "--model=" + MODEL, "--effort=xhigh"), first)
+        task = ("follow", "more", "--resume", "seed")
+        next_turn = self.cli(*task, "--model", "other", "--effort", "high")
+        self.assertEqual(self.calls()[-1][0], BASE + ["--model", "other", "-c",
+                         'model_reasoning_effort="high"', "resume", THREAD, "-"])
+        self.assertEqual(next_turn["thread_id"], first["thread_id"])
+        self.assertEqual(self.cli(*task, "--effort", "high", "--model", "other"), next_turn)
+        for options in ((), ("--model", "other"), ("--effort", "high"),
+                        ("--model", MODEL, "--effort", "high"), ("--model", "other", "--effort", "low")):
+            self.assertIn("different task", self.cli(*task, *options, rc=1)["error"])
+        stale = self.cli("stale", "again", "--resume", "seed", "--effort", "high", rc=1)
+        self.assertIn("latest", stale["error"])
+        self.assertEqual(len(self.calls()), 2)
+        # The prior request's flags are never copied into an omitted follow-up.
+        last = self.cli("last", "finish", "--resume", "follow")
+        self.assertNotIn("requested_model", last)
+        self.assertNotIn("requested_effort", last)
+        self.assertEqual(self.calls()[-1][0], BASE + ["resume", THREAD, "-"])
+
+    def test_independent_overrides_and_failed_recovery(self):
+        model_only = self.cli("single", "work", "--model", MODEL)
+        self.assertEqual(self.calls()[0][0], BASE + ["--model", MODEL, "-"])
+        self.assertEqual(model_only["requested_model"], MODEL)
+        self.assertNotIn("requested_effort", model_only)
+        task = ("fail", "work", "--resume", "single", "--effort", "max")
+        failed = self.cli(*task, mode="nonzero", rc=1)
+        self.assertEqual(self.calls()[1][0], BASE + ["-c", 'model_reasoning_effort="max"',
+                                                    "resume", THREAD, "-"])
+        self.assertEqual(failed["requested_effort"], "max")
+        self.assertNotIn("requested_model", failed)
+        self.assertEqual(self.cli("fail", rc=1), failed)
+        self.assertEqual(self.cli(*task, rc=1), failed)
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_invalid_choices_rejected_before_launch(self):
+        for bad in ("--model=", "--model=--help", "--model=two words", "--model=m\n", "--model=m=1",
+                    "--effort=", "--effort=HIGH", "--effort=high\nother=true", "--effort=unknown"):
+            with self.subTest(bad=bad):
+                p = subprocess.run(self.cmd("bad", "message", bad), env=self.env, capture_output=True)
+                self.assertEqual(p.returncode, 2)
+        self.assertFalse(self.records.exists())
+        self.assertFalse(self.calls())
+
+    def test_model_notices_before_turn_are_narrowly_recognized(self):
+        def notice(message, **fields):
+            item = {"id": "item_0", "type": "error", "message": message, **fields}
+            return {"type": "item.completed", "item": item}
+
+        metadata = ("Model metadata for `alpha` not found. Defaulting to fallback metadata; "
+                    "this can degrade performance and cause issues.")
+        switch = ("This session was recorded with model `alpha` but is resuming with `beta`. "
+                  "Consider switching back to `alpha` as it may affect Codex performance.")
+        for i, row in enumerate((notice("unexpected"), notice(switch), notice(metadata, id=""),
+                                 notice(metadata, type="agent_message", text="too soon"),
+                                 notice(metadata, thread_id="different"), notice(metadata + " extra"),
+                                 notice(metadata.replace("alpha", "other")), {"type": "error"})):
+            self.env["BEFORE_TURN"] = json.dumps([row])
+            self.assertNotIn("reply", self.cli("bad" + str(i), "test", "--model", "alpha", rc=1))
+        self.env["BEFORE_TURN"] = json.dumps([notice(metadata), notice(metadata.replace("alpha", "beta"))])
+        self.assertNotIn("reply", self.cli("contradiction", "test", rc=1))
+        self.env["AFTER_ANSWER"] = json.dumps([notice(metadata)])
+        self.env.pop("BEFORE_TURN")
+        self.assertNotIn("reply", self.cli("late", "test", rc=1))
+        self.env.pop("AFTER_ANSWER")
+        self.env["BEFORE_TURN"] = json.dumps([notice(metadata)])
+        self.assertTrue(self.cli("seed", "test", "--model", "alpha")["ok"])
+        self.env["BEFORE_TURN"] = json.dumps([notice(switch), notice(metadata.replace("alpha", "beta"),
+                                                                 id="item_1")])
+        changed = self.cli("changed", "next", "--model", "beta", "--resume", "seed")
+        self.assertEqual(changed["requested_model"], "beta")
+        self.env["BEFORE_TURN"] = json.dumps([notice(switch)])
+        mismatch = self.cli("mismatch", "next", "--model", "gamma", "--resume", "changed", rc=1)
+        self.assertNotIn("reply", mismatch)
 
     def test_short_mcp_input_leaves_request_unused(self):
         message = "prefix Ω and the rest".encode("utf-8")
@@ -246,7 +353,7 @@ class RunTest(unittest.TestCase):
 
     def test_disconnect_duplicate_and_concurrent_resume(self):
         self.cli("seed", "remember")
-        task = ("a", "continue", "--resume", "seed")
+        task = ("a", "continue", "--resume", "seed", "--effort", "high")
         waiter = subprocess.Popen(self.cmd(*task), env=dict(self.env, MODE="block"),
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -257,7 +364,8 @@ class RunTest(unittest.TestCase):
             self.assertEqual(len(self.calls()), 2)
             waiter.terminate()  # only the waiter we started, never the provider
             waiter.wait(timeout=5)
-            self.assertEqual(self.cli("a")["status"], "running")
+            running = self.cli("a")
+            self.assertEqual((running["status"], running["requested_effort"]), ("running", "high"))
             self.assertEqual(self.cli(*task)["status"], "running")
             self.assertIn("another run", self.cli("b", "other", "--resume", "seed", rc=1)["error"])
         finally:
@@ -294,6 +402,8 @@ class RunTest(unittest.TestCase):
                         {"reply": 3}, {"status": "running", "ok": False},
                         {"status": "failed", "ok": False, "error": "failed"},
                         {"error": "stale"}, {"fingerprint": "x"}, {"dir": "relative"},
+                        {"requested_model": None}, {"requested_model": "-bad"}, {"model": "unverified"},
+                        {"requested_effort": []}, {"requested_effort": "HIGH"},
                         {"resume": []}, {"thread_id": "not-a-uuid", "reply": ""}):
             with self.subTest(changes=changes):
                 record = {**valid, **changes}

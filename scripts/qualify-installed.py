@@ -373,6 +373,12 @@ bus.deliver(record, deliveries[0])
                 require(set(schema.get("required", [])) == {"provider", "request_id"}
                         and set(schema["properties"]["provider"].get("enum", [])) == {"codex", "agy"},
                         "installed MCP lacks provider-specific native ownership checks")
+            codex = schemas["codex_run"]
+            require(codex["properties"].get("model", {}).get("type") == "string"
+                    and "high" in codex["properties"].get("effort", {}).get("enum", [])
+                    and codex.get("additionalProperties") is False
+                    and not {"model", "effort"}.intersection(codex.get("required", [])),
+                    "installed codex_run lacks optional model and effort selection")
             require(schemas["com8_ask"]["properties"].get("strict", {}).get("type") == "boolean",
                     "installed com8_ask does not advertise strict replies")
             require("com8_ask_strict" in names and "strict" not in schemas["com8_ask_strict"].get("required", []),

@@ -62,11 +62,15 @@ pulls its mail.
 
 ## Delegate a bounded local Codex task
 
-For a read-only question using the local Codex CLI's default configuration,
+For a read-only question using the local Codex CLI,
 call `codex_run` with a fresh `request_id`, absolute `dir`, and a `message`
 that includes scope and evidence needed. No daemon, tmux seat or bus
-registration is required. This path uses `--ignore-user-config` and cannot
-select a model connection. After a disconnect, call `codex_result` with the
+registration is required. This path uses `--ignore-user-config`. To select
+a Codex model ID or reasoning effort, verify `model` or `effort` in the
+active schema and supply it on each turn. Check the corresponding
+`requested_model` or `requested_effort` in the reply. Execution settings
+remain unverified. Named model connections require a seat.
+After a disconnect, call `codex_result` with the
 same ID. Report the `reply` only for a completed request. To continue the
 exact thread, pass its latest completed request ID as `resume` with a new
 `request_id` and the same directory. See `communicate-codex` for CLI examples.

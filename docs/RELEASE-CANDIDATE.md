@@ -15,6 +15,11 @@ a delivered socket write and a completed background wait each establish.
 ## Recover a Codex result
 
 Run a bounded read-only task with `com8 native codex run` or MCP `codex_run`.
+To request a model or reasoning effort, specify `--model` or `--effort` on
+each turn. For MCP, check that the active tool lists `model` and `effort`
+before relying on them. Older servers can silently drop new inputs. Saved
+choices describe what was requested. [Check the evidence limits](CODEX-RUN.md#choose-a-model-and-reasoning-effort).
+
 Keep the request ID. After a disconnect, `com8 native codex result` or
 `codex_result` reads the saved status and answer without launching another
 worker. A follow-up uses a fresh request ID, the previous request ID and the
