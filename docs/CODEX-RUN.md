@@ -46,11 +46,12 @@ with `request_id`. This reads saved JSON without starting a worker.
 | `completed` | Verify the `request_id` and `thread_id`, then review the `reply` against the requested evidence. |
 | `failed` | Read `error` and investigate before starting another task. |
 
-A timeout or interrupted runner can leave the outcome unknown. Check the
-available evidence before retrying under a new ID. Cancelling a client wait
-can leave its bounded worker running. If the runner itself exits unexpectedly,
-the provider may continue without that runner's timeout or thread lock.
-Check the original session before starting another turn.
+Closing the waiting client can leave the worker running. Use `result`
+first, even if the project has moved. An unknown ID alone cannot tell you
+whether a worker started. The runner may still be initializing.
+If the runner itself exits unexpectedly, the provider may keep working
+without the runner's timeout or thread lock. See [when to retry a
+follow-up](#decide-whether-to-retry-a-follow-up).
 
 When Codex supplies turn IDs, every reported ID must agree across the
 events and their items. A stream without turn IDs can still establish
@@ -59,9 +60,11 @@ work is ambiguous and fails verification. A malformed saved record returns
 a structured failure on lookup, replay or resume. COM8 leaves the record
 intact and starts no provider for that request.
 
-Repeating a request with the same ID, resolved directory, message and resume
-target retrieves its saved state, including failure. Changing the timeout
-does not re-execute it. Reusing that ID for different work is an error.
+Once a request record exists, repeating the same ID, resolved directory,
+message and resume target retrieves the saved state, including a failure.
+Changing the timeout does not re-execute it. Reusing that ID for different
+work is an error.
+
 COM8 stores private JSON records under `$COMM_STATE/codex-runs` (directory
 mode `0700`, files `0600`). Records can contain answers. The original prompt
 is fingerprinted, though Codex can retain it in its own session history.
@@ -88,6 +91,26 @@ thread is unavailable or another thread answers, resume fails. To start
 fresh, choose a new request ID and omit `--resume`. The legacy
 `communicate codex ask` can start a new thread when resume fails.
 
+## Decide whether to retry a follow-up
+
+Use the follow-up ID to recover its result and the last completed ID to
+check [session ownership](NATIVE-HANDOFF.md#recover-after-a-disconnect).
+
+```sh
+com8 native codex result --request-id "$followup"
+com8 native codex owner --request-id "$review"
+```
+
+| What happened | What to do |
+| --- | --- |
+| The attempt returned `workspace changed, missing or unbound` before submission | That attempt reserved no ID and launched no provider. Restore the original directory. If `owner` is `native`, `workspace_bound` is true and `head_request_id` still matches `$review`, repeat the `run` command with the **same** `$followup` ID. A different directory at the old path does not qualify. |
+| The runner was interrupted or timed out after reserving the turn | The provider may have acted or may still be running. Read any `pending_request_id` with `result` and reconcile its effects. Restoring the directory or choosing another request ID cannot clear uncertain ownership. For further work, start a fresh thread without `--resume` and supply reviewed context. |
+| A completed answer is available but ownership is uncertain | Keep the answer. A lost checkpoint or interrupted ownership update can block further turns even when the reply was saved. |
+
+Other refusals can leave a saved failure even if no provider started.
+In particular, `workspace unavailable` can occur before COM8 looks up
+the ID. Check the saved result before deciding whether to repeat work.
+
 ## Optional bus registration
 
 Running a task creates no durable COM8 claim, seat or bus membership.
@@ -112,6 +135,8 @@ Require an attributed answer before relying on a handoff. See [Buses](BUSES.md).
   disconnect, duplicate requests, missing tools, timeouts and wrong replies.
 - `python3 -B scripts/test-codex-local-path.py` checks which client receives
   each operation when multiple local clients are installed.
+- `python3 -B scripts/test-native-owner.py` checks same-ID retry after
+  directory restoration, interrupted attempts and saved-answer recovery.
 - `python3 -B scripts/test-codex-seat-handoff.py` starts an isolated tmux
   server and a deterministic worker. The request stays unread until the
   worker pulls it and replies with the supplied token. A second request
