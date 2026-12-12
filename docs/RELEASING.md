@@ -39,6 +39,9 @@ checkout-hook suppression, failure cleanup, and development provenance.
 
 ## Qualification
 
+See the [combined candidate notes](RELEASE-CANDIDATE.md) for the worker,
+seat and reply changes. Qualify all three together from the same archive.
+
 1. Run affected native/bus/durable/seat suites and integration tests.
 2. Validate manifests, skills and CLI/MCP from the packed runtime.
 3. Exercise fresh/repeat setup, upgrade, failed activation, rollback, selective
@@ -114,6 +117,6 @@ carry the COM8 name. Its release notes must include the upgrade paragraph from
 [docs/INSTALL.md](INSTALL.md) and the list of renamed MCP tools (`com8_*`). The
 hosted bus protocol is unchanged, so hosted devices need not re-enroll.
 
-This repository's kernel reports a semantic version (`COM8_VERSION` `"0.7.1"`),
+This repository's kernel reports a semantic version (`COM8_VERSION` `"0.8.0"`),
 while the private development repository's kernel uses a date-based value; the
 private branch must adopt the public scheme before any cross-build `pair`.

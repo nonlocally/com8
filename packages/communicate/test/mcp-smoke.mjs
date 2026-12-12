@@ -38,6 +38,7 @@ with open(os.path.join(os.environ["HOME"], "queued.jsonl"), "a") as f:
 
 // Override the entry point to test a packed artifact with the same protocol checks.
 const entry = process.env.COMM_MCP_TEST_ENTRY || path.join(pkgDir, "src", "cli.mjs");
+const cli = process.env.COM8_TEST_CLI || communicateCli;
 const descriptor = process.env.COMM_MCP_TEST_DESCRIPTOR
   ? JSON.parse(readFileSync(process.env.COMM_MCP_TEST_DESCRIPTOR)).mcpServers.communicate : null;
 // Real client hosts filter their MCP environment. Only the descriptor may carry
@@ -81,13 +82,16 @@ const EXPECT = ["agents_list", "whereis", "route", "send", "codex_queue", "codex
   "bus_register", "bus_list", "bus_agents", "bus_leave", "bus_send", "bus_receipt", "bus_status", "bus_dashboard", "bus_create", "bus_device", "bus_reply",
   "com8_status", "com8_start", "com8_agents", "com8_claim", "com8_release", "com8_send", "com8_ask", "com8_reply", "com8_inbox", "com8_wait",
   "com8_spawn", "com8_restart", "com8_seats", "com8_seat_spawn", "com8_seat_send", "com8_seat_read", "com8_seat_state", "com8_seat_bind", "com8_seat_interrupt", "com8_seat_kill", "com8_model_list", "com8_model_doctor",
-  "bus_inbox", "bus_ack", "bus_wait", "bus_retire"];
+  "bus_inbox", "bus_ack", "bus_wait", "bus_retire", "codex_run", "codex_result", "com8_ask_strict", "agy_run", "agy_result",
+  "native_owner", "native_handoff"];
 let failed = false;
 try {
   const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "smoke", version: "0" } });
   assert(init.result?.serverInfo?.name === "communicate", "bad serverInfo");
   assert(init.result?.serverInfo?.version === packageVersion, "MCP server version must match package version");
   assert(/register yourself on the bus/.test(init.result?.instructions ?? ""), "registration instructions missing");
+  assert(/com8_ask_strict/.test(init.result?.instructions ?? ""), "strict task guidance missing");
+  assert(/native_owner.*native_handoff/.test(init.result?.instructions ?? ""), "native ownership guidance missing");
   notify("notifications/initialized", {});
   const list = await rpc("tools/list", {});
   assert(JSON.stringify(list.result.tools.map((t) => t.name)) === JSON.stringify(EXPECT), "tool list mismatch");
@@ -172,7 +176,7 @@ try {
   assert(replyQueued, "scoped MCP reply did not queue to original sender");
   assert((await jsonCall("bus_status")).hub === hub, "operation-specific hub changed the default connection");
   // The person at a terminal still gets the authenticated link, with a warning.
-  const printed = spawnSync(communicateCli, ["bus", "--hub", hub, "dashboard"], { env, encoding: "utf8", timeout: 30000 });
+  const printed = spawnSync(cli, ["bus", "--hub", hub, "dashboard"], { env, encoding: "utf8", timeout: 30000 });
   const credential = printed.stdout.match(/^http:\/\/127\.0\.0\.1:\d+\/#token=(\S+)\s*$/)?.[1];
   assert(printed.status === 0 && credential, "CLI dashboard must print the authenticated loopback URL");
   assert(/credential/i.test(printed.stderr), "CLI dashboard must warn that its link carries a credential");
@@ -214,7 +218,7 @@ try {
 } finally {
   child.kill();
   for (const { timer } of pending.values()) clearTimeout(timer);
-  spawnSync(communicateCli, ["bus", "stop"], { env, encoding: "utf8", timeout: 15000 });
+  spawnSync(cli, ["bus", "stop"], { env, encoding: "utf8", timeout: 15000 });
   if (!process.env.COMM_MCP_TEST_PINNED_HOME) rmSync(taskHome, { recursive: true, force: true });
 }
 process.exit(failed ? 1 : 0);
