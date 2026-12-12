@@ -307,6 +307,32 @@ class IdleReply(unittest.TestCase):
         sleep.assert_called_once()
         self.assertEqual(seat.report["start_record_ms_after_send_bound"], 376.543)
 
+    def test_partial_second_line_cannot_hide_a_future_start(self):
+        seat, rows = self.observer(), self.timed_rows()
+        seat.log.write_bytes(seat.prefix_bytes + encode(rows[:1]) + b"{")
+        with patch.object(idle["time"], "time_ns", side_effect=[BOUND + 100_000_000, BOUND + 10**9]), \
+                patch.object(idle["time"], "sleep", side_effect=lambda _: seat.log.write_bytes(
+                    seat.prefix_bytes + encode(rows))), self.assertRaisesRegex(idle["Failure"], "future"):
+            seat.observe(SENT, SENDER, HUB, ANSWER, idle["gate"]["completed_reply"])
+
+    def test_blocking_probe_must_finish_inside_each_window(self):
+        for times, valid in (([30], False), ([31], False), ([29, 90], False), ([29, 91], False), ([29, 89], True)):
+            seat, rows = self.observer(), self.timed_rows()
+            probes = iter(times)
+            with self.subTest(times=times), patch.object(idle["time"], "monotonic", return_value=0) as clock, \
+                    patch.object(idle["time"], "sleep"):
+                def verify():
+                    clock.return_value = next(probes)
+                    data = encode(rows) if clock.return_value == times[-1] else encode(rows[:1]) + b"{"
+                    seat.log.write_bytes(seat.prefix_bytes + data)
+                seat.verify = verify
+                if valid:
+                    self.assertEqual(self.observe(seat), self.receipt)
+                else:
+                    with self.assertRaises(idle["Failure"]):
+                        self.observe(seat)
+                    self.assertFalse(seat.report["new_turn"])
+
     def test_observer_reports_one_user_frame_only_after_validating_context(self):
         seat, rows = self.observer(), self.timed_rows()
 

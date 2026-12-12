@@ -370,26 +370,31 @@ class IdleSeat:
                 "missing pre-send baseline or clock bound")
         self.report["queue"] = "accepted"
         begin = time.monotonic()
+        deadline = begin + 30
         after_ns = None
         previous = self.prefix_bytes
-        while time.monotonic() - begin < (90 if after_ns is not None else 30):
+        while time.monotonic() < deadline:
             self.verify()
             snapshot = self.log.read_bytes()
+            observed_ns = time.time_ns()
+            if time.monotonic() >= deadline:
+                break  # Verifying the pane or reading the log can take us past the deadline.
             require(snapshot.startswith(previous), "transcript changed under observation")
             previous = snapshot
             tail = snapshot[len(self.prefix_bytes):]
-            if not tail.endswith(b"\n"):
-                # The writer may still be appending. Never accept a partial snapshot.
+            # Check the first complete start record against its first observation,
+            # even if a later line is still being written. Keep all bytes pinned.
+            complete = tail.rfind(b"\n") + 1
+            if not complete:
                 time.sleep(.3)
                 continue
-            delta = self.rows(tail)
-            kinds = [event["type"] for event in events(delta)]
-            if "task_started" in kinds and after_ns is None:
+            delta = self.rows(tail[:complete])
+            if after_ns is None:
                 require(delta[0]["type"] == "event_msg" and delta[0]["payload"]["type"] == "task_started",
                         "unexpected records before turn start")
-                after_ns = check_start_time(delta[0], self.send_bound_ns, time.time_ns())
-            if "task_complete" in kinds:
-                require(after_ns is not None, "turn completion without a start")
+                after_ns = check_start_time(delta[0], self.send_bound_ns, observed_ns)
+                deadline = begin + 90
+            if complete == len(tail) and any(e["type"] == "task_complete" for e in events(delta)):
                 if "started_at" in delta[-1]["payload"]:
                     reported = delta[-1]["payload"]["started_at"]
                     require(type(reported) is int and reported == delta[0]["payload"]["started_at"],
