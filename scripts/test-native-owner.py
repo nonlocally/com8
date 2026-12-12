@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Offline CLI coverage for native to terminal ownership on both providers."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+class OwnershipChecks:
+    def setUp(self):
+        # Reuse each adapter's isolated HOME, minimal PATH and fake executable.
+        module = runpy.run_path(str(Path(__file__).with_name(f"test-{self.provider}-run.py")))
+        self.fixture = module[self.fixture_class]()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp()
+        self.base = [str(module["CLI"]), "native", self.provider]
+        self.request = self.fixture.cli if self.provider == "codex" else self.fixture.request
+        self.seed = self.request("seed", "start")
+
+    def ownership(self, action, key, *, refused=False):
+        proc = subprocess.run([*self.base, action, "--request-id", key],
+                              env=self.fixture.env, cwd=self.fixture.work,
+                              capture_output=True, encoding="utf-8", timeout=10)
+        if refused is None:  # Either caller can win a simultaneous handoff.
+            refused = proc.returncode != 0
+        self.assertEqual(proc.returncode, int(refused), (proc.stdout, proc.stderr))
+        self.assertTrue(proc.stdout, proc.stderr)
+        record = json.loads(proc.stdout)
+        self.assertEqual(record["request_id"], key)
+        self.assertIs(record["ok"], not refused)
+        self.assertNotIn("reply", record)
+        self.assertNotIn("fingerprint", record)
+        if action == "handoff" and not refused:
+            self.assertEqual(record["terminal_argv"], self.terminal_argv())
+        else:
+            self.assertNotIn("terminal_argv", record)
+        if refused:
+            self.assertEqual(record["status"], "failed")
+            self.assertTrue(record["error"])
+        else:
+            self.assertEqual(record["status"], "ownership" if action == "owner" else "transferred")
+            self.assertEqual(record[self.session_key], self.seed[self.session_key])
+            self.assertEqual(record["dir"], str(self.fixture.work))
+        return record
+
+    def check_owner(self, key, owner, head):
+        record = self.ownership("owner", key)
+        self.assertEqual((record["owner"], record["head_request_id"]), (owner, head))
+        return record
+
+    def test_latest_only_and_one_way_across_request_ids(self):
+        self.check_owner("seed", "native", "seed")
+        latest = self.request("next", "continue", "--resume", "seed")
+        self.ownership("handoff", "seed", refused=True)
+        self.request("stale", "work", "--resume", "seed", rc=1)
+        self.check_owner("seed", "native", "next")
+        transfer = self.ownership("handoff", "next")
+        self.assertEqual((transfer["owner"], transfer["head_request_id"]), ("terminal", "next"))
+        self.ownership("handoff", "next", refused=True)
+        for key in ("seed", "next"):
+            self.request("blocked-" + key, "work", "--resume", key, rc=1)
+            self.check_owner(key, "terminal", "next")
+        self.assertEqual(self.request("seed"), self.seed)
+        self.assertEqual(self.request("next", "continue", "--resume", "seed"), latest)
+        self.assertEqual(self.request("next"), latest)
+        self.assertEqual(len(self.fixture.calls()), 2)
+
+    def test_missing_binary_preserves_native_ownership(self):
+        binary = self.fixture.provider
+        hidden = binary.with_suffix(".missing")
+        binary.rename(hidden)
+        try:
+            self.ownership("handoff", "seed", refused=True)
+        finally:
+            hidden.rename(binary)
+        self.check_owner("seed", "native", "seed")
+        self.assertEqual(self.ownership("handoff", "seed")["owner"], "terminal")
+        self.assertEqual(len(self.fixture.calls()), 1)
+
+    def test_two_handoffs_have_one_winner(self):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(self.ownership, "handoff", "seed", refused=None) for _ in range(2)]
+            outcomes = [attempt.result()["status"] for attempt in attempts]
+        self.assertCountEqual(outcomes, ["transferred", "failed"])
+        self.check_owner("seed", "terminal", "seed")
+        self.assertEqual(len(self.fixture.calls()), 1)
+
+    def synthetic_resume(self):
+        source = Path(__file__).resolve().parents[1] / "lib"
+        impl = runpy.run_path(str(source / (self.provider + "_run.py")))
+        adapter = impl["Codex" if self.provider == "codex" else "Antigravity"]()
+        runner = runpy.run_path(str(source / "native_run.py"))
+        args = SimpleNamespace(request_id="abandoned", resume="seed", dir=str(self.fixture.work),
+                               timeout=30, model=None, effort=None)
+        return runner["run"], adapter, args
+
+    def test_lost_runner_cannot_free_the_predecessor(self):
+        # Simulate loss of the runner itself at the provider boundary. No
+        # external process is started or killed to simulate the interruption.
+        run, adapter, args = self.synthetic_resume()
+        with patch.dict(os.environ, self.fixture.env, clear=True), \
+                patch.object(adapter, "invoke", side_effect=SystemExit(9)) as boundary:
+            with self.assertRaises(SystemExit):
+                run(self.fixture.records, args, b"continue", adapter)
+            boundary.assert_called_once()
+        self.assertIn("interrupted", self.request("abandoned", rc=1)["error"])
+        receipt = self.check_owner("seed", "uncertain", "seed")
+        self.assertEqual(receipt["pending_request_id"], "abandoned")
+        self.ownership("handoff", "seed", refused=True)
+        self.request("new", "retry", "--resume", "seed", rc=1)
+        self.assertEqual(self.request("seed"), self.seed)
+        self.assertEqual(len(self.fixture.calls()), 1)
+
+    def test_lost_head_update_preserves_the_completed_answer(self):
+        run, adapter, args = self.synthetic_resume()
+        response = {self.session_key: self.seed[self.session_key], "reply": "second answer"}
+        if self.provider == "agy":
+            response.update(num_turns=2, model=self.seed["model"])
+        save = run.__globals__["save"]
+
+        def interrupt(path, data):
+            if path.suffix == ".head" and data["owner"] == "native":
+                raise SystemExit(9)
+            save(path, data)
+
+        with patch.dict(os.environ, self.fixture.env, clear=True), \
+                patch.object(adapter, "invoke", return_value=response), \
+                patch.dict(run.__globals__, save=interrupt), self.assertRaises(SystemExit):
+            run(self.fixture.records, args, b"continue", adapter)
+        self.assertEqual(self.request("abandoned")["reply"], "second answer")
+        for key in ("seed", "abandoned"):
+            self.assertEqual(self.check_owner(key, "uncertain", "seed")["pending_request_id"], "abandoned")
+            self.ownership("handoff", key, refused=True)
+            self.request("again-" + key, "retry", "--resume", key, rc=1)
+        self.assertEqual(len(self.fixture.calls()), 1)
+
+    def test_handoff_refused_while_provider_is_running(self):
+        # Both fakes log entry before waiting. Release only after checking that
+        # the active native turn excluded the handoff.
+        release = self.fixture.root / ("go" if self.provider == "codex" else "release")
+        log = self.fixture.root / "calls"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            active = pool.submit(self.request, "next", "work", "--resume", "seed", mode="block")
+            try:
+                deadline = time.monotonic() + 5
+                while log.read_bytes().count(b"\n") < 2 and time.monotonic() < deadline and not active.done():
+                    time.sleep(.02)
+                self.assertEqual(len(self.fixture.calls()), 2)
+                self.ownership("handoff", "seed", refused=True)
+                self.assertFalse(active.done())
+            finally:
+                release.touch()
+            self.assertEqual(active.result()["status"], "completed")
+        self.check_owner("seed", "native", "next")
+        self.assertEqual(len(self.fixture.calls()), 2)
+
+    def test_missing_terminal_event_leaves_ownership_uncertain(self):
+        failed = self.request("lost", "work", "--resume", "seed", mode="partial", rc=1)
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(self.check_owner("seed", "uncertain", "seed")["pending_request_id"], "lost")
+        self.ownership("handoff", "seed", refused=True)
+        self.ownership("handoff", "lost", refused=True)
+        self.request("again", "retry", "--resume", "seed", rc=1)
+        self.assertEqual(self.request("lost", rc=1), failed)
+        self.assertEqual(self.check_owner("seed", "uncertain", "seed")["pending_request_id"], "lost")
+        self.assertEqual(len(self.fixture.calls()), 2)
+
+
+class CodexOwnershipTest(OwnershipChecks, unittest.TestCase):
+    provider = "codex"
+    fixture_class = "RunTest"
+    session_key = "thread_id"
+
+    def terminal_argv(self):
+        return [str(self.fixture.provider), "resume", "--no-daemon", "--include-non-interactive",
+                "--sandbox", "read-only", "-C", str(self.fixture.work), self.seed["thread_id"]]
+
+
+class AgyOwnershipTest(OwnershipChecks, unittest.TestCase):
+    provider = "agy"
+    fixture_class = "AgyRunTest"
+    session_key = "conversation_id"
+
+    def terminal_argv(self):
+        return [str(self.fixture.provider), "--mode", "plan", "--sandbox",
+                "--conversation", self.seed["conversation_id"]]
+
+
+if __name__ == "__main__":
+    unittest.main()

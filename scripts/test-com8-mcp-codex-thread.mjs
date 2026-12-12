@@ -122,6 +122,19 @@ try {
   const runInput = tools.find((tool) => tool.name === "codex_run").inputSchema.properties;
   assert.equal(runInput.timeout.maximum, 1800);
   assert.equal(runInput.request_id.pattern, tools.find((tool) => tool.name === "codex_result").inputSchema.properties.request_id.pattern);
+  for (const name of ["native_owner", "native_handoff"]) {
+    const schema = tools.find((tool) => tool.name === name).inputSchema;
+    assert.deepEqual(schema.required.toSorted(), ["provider", "request_id"]);
+    assert.deepEqual(schema.properties.provider.enum.toSorted(), ["agy", "codex"]);
+    assert.equal(schema.properties.request_id.pattern, runInput.request_id.pattern);
+    for (const args of [{ provider: "codex" }, { request_id: task.request_id },
+      { provider: "other", request_id: task.request_id }, { provider: "agy", request_id: "../bad" }]) {
+      const before = listing();
+      const rejected = await invoke(name, args);
+      assert(rejected.error || rejected.result.isError, name + " accepted invalid ownership arguments");
+      assert.equal(listing(), before);
+    }
+  }
   for (const invalid of [{ request_id: "../file" }, { resume: "--flag" }, { dir: "." }, { timeout: 1.5 }, { timeout: 1801 }]) {
     const before = listing();
     const rejected = await invoke("codex_run", { ...task, ...invalid });
@@ -158,9 +171,44 @@ try {
     assert.equal(record.status, "failed");
     assert.equal(record.request_id, args.request_id);
     assert.equal(record.ok, false);
-    assert(!("reply" in record) && !("thread_id" in record));
+    assert(!("reply" in record) && !("thread_id" in record) && !("conversation_id" in record));
+    assert(!("terminal_argv" in record));
     return record;
   };
+  const checkHandoff = async (provider, followup, prior, head, log) => {
+    const before = readFileSync(path.join(temp, log), "utf8");
+    const old = { provider, request_id: prior.request_id };
+    const current = { provider, request_id: head.request_id };
+    const session = provider === "codex" ? "thread_id" : "conversation_id";
+    const check = (record, request, owner, status = "ownership") => {
+      assert.equal(record.ok, true);
+      assert.equal(record.status, status);
+      assert.equal(record.owner, owner);
+      assert.equal(record.request_id, request.request_id);
+      assert.equal(record.head_request_id, head.request_id);
+      assert.equal(record.dir, temp);
+      assert.equal(record[session], head[session]);
+      if (status === "ownership") assert(!("terminal_argv" in record));
+    };
+    check(await getJSON("native_owner", old), old, "native");
+    await refused("native_handoff", old);
+    await refused(provider + "_run", { ...followup, request_id: "stale_resume", resume: old.request_id });
+    check(await getJSON("native_owner", current), current, "native");
+    const transfer = await getJSON("native_handoff", current);
+    check(transfer, current, "terminal", "transferred");
+    assert.equal(transfer.terminal_argv[0], path.join(bin, provider));
+    assert.equal(transfer.terminal_argv.at(-1), head[session]);
+    await refused("native_handoff", current);
+    await refused(provider + "_run", { ...followup, request_id: "after_transfer", resume: current.request_id });
+    check(await getJSON("native_owner", old), old, "terminal");
+    for (const record of [prior, head]) {
+      assert.deepEqual(await getJSON(provider + "_result", { request_id: record.request_id }), record);
+    }
+    assert.deepEqual(await getJSON(provider + "_run", followup), head);
+    assert.equal(readFileSync(path.join(temp, log), "utf8"), before, provider + " relaunched during handoff or recovery");
+    console.log("PASS: MCP " + provider + " transfers the latest request once and preserves saved answers without relaunch");
+  };
+  await checkHandoff("codex", nextTask, first, nextResult, "calls.jsonl");
   const saved = path.join(env.COMM_STATE, "codex-runs", task.request_id + ".json");
   const original = JSON.parse(readFileSync(saved, "utf8"));
   delete original.status;
@@ -197,10 +245,10 @@ try {
   assert.deepEqual(await getJSON("agy_result", { request_id: task.request_id }), agyFirst);
   assert.deepEqual(await getJSON("agy_run", agy), agyFirst);
   for (const change of [{ model: "another-model" }, { effort: "low" }, { message: "edited" }]) {
-    const conflict = await refused("agy_run", { ...agy, ...change });
-    assert(!("conversation_id" in conflict));
+    await refused("agy_run", { ...agy, ...change });
   }
-  const agyNext = await getJSON("agy_run", { ...agy, ...nextTask });
+  const agyFollowup = { ...agy, ...nextTask };
+  const agyNext = await getJSON("agy_run", agyFollowup);
   assert.equal(agyNext.conversation_id, conversationId);
   assert.equal(agyNext.num_turns, 2);
   assert.equal(agyNext.resume, agy.request_id);
@@ -213,6 +261,7 @@ try {
       "--model", agy.model, "--effort", agy.effort,
       ...(i ? ["--conversation", conversationId] : []), "--print="]);
   }
+  await checkHandoff("agy", agyFollowup, agyFirst, agyNext, "agy.jsonl");
   console.log("PASS: MCP agy_run isolates request IDs, preserves stdin, recovers results and resumes the exact conversation");
 } finally {
   child.stdin.end();

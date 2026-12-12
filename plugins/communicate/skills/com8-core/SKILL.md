@@ -68,8 +68,13 @@ that includes scope and evidence needed. No daemon, tmux seat or bus
 registration is required. This path uses `--ignore-user-config` and cannot
 select a model connection. After a disconnect, call `codex_result` with the
 same ID. Report the `reply` only for a completed request. To continue the
-exact thread, pass its completed request ID as `resume` with a new
+exact thread, pass its latest completed request ID as `resume` with a new
 `request_id` and the same directory. See `communicate-codex` for CLI examples.
+
+For Codex and Antigravity use `native_owner` to inspect ownership and
+`native_handoff` to transfer the latest native request before opening a
+terminal. Transfer ends native resume for the session. Read saved results
+after a disconnect and reconcile any uncertain attempt before new work.
 
 ## Complete a durable agent task
 

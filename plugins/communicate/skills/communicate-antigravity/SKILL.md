@@ -41,6 +41,13 @@ with the latest completed request ID in the same directory. Verify the same
 without `resume`. A headless consultation has no automatic inbox or wake.
 Arrange a separate mailbox and verify a correlated reply for ongoing work.
 
+Before opening an interactive client, check `native_owner` with
+`provider=agy` and the completed `request_id`. For the latest native request
+call `native_handoff` once. Verify the transferred conversation and directory
+before using `terminal_argv`. Native resume then ends for that conversation.
+Another client's turn can otherwise go undetected until after submission.
+Reconcile uncertain work, then start a fresh conversation with a summary.
+
 ## Join a bus (`bus.nonlocally.org` or local/self-hosted hub)
 
 1. Call `bus_status` first (passing `hub: "https://bus.nonlocally.org"` when

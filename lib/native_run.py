@@ -37,7 +37,18 @@ class Provider:
     def valid_metadata(self, record):
         return True
 
-    def invoke(self, root, workspace, message, args, parent):
+    def binary(self):
+        raise NotImplementedError
+
+    def checkpoint(self, session):
+        # No provider exposes an atomic expected-turn operation. Bind to
+        # this local scope, and use stronger local evidence when available.
+        return hashlib.sha256(os.fsencode(Path.home().resolve())).hexdigest()
+
+    def terminal(self, binary, record):
+        raise NotImplementedError
+
+    def invoke(self, binary, workspace, message, args, parent):
         raise NotImplementedError
 
 
@@ -95,6 +106,11 @@ def save(path, record):
             f.flush()
             os.fsync(f.fileno())
             os.replace(f.name, path)
+            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         finally:
             Path(f.name).unlink(missing_ok=True)
 
@@ -167,6 +183,79 @@ def result(root, key, provider):
     return record
 
 
+@contextlib.contextmanager
+def session_lock(root, session):
+    head = root / ("thread." + session + ".head")
+    with lock(head.with_suffix(".lock")) as acquired:
+        if not acquired:
+            raise RunError("another run or handoff owns this session")
+        yield head
+
+
+def native_head(record, provider, checkpoint):
+    return {"request_id": record["request_id"], provider.session_key: record[provider.session_key],
+            "owner": "native", "checkpoint": checkpoint,
+            "result_digest": hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()}
+
+
+def current(head, record, provider, *, changing):
+    # Never infer ownership from a legacy result or from the newest file.
+    saved = read_record(head)
+    key = saved.get("request_id") if saved else None
+    if not isinstance(key, str) or not REQUEST_ID.fullmatch(key):
+        raise RunError("missing or invalid session owner")
+    latest = load(head.parent / (key + ".json"), key, provider)
+    if (not latest or latest["status"] != "completed" or latest["dir"] != record["dir"]
+            or latest[provider.session_key] != record[provider.session_key]):
+        raise RunError("session owner does not match a completed result")
+    checkpoint = saved.get("checkpoint")
+    if checkpoint is not None and (not isinstance(checkpoint, str) or not re.fullmatch("[0-9a-f]{64}", checkpoint)):
+        raise RunError("invalid session checkpoint")
+    expected = native_head(latest, provider, checkpoint)
+    owner = saved.get("owner")
+    if owner == "terminal":
+        expected["owner"] = owner
+    elif owner == "uncertain":
+        pending = saved.get("pending_request_id")
+        if not isinstance(pending, str) or not REQUEST_ID.fullmatch(pending) or pending == key:
+            raise RunError("invalid pending request ID")
+        expected.update(owner=owner, pending_request_id=pending)
+    if saved != expected:
+        raise RunError("unverified session owner, recover the saved answer and start a fresh session")
+    if changing:
+        if latest != record:
+            raise RunError("use the latest completed request for this session")
+        if owner != "native":
+            raise RunError("session owner is " + owner + ", use owner and result for recovery")
+        if not checkpoint or provider.checkpoint(record[provider.session_key]) != checkpoint:
+            raise RunError("local session changed or unavailable, start a fresh session")
+    return saved
+
+
+def ownership(root, key, provider, transfer):
+    record = result(root, key, provider)
+    if record["status"] != "completed":
+        raise RunError("ownership requires a completed request")
+    session = record[provider.session_key]
+    with session_lock(root, session) as head:
+        saved = current(head, record, provider, changing=transfer)
+        receipt = dict(request_id=key, ok=True, status="ownership", owner=saved["owner"],
+                       head_request_id=saved["request_id"], dir=record["dir"])
+        receipt[provider.session_key] = session
+        if "pending_request_id" in saved:
+            receipt["pending_request_id"] = saved["pending_request_id"]
+        if transfer:
+            binary = provider.binary()
+            if not binary or not Path(record["dir"]).is_dir():
+                raise RunError("provider or workspace unavailable")
+            # Only the winning transfer receives the launch arguments. A
+            # disconnected caller can inspect ownership, never grant it twice.
+            receipt.update(status="transferred", owner="terminal",
+                           terminal_argv=provider.terminal(binary, record))
+            save(head, dict(saved, owner="terminal"))
+        return receipt
+
+
 def process(command, workspace, message, timeout, title, read):
     env = os.environ.copy()
     for key in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_MESSAGING_SOCKET", "TMUX", "TMUX_PANE"):
@@ -211,20 +300,40 @@ def run(root, args, message, provider):
         record = dict(request_id=args.request_id, fingerprint=fingerprint, dir=workspace,
                       resume=args.resume, status="running", ok=False)
         save(path, record)
-        try:
-            with contextlib.ExitStack() as stack:
-                expected = parent[provider.session_key] if parent else None
-                if expected and not stack.enter_context(lock(root / ("thread." + expected + ".lock"))):
-                    raise RunError("another run is resuming this thread")
-                response = provider.invoke(root, workspace, message, args, parent)
-                record.update(status="completed", ok=True, **response)
-        except subprocess.TimeoutExpired:
-            record.update(status="failed", error=provider.title + " timed out; outcome unknown")
-        except RunError as exc:
-            record.update(status="failed", error=str(exc))
-        except (OSError, ValueError, RecursionError):
-            record.update(status="failed", error="cannot execute " + provider.title + " or read its event stream")
-        save(path, record)
+        with contextlib.ExitStack() as stack:
+            try:
+                binary = provider.binary()
+                if not binary:
+                    raise RunError(provider.key + " is unavailable on PATH")
+                if parent:
+                    head = stack.enter_context(session_lock(root, parent[provider.session_key]))
+                    prior_head = current(head, parent, provider, changing=True)
+                    # A provider may advance even if its response is lost.
+                    # Only a verified successor can remove this reservation.
+                    save(head, dict(prior_head, owner="uncertain", pending_request_id=args.request_id))
+                response = provider.invoke(binary, workspace, message, args, parent)
+                session = response[provider.session_key]
+                if not parent:
+                    head = stack.enter_context(session_lock(root, session))
+                    if read_record(head) is not None:
+                        raise RunError(provider.title + " reused a known session")
+                elif session != parent[provider.session_key]:
+                    raise RunError("provider returned another session")
+                completed = dict(record, status="completed", ok=True, **response)
+                next_head = native_head(completed, provider, provider.checkpoint(session))
+                record = completed
+            except subprocess.TimeoutExpired:
+                record.update(status="failed", error=provider.title + " timed out; outcome unknown")
+            except RunError as exc:
+                record.update(status="failed", error=str(exc))
+            except (OSError, ValueError, RecursionError):
+                record.update(status="failed", error="cannot execute " + provider.title + " or read its event stream")
+            # Publish the answer first, still under the session lock. If the
+            # runner disappears between writes, the answer is recoverable and
+            # the previous reservation continues to block another invocation.
+            save(path, record)
+            if record["status"] == "completed":
+                save(head, next_head)
         return record
 
 
@@ -233,10 +342,10 @@ def main(provider):
     # Python 3.9 can consume an optional positional alongside the action before
     # seeing the options and the literal message after --. Parse the action first.
     actions = parser.add_subparsers(dest="action", required=True)
-    for action in ("run", "result", "_execute"):
+    for action in ("run", "result", "owner", "handoff", "_execute"):
         command = actions.add_parser(action, allow_abbrev=False)
         command.add_argument("--request-id", required=True, type=request_id)
-        if action == "result":
+        if action in ("result", "owner", "handoff"):
             continue
         command.add_argument("--dir", required=True)
         command.add_argument("--resume", type=request_id)
@@ -249,6 +358,8 @@ def main(provider):
     try:
         if args.action == "result":
             record = result(directory(provider), args.request_id, provider)
+        elif args.action in ("owner", "handoff"):
+            record = ownership(directory(provider), args.request_id, provider, args.action == "handoff")
         else:
             if not os.path.isabs(args.dir) or not 1 <= args.timeout <= 1800:
                 parser.error("expected an absolute directory and timeout in 1..1800 seconds")
@@ -284,4 +395,4 @@ def main(provider):
         record = dict(request_id=args.request_id, ok=False, status="failed",
                       error=str(exc) if isinstance(exc, RunError) else "invalid workspace or request state")
     print(json.dumps({k: v for k, v in record.items() if k != "fingerprint"}))
-    return 0 if record["status"] in ("completed", "running") else 1
+    return 0 if record["status"] in ("completed", "running", "ownership", "transferred") else 1

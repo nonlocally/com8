@@ -46,8 +46,15 @@ communicate codex run --request-id review-2 --dir "$PWD" --resume review-1 -- "P
 After a disconnect, use `codex_result` with the original `request_id`. Check
 `status` for `completed` before reporting the `reply`. Replaying the same task
 with its ID returns saved status, including failures. For a follow-up,
-pass the completed request ID as `resume` and a fresh `request_id` in the same
+pass the latest completed request ID as `resume` and a fresh `request_id` in the same
 directory. Continue one turn at a time. A failed resume never starts over.
+
+Before opening the thread in a terminal, check `native_owner` with
+`provider=codex` and the completed `request_id`. With native ownership and
+the latest ID, call `native_handoff` once. Verify the transferred thread
+and directory before using `terminal_argv`. This ends native resume for
+that thread. If uncertain, reconcile the pending task. Use a fresh thread
+and an explicit summary to return to native work.
 
 Registration is separate. To publish this worker when requested, inspect
 `bus_status`, then call `bus_register` with the requested bus, `kind` set to

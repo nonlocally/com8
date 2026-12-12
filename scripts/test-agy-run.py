@@ -234,53 +234,61 @@ class AgyRunTest(unittest.TestCase):
         self.assertNotIn("prompt-marker", saved.read_text())
 
     def test_rejected_streams_are_terminal_and_never_retried(self):
-        modes = ("wrong-cwd", "wrong-step", "wrong-result", "missing-id", "invalid-id",
-                 "wrong-init", "wrong-outer", "duplicate-key", "duplicate-nested-key",
-                 "missing-model", "wrong-model", "missing-permission", "wrong-permission",
-                 "bad-count", "empty", "blank", "null", "failed", "nonzero",
-                 "bad-json", "non-object", "malformed", "partial", "no-init", "duplicate-init",
-                 "duplicate-result", "late-step")
+        modes = ("bad-json", "partial", "nonzero", "third")
         for mode in modes:
-            with self.subTest(mode=mode):
+            with self.subTest(mode=mode), patch.dict(self.env, COMM_STATE=str(self.root / mode)):
                 failure = self.request(mode, "check", mode=mode, rc=1)
                 self.assertNotIn("malformed-provider-output", str(failure))
                 self.assertEqual(self.request(mode, rc=1), failure)
                 self.assertEqual(self.request(mode, "check", rc=1), failure)
         self.assertEqual(len(self.calls()), len(modes))
 
-    def test_contradictory_events_cannot_advance_the_head(self):
+    def test_unverified_resume_blocks_new_requests_from_the_same_parent(self):
         self.request("seed", "start")
-        modes = ("mixed-step", "mixed-init", "mixed-result", "outer-status", "outer-error",
-                 "init-error", "result-error", "result-empty-error", "nan", "infinity", "overflow")
+        modes = ("wrong-cwd", "wrong-step", "wrong-result", "missing-id", "invalid-id",
+                 "wrong-init", "wrong-outer", "duplicate-key", "duplicate-nested-key",
+                 "missing-model", "wrong-model", "missing-permission", "wrong-permission",
+                 "bad-count", "empty", "blank", "null", "failed", "nonzero",
+                 "bad-json", "non-object", "malformed", "partial", "no-init", "duplicate-init",
+                 "duplicate-result", "late-step", "mixed-step", "mixed-init", "mixed-result",
+                 "outer-status", "outer-error", "init-error", "result-error", "result-empty-error",
+                 "nan", "infinity", "overflow", "other", "stale", "third")
         for mode in modes:
-            with self.subTest(mode=mode):
-                failure = self.request(mode, "next", "--resume", "seed", mode=mode, rc=1)
-                self.assertEqual(self.request(mode, rc=1), failure)
-        self.assertEqual(self.request("valid", "next", "--resume", "seed")["num_turns"], 2)
-        self.assertEqual(len(self.calls()), len(modes) + 2)
+            # Copy one successful seed so every bad stream reaches its own provider attempt.
+            state = self.root / mode
+            with self.subTest(mode=mode), patch.dict(self.env, COMM_STATE=str(state)):
+                shutil.copytree(self.records.parent, state)
+                before = len(self.calls())
+                failure = self.request("attempt", "next", "--resume", "seed", mode=mode, rc=1)
+                self.assertEqual(self.request("attempt", rc=1), failure)
+                calls = self.calls()
+                self.assertEqual(len(calls), before + 1)
+                self.check_call(calls[-1], "next", CONVERSATION)
+                self.request("fresh", "retry", "--resume", "seed", rc=1)
+                self.assertEqual(self.calls(), calls)
 
     def test_terminal_response_is_independent_of_tool_success(self):
         self.assertEqual(self.request("denied", "next", mode="tool-denied")["status"], "completed")
 
-    def test_resume_never_restarts_or_picks_a_different_conversation(self):
+    def test_preflight_refusals_leave_the_latest_parent_usable(self):
         self.request("seed", "start")
-        self.request("wrong", "next", "--resume", "seed", mode="other", rc=1)
-        self.request("stale", "next", "--resume", "seed", mode="stale", rc=1)
-        self.request("retry", "next", "--resume", "wrong", rc=1)
         self.request("absent", "next", "--resume", "unknown", rc=1)
         self.request("moved", "next", "--resume", "seed", workspace=self.root, rc=1)
-        calls = self.calls()
-        self.assertEqual(len(calls), 3)
-        for call in calls[1:]:
-            self.check_call(call, "next", CONVERSATION)
+        hidden = self.provider.rename(self.root / "hidden")
+        self.request("missing", "next", "--resume", "seed", rc=1)
+        hidden.rename(self.provider)
+        self.request("retry", "next", "--resume", "missing", rc=1)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.request("valid", "next", "--resume", "seed")["num_turns"], 2)
+        self.assertEqual(len(self.calls()), 2)
+        self.check_call(self.calls()[-1], "next", CONVERSATION)
 
     def test_resume_requires_exactly_one_new_turn_at_the_latest_head(self):
         first = self.request("one", "start")
-        self.request("skip", "skip a turn", "--resume", "one", mode="third", rc=1)
         second = self.request("two", "next", "--resume", "one")
         self.assertEqual(second["num_turns"], 2)
         self.request("fork", "repeat", "--resume", "one", rc=1)
-        self.assertEqual(len(self.calls()), 3)  # No launch from the stale ancestor.
+        self.assertEqual(len(self.calls()), 2)  # No launch from the stale ancestor.
         self.assertEqual(self.request("one", "start"), first)
         self.request("duplicate", "fresh", rc=1)  # A new run reused the same UUID.
         third = self.request("three", "again", "--resume", "two", mode="third")
@@ -289,7 +297,7 @@ class AgyRunTest(unittest.TestCase):
         self.assertEqual(head.stat().st_mode & 0o777, 0o600)
         head.unlink()
         self.request("missing", "again", "--resume", "three", rc=1)
-        self.assertEqual(len(self.calls()), 5)
+        self.assertEqual(len(self.calls()), 4)
         self.assertEqual(self.request("three"), third)
 
     def test_incomplete_pipe_does_not_launch_or_reserve_an_id(self):
@@ -410,11 +418,15 @@ class AgyRunTest(unittest.TestCase):
         self.assertEqual(len(self.calls()), 2)
 
     def test_timeout_is_terminal(self):
-        failed = self.request("slow", "wait", "--timeout", "1", mode="slow", rc=1)
+        first = self.request("seed", "start")
+        failed = self.request("slow", "wait", "--resume", "seed", "--timeout", "1", mode="slow", rc=1)
         self.assertIn("timed out", failed["error"])
         self.assertEqual(self.request("slow", rc=1), failed)
-        self.assertEqual(self.request("slow", "wait", rc=1), failed)
-        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.request("slow", "wait", "--resume", "seed", rc=1), failed)
+        self.assertEqual(self.request("seed"), first)
+        self.request("fresh", "retry", "--resume", "seed", rc=1)
+        self.assertEqual(len(self.calls()), 2)
+        self.check_call(self.calls()[-1], "wait", CONVERSATION)
 
 
 if __name__ == "__main__":
