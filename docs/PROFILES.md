@@ -58,6 +58,31 @@ not install a different backend. Snapshot scheduling needs the platform's user
 service manager. `com8 profile status` reports executable discovery, not proof
 of authentication, service access, or a compatible installed version.
 
+## Keep a chat running while leaving its pane
+
+In the optional terminal profile, press **Ctrl+b**, release both keys,
+then press lowercase **b**. In a split window this moves the active pane
+to its own window and leaves you in the remaining split. If the pane
+already occupies a window, tmux switches to the previous window. If that
+was your only window, it opens a fresh shell alongside it in the same
+working directory. Use **Ctrl+b w** to find the running chat.
+
+This keeps the existing terminal process. It sends no request to an agent.
+It cannot restart a stopped model or keep work alive across a machine
+shutdown. An idle client still needs a [working delivery route](IDLE-CONTINUITY.md).
+
+* With older profiles, use **Ctrl+b** then type `:break-pane -d` and press
+  Enter to move one split away. A single pane can stay in its window while
+  you switch to another.
+* **Ctrl+b d** detaches the entire client. When using the linked session
+  helper, the temporary view goes away and the base session holds the windows.
+* **Ctrl+b x** and **Ctrl+b -** kill a pane immediately in this profile.
+  They can interrupt an active turn. A saved conversation can sometimes
+  be resumed later, but closing the pane gives no guarantee of completion.
+
+Run `tmux list-keys -T prefix` to check the bindings in the current server.
+Profile installation alone does not change a running tmux server.
+
 ## What is retained
 
 - Ghostty appearance and input preferences, with macOS settings selected only
