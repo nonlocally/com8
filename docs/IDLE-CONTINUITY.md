@@ -81,6 +81,18 @@ parent and integer version.
   when the start was logged relative to that bound. It includes dispatch
   and logging time. It cannot isolate model latency.
 
+  | Observation | `start_time_verified` | `timeout_stage` | `new_turn` |
+  | --- | --- | --- | --- |
+  | No complete, clock-verified start by 30 seconds | `false` | `start` | `false` |
+  | Start timestamp verified, transcript still incomplete at 90 seconds | `true` | `completion` | `false` |
+  | Complete transcript and matching tool receipt | `true` | absent | `true` |
+
+  A verified start preserves the measured offset even on timeout. It
+  establishes timing alone. Only a qualified transcript sets `turn_trigger`
+  and `user_role_frames`. Invalid evidence fails without a timeout stage.
+  Both timeouts fail the trial. Check `ok` for the overall result, since
+  mailbox verification follows transcript qualification.
+
 * **Headless control.** After queue acceptance the controller explicitly
   resumes the thread with the reply instructions. This checks the worker's
   reply and memory with that intervention.

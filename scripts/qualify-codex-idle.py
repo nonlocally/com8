@@ -366,9 +366,15 @@ class IdleSeat:
         require(self.identity() == self.binding, "seat changed")
 
     def observe(self, sent, sender, hub, expected, completed_reply):
+        # A caller can reuse the report. Never carry an earlier trial's
+        # attribution, timing or timeout into this observation.
+        for key in ("new_turn", "start_time_verified", "start_record_ms_after_send_bound",
+                    "timeout_stage", "user_role_frames", "turn_trigger"):
+            self.report.pop(key, None)
         require(self.prefix_bytes and self.prefix and self.send_bound_ns is not None,
                 "missing pre-send baseline or clock bound")
         self.report["queue"] = "accepted"
+        self.report["start_time_verified"] = False
         begin = time.monotonic()
         deadline = begin + 30
         after_ns = None
@@ -393,6 +399,9 @@ class IdleSeat:
                 require(delta[0]["type"] == "event_msg" and delta[0]["payload"]["type"] == "task_started",
                         "unexpected records before turn start")
                 after_ns = check_start_time(delta[0], self.send_bound_ns, observed_ns)
+                # The timestamp alone proves neither the trigger nor a reply.
+                self.report["start_time_verified"] = True
+                self.report["start_record_ms_after_send_bound"] = round(after_ns / 10**6, 3)
                 deadline = begin + 90
             if complete == len(tail) and any(e["type"] == "task_complete" for e in events(delta)):
                 if "started_at" in delta[-1]["payload"]:
@@ -402,13 +411,15 @@ class IdleSeat:
                 receipt = idle_receipt(delta, self.thread, sent, sender, hub, expected,
                                        completed_reply, self.prior_turn, self.prefix[-1])
                 self.report["new_turn"] = True
-                self.report["start_record_ms_after_send_bound"] = round(after_ns / 10**6, 3)
                 self.report["user_role_frames"] = ["queued bus message"]
                 self.report["turn_trigger"] = "queue"
                 return receipt
             time.sleep(.3)
         self.report["new_turn"] = False
-        raise Failure("follow-up incomplete" if after_ns is not None else "queued, no turn observed within 30 seconds")
+        self.report["timeout_stage"] = "start" if after_ns is None else "completion"
+        if after_ns is None:
+            raise Failure("queued, no clock-verified start within 30 seconds")
+        raise Failure("start time verified, follow-up incomplete at 90 seconds")
 
     def close(self):
         try:
