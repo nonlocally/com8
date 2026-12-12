@@ -27,6 +27,9 @@ class Provider:
     """Each client owns its arguments, session identifier and stream validation."""
 
     metadata = frozenset()
+    # Optional caller selections, separate from provider-reported answer fields.
+    # Map argument names to validators for their persisted string values.
+    request_options = {}
 
     def configure(self, parser):
         pass
@@ -141,10 +144,17 @@ def load(path, key, provider):
     # A partial record must not become a result, a resume target or a retry.
     fields = {"running": set(), "failed": {"error"},
               "completed": {provider.session_key, "reply"} | provider.metadata}
+    requested = set()
+    for option, validate in provider.request_options.items():
+        name = "requested_" + option
+        if name in record:
+            if not isinstance(record[name], str) or not validate(record[name]):
+                raise RunError("invalid saved request option")
+            requested.add(name)
     status = record.get("status")
     resume = record.get("resume")
     if (not isinstance(status, str) or status not in fields
-            or record.keys() != REQUEST_FIELDS | fields[status]
+            or record.keys() != REQUEST_FIELDS | fields[status] | requested
             or record["ok"] is not (status == "completed")
             or not isinstance(record["fingerprint"], str)
             or not re.fullmatch(r"[0-9a-f]{64}", record["fingerprint"])
@@ -327,10 +337,14 @@ def run(root, args, message, provider):
     # With no options this keeps the exact original Codex fingerprint.
     identity = [workspace, args.resume, *provider.options(args)]
     fingerprint = hashlib.sha256(json.dumps(identity).encode() + message).hexdigest()
+    requested = {"requested_" + name: getattr(args, name) for name in provider.request_options
+                 if getattr(args, name) is not None}
     with lock(path.with_suffix(".lock")) as acquired:
         prior = load(path, args.request_id, provider)
         if prior:
-            if prior.get("fingerprint") != fingerprint:
+            if (prior.get("fingerprint") != fingerprint
+                    or any(prior.get("requested_" + name) != getattr(args, name)
+                           for name in provider.request_options)):
                 raise RunError("request ID already belongs to a different task")
             return interrupted(path, prior) if acquired else prior
         if not acquired:
@@ -341,7 +355,7 @@ def run(root, args, message, provider):
             if parent["status"] != "completed" or parent.get("dir") != workspace:
                 raise RunError("resume requires a completed request in the same directory")
         record = dict(request_id=args.request_id, fingerprint=fingerprint, dir=workspace,
-                      resume=args.resume, status="running", ok=False)
+                      resume=args.resume, status="running", ok=False, **requested)
         with contextlib.ExitStack() as stack:
             try:
                 binary = provider.binary()

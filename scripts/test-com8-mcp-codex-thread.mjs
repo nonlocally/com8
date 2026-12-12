@@ -19,6 +19,7 @@ mkdirSync(bin);
 mkdirSync(path.join(temp, "canary"));
 writeFileSync(path.join(temp, "canary", "keep"), "");
 const threadId = "11111111-1111-4111-8111-111111111111";
+const selectedThread = "22222222-2222-4222-8222-222222222222";
 writeFileSync(path.join(bin, "codex"), `#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -32,8 +33,9 @@ with open(os.path.join(os.environ["HOME"], "calls.jsonl"), "a") as stream:
     print(json.dumps({"argv": sys.argv[1:], "message": sys.stdin.read(), "cwd": os.getcwd()}), file=stream)
 sessions = Path.home() / ".codex" / "sessions"
 sessions.mkdir(parents=True, exist_ok=True)
-(sessions / "rollout-${threadId}.jsonl").touch()
-print('{"type":"thread.started","thread_id":"${threadId}"}')
+thread = "${selectedThread}" if Path.cwd().name == "selected" else "${threadId}"
+(sessions / ("rollout-" + thread + ".jsonl")).touch()
+print(json.dumps({"type":"thread.started", "thread_id":thread}))
 if (Path.home() / "wrong-turn").exists():
     print('{"type":"turn.started","turn_id":"one"}')
     print('{"type":"item.completed","turn_id":"two","item":{"type":"agent_message","text":"wrong answer"}}')
@@ -125,7 +127,11 @@ try {
     assert(!result.isError, result.content[0].text);
     return JSON.parse(result.content[0].text);
   };
-  const runInput = tools.find((tool) => tool.name === "codex_run").inputSchema.properties;
+  const runSchema = tools.find((tool) => tool.name === "codex_run").inputSchema;
+  const runInput = runSchema.properties;
+  assert.deepEqual(runSchema.required.toSorted(), ["dir", "message", "request_id"]);
+  assert.equal(runInput.model.pattern, "^[A-Za-z0-9][A-Za-z0-9._:/-]*$");
+  assert.deepEqual(runInput.effort.enum, ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
   assert.equal(runInput.timeout.maximum, 1800);
   assert.equal(runInput.request_id.pattern, tools.find((tool) => tool.name === "codex_result").inputSchema.properties.request_id.pattern);
   for (const name of ["native_owner", "native_handoff"]) {
@@ -141,7 +147,9 @@ try {
       assert.equal(listing(), before);
     }
   }
-  for (const invalid of [{ request_id: "../file" }, { resume: "--flag" }, { dir: "." }, { timeout: 1.5 }, { timeout: 1801 }]) {
+  for (const invalid of [{ request_id: "../file" }, { resume: "--flag" }, { dir: "." }, { timeout: 1.5 }, { timeout: 1801 },
+    { model: "--flag" }, { model: "a b" }, { model: "a\n" }, { model: "a=b" }, { model: "" }, { model: null },
+    { effort: "HIGH" }, { effort: "high\n" }, { effort: "" }, { effort: 1 }]) {
     const before = listing();
     const rejected = await invoke("codex_run", { ...task, ...invalid });
     assert(rejected.error || rejected.result.isError, JSON.stringify(invalid));
@@ -193,12 +201,16 @@ try {
   const nextResult = await getJSON("codex_run", nextTask);
   assert.equal(nextResult.request_id, nextTask.request_id);
   assert.equal(nextResult.thread_id, threadId);
-  const calls = readFileSync(path.join(temp, "calls.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  const codexCalls = () => readFileSync(path.join(temp, "calls.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  const calls = codexCalls();
   assert.equal(calls.length, 3, "one legacy ask, one run and one follow-up");
   assert.equal(calls[1].message, task.message);
   assert(!calls[1].argv.includes(task.message));
   assert.equal(calls[1].cwd, project);
-  assert(calls[2].argv.includes("resume") && calls[2].argv.includes(threadId));
+  const base = ["exec", "--ignore-user-config", "--sandbox", "read-only", "--json", "--skip-git-repo-check"];
+  assert.deepEqual(calls[1].argv, [...base, "-"]);
+  assert.deepEqual(calls[2].argv, [...base, "resume", threadId, "-"]);
+  for (const record of [first, nextResult]) assert(!("requested_model" in record || "requested_effort" in record));
   const checkHandoff = async (provider, followup, prior, head, log) => {
     const before = readFileSync(path.join(temp, log), "utf8");
     const old = { provider, request_id: prior.request_id };
@@ -234,6 +246,37 @@ try {
     console.log("PASS: MCP " + provider + " transfers the latest request once and preserves saved answers without relaunch");
   };
   await checkHandoff("codex", nextTask, first, nextResult, "calls.jsonl");
+
+  const dir = path.join(temp, "selected");
+  mkdirSync(dir);
+  const selected = { ...task, dir, request_id: "selected", model: "org/test_1.0:large", effort: "xhigh" };
+  const resumed = { ...selected, request_id: "selected_2", resume: selected.request_id, model: "test-2", effort: "high" };
+  const turns = [
+    [selected, ["--model", selected.model, "-c", 'model_reasoning_effort="xhigh"']],
+    [resumed, ["--model", resumed.model, "-c", 'model_reasoning_effort="high"']],
+    [{ ...task, dir, request_id: "model_only", resume: resumed.request_id, model: "test-3" }, ["--model", "test-3"]],
+    [{ ...task, dir, request_id: "effort_only", resume: "model_only", effort: "minimal" }, ["-c", 'model_reasoning_effort="minimal"']],
+  ];
+  for (const [i, [request, args]] of turns.entries()) {
+    const record = await getJSON("codex_run", request);
+    assert.equal(record.thread_id, selectedThread);
+    assert.equal(record.requested_model, request.model);
+    assert.equal(record.requested_effort, request.effort);
+    assert(!("model" in record || "effort" in record));
+    assert.deepEqual(await getJSON("codex_result", { request_id: request.request_id }), record);
+    assert.deepEqual(await getJSON("codex_run", request), record);
+    assert.deepEqual(codexCalls()[calls.length + i], { cwd: dir, message: request.message,
+      argv: [...base, ...args, ...(request.resume ? ["resume", selectedThread] : []), "-"] });
+  }
+  for (const change of [{ model: "new" }, { effort: "low" }, { model: undefined }, { effort: undefined }]) {
+    await refused("codex_run", { ...resumed, ...change });
+  }
+  await refused("codex_run", { ...resumed, request_id: "stale_selection" });
+  await refused("codex_run", { ...task, model: selected.model });
+  const count = calls.length + turns.length;
+  assert.equal(codexCalls().length, count, "no relaunch for replays, conflicting choices or stale parents");
+  console.log("PASS: MCP codex_run sends optional model and effort on fresh and resumed turns and preserves them on replay");
+
   const saved = path.join(env.COMM_STATE, "codex-runs", task.request_id + ".json");
   const original = JSON.parse(readFileSync(saved, "utf8"));
   delete original.status;
@@ -244,7 +287,7 @@ try {
   writeFileSync(path.join(temp, "wrong-turn"), "");
   const mismatch = await refused("codex_run", { ...task, request_id: "mixed_turn" });
   assert.deepEqual(await refused("codex_result", { request_id: "mixed_turn" }), mismatch);
-  assert.equal(readFileSync(path.join(temp, "calls.jsonl"), "utf8").trim().split("\n").length, 4,
+  assert.equal(codexCalls().length, count + 1,
     "only the new mismatched turn invoked the provider");
   console.log("PASS: MCP refuses malformed saved state and conflicting turn IDs without returning an answer");
   console.log("PASS: MCP codex_run preserves stdin, rejects ID conflicts, recovers replies and resumes the exact thread");

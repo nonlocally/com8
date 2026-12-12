@@ -13,7 +13,7 @@
 #
 #   communicate codex  queue <device> <session-name|uuid> <message>  # enqueue for existing session
 #   communicate codex  ask   <device> [--dir D] [--thread N] [--new] [--auto] <message>
-#   communicate codex  run --request-id ID --dir ABS [--resume PRIOR_ID] [--timeout SEC] -- MESSAGE
+#   communicate codex  run --request-id ID --dir ABS [--resume PRIOR_ID] [--model MODEL] [--effort LEVEL] [--timeout SEC] -- MESSAGE
 #   communicate codex  result --request-id ID     recover a local read-only run
 #   communicate agy    run --request-id ID --dir ABS [--resume PRIOR_ID] [--model ID] --stdin
 #   communicate agy    result --request-id ID    recover a local Antigravity turn
