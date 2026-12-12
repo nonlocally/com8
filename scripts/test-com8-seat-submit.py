@@ -105,6 +105,7 @@ class Submit(unittest.TestCase):
         old = {"ok": False, "sent": True, "confirmed": False, "err": "staged but not submitted"}
         for reply, code in ((old, 2), (com8_seat.submission_unknown(), 2),
                             ({"ok": True, "sent": True, "confirmed": False}, 2),
+                            ({"ok": True, "sent": True, "err": {}}, 2),
                             ({"ok": True, "sent": False}, 2), ({"ok": True}, 2),
                             ({"ok": True, "sent": True, "submission": "unknown"}, 2),
                             ({"ok": False, "err": "no such seat"}, 1), ({"ok": True, "sent": True}, 0)):
@@ -165,6 +166,8 @@ class Submit(unittest.TestCase):
             self.unknown(send(lambda mid: ack))
         for item in (None, {}, {"ok": 1}, dict(success, confirmed=False), dict(success, err="oops")):
             self.unknown(send(lambda mid: {"ok": True, "ack": mid, "result": item}))
+        for extra in ({"sent": False}, {"confirmed": False}, {"submission": "unknown"}, {"err": {}}):
+            self.unknown(send(lambda mid: {"ok": True, "ack": mid, "result": success, **extra}))
         self.assertEqual(send(lambda mid: {"ok": True, "ack": mid, "result": success}), success)
         self.assertEqual(send(lambda mid: refused), refused)
 

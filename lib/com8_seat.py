@@ -108,7 +108,7 @@ def submission_result(result):
     staged = result.get("sent") is True
     if "submission" not in result:
         if (result.get("ok") is True and staged and result.get("confirmed", True) is True
-                and not result.get("err")):
+                and "err" not in result):
             return result
         err = result.get("err")
         if (result.get("ok") is False and result.get("sent", False) is False

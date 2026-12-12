@@ -1792,7 +1792,8 @@ class Com8:
                     return com8_seat.submission_unknown()
                 if ack.get("ok") is False and "ack" not in ack and "result" not in ack:
                     return com8_seat.submission_result(ack)  # e.g. link refused seat control
-                if ack.get("ok") is not True or ack.get("ack") != env["msg_id"] or ack.get("err"):
+                if (ack.get("ok") is not True or ack.get("ack") != env["msg_id"]
+                        or any(key in ack for key in ("err", "sent", "confirmed", "submission"))):
                     return com8_seat.submission_unknown()
                 return com8_seat.submission_result(ack.get("result"))
             if not ack.get("ok"):
