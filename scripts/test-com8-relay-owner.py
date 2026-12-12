@@ -14,6 +14,10 @@ import com8
 import com8_seat
 
 
+OBSERVED = {"ok": True, "sent": True, "enter_acknowledged": True,
+            "screen_changed": True, "delivery_verified": False}
+
+
 class RelayOwner(unittest.TestCase):
     def setUp(self):
         app = self.app = com8.Com8.__new__(com8.Com8)
@@ -29,7 +33,7 @@ class RelayOwner(unittest.TestCase):
         drv.pane_identity.side_effect = lambda seat: copy.deepcopy(self.pane)
         drv.is_agent_seat.return_value = True
         drv.state.return_value = "idle"
-        drv.send.return_value = {"ok": True}
+        drv.send.return_value = OBSERVED
         self.assertTrue(app._do_seat_bind("%7", "reader", relay=True)["ok"])
         self.ent = app.identities["reader"]
         self.assertEqual(self.ent["relay_pane"], self.pane)
@@ -101,7 +105,7 @@ class RelayOwner(unittest.TestCase):
         self.app._count_delivered.assert_not_called()
 
     def test_failure_before_staging_can_be_retried(self):
-        self.drv.send.side_effect = [{"ok": False}, {"ok": True}, {"ok": True}]
+        self.drv.send.side_effect = [{"ok": False}, OBSERVED, OBSERVED]
         self.drain()
         self.assertTrue(self.ent["seat_relay"])
         self.app._count_delivered.assert_not_called()
@@ -114,7 +118,7 @@ class RelayOwner(unittest.TestCase):
         started, release = threading.Event(), threading.Event()
         self.drv.pane_identity.side_effect = lambda seat: dict(self.pane, seat=seat)
 
-        def pending(seat, text):
+        def pending(seat, text, *, relay_guard):
             started.set()
             release.wait(5)
             return com8_seat.submission_unknown(entered=True)
@@ -147,7 +151,7 @@ class RelayOwner(unittest.TestCase):
         self.drv.pane_identity.side_effect = lambda seat: dict(self.pane, seat=seat)
         results = []
 
-        def rebind(seat, text):
+        def rebind(seat, text, *, relay_guard):
             results.append(self.app._do_seat_bind("%8", "reader", relay=False))
             results.append(self.app._do_seat_bind("%8", "reader", relay=True))
             return com8_seat.submission_unknown()
@@ -210,6 +214,19 @@ class RelayOwner(unittest.TestCase):
         self.assertFalse(self.ent["seat_relay"])
         self.assertIsNone(self.app._pull_route_refusal("reader"))
 
+    def test_legacy_key_receipt_cannot_advance_the_cursor(self):
+        for receipt in ({"ok": True, "sent": True}, dict(OBSERVED, screen_changed=False),
+                        dict(OBSERVED, screen_changed=1), dict(OBSERVED, delivery_verified=True)):
+            with self.subTest(receipt=receipt):
+                self.assertTrue(self.app._do_seat_bind("%7", "reader", relay=True)["ok"])
+                self.drv.send.reset_mock()
+                self.drv.send.return_value = receipt
+                self.drain()
+                self.drain()
+                self.drv.send.assert_called_once()
+                self.app._count_delivered.assert_not_called()
+                self.assertFalse(self.ent["seat_relay"])
+
     def test_unsaved_pause_blocks_another_tick_in_this_daemon(self):
         self.drv.send.return_value = com8_seat.submission_unknown(entered=True)
         self.app._persist_identities.side_effect = OSError("no space")
@@ -220,7 +237,7 @@ class RelayOwner(unittest.TestCase):
         self.assertFalse(self.ent["seat_relay"])
         self.assertTrue(any("before daemon restart" in str(line) for line in self.app.log.call_args_list))
 
-    def replay_viewport(self, text, before, after, command="codex"):
+    def replay_viewport(self, text, before, after, command="codex", staged=None):
         """Use the real preflight, capture slicing, input driver and relay wrapper."""
         app = self.app
         drv = app._seat = com8_seat.SeatDriver()
@@ -233,21 +250,101 @@ class RelayOwner(unittest.TestCase):
         app._count_delivered.reset_mock()
         self.rows = [json.dumps({"from_name": "writer", "text": text})]
         keys = []
+        self.elapsed = 0
+        scans = 0
+
+        def advance(delay):
+            self.elapsed = round(self.elapsed + delay, 3)
 
         def tmux(*args, **kwargs):
+            nonlocal scans
             if args[0] == "capture-pane":
-                frame = after(keys[0][-1]) if keys else before
+                if len(keys) == 1 and staged is not None:
+                    frame = staged(keys[0][-1], fields)
+                elif len(keys) == 2:
+                    frame = after(keys[0][-1])
+                else:
+                    scans += 1
+                    frame = before(scans, fields) if callable(before) else before
                 return Mock(returncode=0, stdout="\n".join(frame[-22:]) + "\n")
             keys.append(args[3:])
             return Mock(returncode=0)
 
         drv._tmux = tmux
-        with patch.object(com8_seat.time, "sleep"), patch.object(com8_seat.subprocess, "run",
-                                                               side_effect=AssertionError("no live tmux")):
+        with patch.object(com8_seat.time, "sleep", advance), \
+                patch.object(com8_seat.subprocess, "run", side_effect=AssertionError("no live tmux")):
             self.drain()
             if not app._count_delivered.called:
                 self.drain()
         return keys
+
+    def test_no_keys_if_preflight_goes_stale_during_pane_measurement(self):
+        blank = ["›", "  ? for shortcuts"]
+        for changed in ([], ["› a new draft"], ["Requesting permission for:", "❯ 1. Allow once"],
+                        "shell", "unbound"):
+            def mutate(scan, fields):
+                if scan == 1:
+                    return blank
+                if changed == "shell":
+                    fields["#{pane_current_command}"] = "bash"
+                    return blank
+                if changed == "unbound":
+                    self.ent.update(seat_relay=False, relay_pane=None)
+                    return blank
+                return changed
+            with self.subTest(changed=changed):
+                self.assertEqual(self.replay_viewport("new", mutate, lambda _: blank), [])
+                self.app._count_delivered.assert_not_called()
+                self.assertEqual(self.ent["seat_relay"], changed != "unbound")
+
+    def test_relay_withholds_enter_if_the_target_changes_after_staging(self):
+        blank = ["›", "  ? for shortcuts"]
+        for changed in ("shell", "copy", "unbind", "menu", "other", "suffix", "lost", "join", "split"):
+            def stage(message, fields):
+                if changed == "shell":
+                    fields["#{pane_current_command}"] = "bash"
+                if changed == "copy":
+                    fields["#{pane_in_mode}"] = "1"
+                if changed == "unbind":
+                    self.ent.update(seat_relay=False, relay_pane=None)
+                if changed == "menu":
+                    return ["Requesting permission for:", "❯ 1. Allow once"]
+                if changed == "other":
+                    return ["› different draft", blank[1]]
+                if changed == "suffix":
+                    return ["› " + message, " and some other text", blank[1]]
+                if changed in ("join", "split"):
+                    value = "mailfrom" if changed == "join" else "ma il from"
+                    return ["› " + message.replace("mail from", value), blank[1]]
+                return [] if changed == "lost" else blank
+            with self.subTest(changed=changed):
+                keys = self.replay_viewport("new", blank, lambda _: ["output", *blank], staged=stage)
+                self.assertEqual(len(keys), 1)
+                self.assertEqual(keys[0][:2], ("-l", "--"))
+                self.app._count_delivered.assert_not_called()
+                self.assertFalse(self.ent["seat_relay"])
+        keys = self.replay_viewport("new", blank, lambda _: ["output", *blank],
+                                    staged=lambda msg, _: ["› " + msg[:27], msg[27:], blank[1]])
+        self.assertEqual(len(keys), 2)
+        self.app._count_delivered.assert_called_once_with("reader", 1, 2)
+
+    def test_unchanged_prompt_cannot_advance_relay_cursor(self):
+        blank = ["› ", "  ? for shortcuts"]
+        changed = ["Tool started", *blank]
+        for response in (lambda _: blank,
+                         lambda msg: blank if self.elapsed < 2.4 else ["› " + msg, *blank[1:]],
+                         lambda _: changed if self.elapsed < 1 else blank):
+            keys = self.replay_viewport("new", blank, response)
+            self.assertEqual(len(keys), 2)
+            self.assertEqual(keys[-1], ("Enter",))
+            self.assertEqual(self.elapsed, 6.3)
+            self.app._count_delivered.assert_not_called()
+            self.assertFalse(self.ent["seat_relay"])
+        keys = self.replay_viewport("new", blank, lambda _: blank if self.elapsed < 2.4 else changed)
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(self.elapsed, 4.3)
+        self.app._count_delivered.assert_called_once_with("reader", 1, 2)
+        self.assertTrue(self.ent["seat_relay"])
 
     def test_idle_with_existing_input_or_permission_menu_gets_no_keys(self):
         blank = ["›", "  ? for shortcuts"]
@@ -277,7 +374,7 @@ class RelayOwner(unittest.TestCase):
                 self.assertEqual(keys, [("-l", "--", wrapper), ("Enter",)])
                 self.app._count_delivered.assert_not_called()
                 self.assertFalse(self.ent["seat_relay"])
-            keys = self.replay_viewport(text, blank, lambda _: blank)
+            keys = self.replay_viewport(text, blank, lambda _: ["Task output", *blank])
             self.assertEqual(keys, [("-l", "--", wrapper), ("Enter",)])
             self.app._count_delivered.assert_called_once_with("reader", 1, 2)
             self.assertTrue(self.ent["seat_relay"])
@@ -339,14 +436,14 @@ class RelayOwner(unittest.TestCase):
     def test_each_message_requires_a_fresh_pane_and_idle_agent(self):
         for change in ("pane", "approval", "shell"):
             with self.subTest(change=change):
-                def changed_after_submit(seat, text):
+                def changed_after_submit(seat, text, *, relay_guard):
                     if change == "pane":
                         self.pane["pane_pid"] += 1
                     elif change == "approval":
                         self.drv.state.return_value = "approval"
                     else:
                         self.drv.is_agent_seat.return_value = False
-                    return {"ok": True}
+                    return OBSERVED
 
                 self.drv.send.side_effect = changed_after_submit
                 self.drain()

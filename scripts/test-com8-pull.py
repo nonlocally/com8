@@ -90,10 +90,12 @@ class Keyboard:
         return True
     def state(self, seat):
         return "idle"
-    def send(self, seat, text):
+    def send(self, seat, text, *, relay_guard):
+        assert relay_guard()
         with open(typed, "a") as f:
             f.write(json.dumps(text) + "\\n")
-        return {"ok": True}
+        return {"ok": True, "sent": True, "enter_acknowledged": True,
+                "screen_changed": True, "delivery_verified": False}
 com8.Com8._seat_drv = lambda self: Keyboard()
 """
 # For a daemon started by start_changed_daemon after RELAY_TO: the keyboard waits before it types until the file named
@@ -103,12 +105,12 @@ HELD_KEYBOARD = """
 import os
 waiting, gate = %r, %r
 typing = Keyboard.send
-def held(self, seat, text):
+def held(self, seat, text, *, relay_guard):
     with open(waiting, "w") as f:
         f.write("waiting")
     while not os.path.exists(gate):
         time.sleep(0.05)
-    return typing(self, seat, text)
+    return typing(self, seat, text, relay_guard=relay_guard)
 Keyboard.send = held
 """
 # For a daemon started by start_changed_daemon: a message for "newcomer" is stored the moment that name is listed as

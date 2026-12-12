@@ -437,17 +437,25 @@ but cannot prevent that daemon from pressing Enter again.
 
 | Exit | What to do |
 | --- | --- |
-| 0, `sent` | Check the actual task result. With the updated daemon, tmux acknowledged one Enter and two consecutive observations looked clear. Older daemons can return a bare `sent` after a single observation. |
+| 0, `sent` | Check the actual task result. With the updated daemon, tmux acknowledged one Enter and two consecutive clear samples each differed from the pre-send screen. Older daemons can report `sent` without observing a change. |
 | 1 | Check the reported error, such as a missing seat or a refused link. |
 | 2, `Submission unknown` | The task may already be running. Inspect `com8 seat read %ID` and independent task output. Never automatically repeat the text or Enter. |
 
-The updated daemon samples the full visible pane after Enter. It looks for
+The daemon takes a baseline of the full visible pane before staging. If
+the baseline is unreadable or blank it refuses to type. After Enter it looks for
 an empty prompt and checks for a wrapped draft, paste marker or permission
 menu. It counts shell prompts and command echoes only when it observed a
 known shell before staging. It schedules up to 6.3 seconds of waits including
 staging. A startup banner alone or a single clear frame at the deadline leaves
 submission uncertain. A custom prompt may go unrecognized. An echoed prompt
 can also look like a draft even while a tool runs.
+
+An identical prompt can mean the client has yet to process the input or
+that it finished without leaving any visible output. Either way, an unchanged
+screen gives `Submission unknown`. Returning to the original screen resets the
+count of consecutive clear samples. Whitespace changes alone do not count.
+The receipt field `screen_changed: true` records a visible difference only.
+Unrelated output can change the screen too.
 
 The daemon can report `enter_acknowledged: true` with `delivery_verified: false`
 even on exit 2. This records tmux accepting the key. Only independent task
@@ -461,6 +469,12 @@ COM8 has no verified Antigravity composer boundary. The MCP tool
 Before typing mail, the relay checks for an idle supported client with a
 visibly empty prompt. A draft, menu or unrecognized prompt holds the mail
 without typing. The relay can try again once the prompt is clear.
+
+Before pressing Enter the relay checks the binding, foreground command and
+visible input again. It withholds Enter if it sees a new menu or an unexpected
+draft. These checks and the keystrokes are separate terminal operations.
+The relay advances the cursor for a keyboard send only with a receipt showing
+two clear samples that differ from the baseline.
 
 The daemon refuses `seat bind %ID NAME --relay` if the opt-in overlaps a
 keyboard send for that name, even when the requested pane is different.

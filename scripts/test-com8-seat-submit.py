@@ -19,11 +19,14 @@ TASK = "Inspect the example and report one test only."
 DRAFT = ["> " + TASK, "─" * 30]
 CLEAR = ["Submitted a tool call", "─" * 30, ">", "─" * 30]
 PASTE = ["> [Pasted Content #1]"]
-OBSERVED = {"ok": True, "sent": True, "enter_acknowledged": True, "delivery_verified": False}
+PROMPT = ["› ", "  ? for shortcuts"]
+ENTER = {"ok": True, "sent": True, "enter_acknowledged": True, "delivery_verified": False}
+OBSERVED = dict(ENTER, screen_changed=True)
 
 
 class Submit(unittest.TestCase):
-    def send(self, frames, *, enter=0, staging=None, message=TASK, literal=TASK, command_name="agy"):
+    def send(self, frames, *, enter=0, staging=None, message=TASK, literal=TASK, command_name="agy",
+             before=PROMPT):
         driver = com8_seat.SeatDriver()
         driver._pane_exists = Mock(return_value=True)
         fields = {"#{pane_in_mode}": "0", "#{pane_current_command}": command_name}
@@ -39,6 +42,8 @@ class Submit(unittest.TestCase):
             if args[0] == "capture-pane":
                 # Exercise the actual viewport selection in SeatDriver._capture.
                 self.assertEqual(args, ("capture-pane", "-p", "-t", "%7"))
+                if not keys:
+                    return SimpleNamespace(returncode=0, stdout="\n".join(before) + "\n")
                 self.captures += 1
                 frame = frames(self.elapsed) if replay is None else next(replay)
                 if isinstance(frame, Exception):
@@ -86,6 +91,34 @@ class Submit(unittest.TestCase):
     def test_only_observe_after_enter_even_if_approval_appears(self):
         menu = ["Do you want to proceed?", "❯ 1. Yes", "  2. No"]
         self.unknown(self.send([DRAFT] + [menu] * 4))
+
+    def test_stale_prompt_cannot_supply_either_clear_sample(self):
+        text = "Find a common phase threshold and include three controls."
+        held = ["› " + text[:28], text[28:], "  ? for shortcuts"]
+        for render in (0.95, 2.4, 5.4, 7.0):
+            self.unknown(self.send(lambda t: PROMPT if t < render else held, message=text, literal=text))
+            self.assertEqual(self.elapsed, 6.3)
+        for frames in ([CLEAR] + [PROMPT] * 4, [DRAFT] + [PROMPT] * 4,
+                       [PROMPT, CLEAR, PROMPT, CLEAR, PROMPT],
+                       [["", "  ›", " ?  for shortcuts "]] * 5):
+            self.unknown(self.send(frames))
+        self.assertEqual(self.send(lambda t: PROMPT if t < 2.4 else CLEAR), OBSERVED)
+        self.assertEqual(self.elapsed, 4.3)
+
+    def test_unchanged_shell_prompt_or_old_echo_stays_unknown(self):
+        for before in (["bash-3.2$ "], ["dev@host % "], ["$ " + TASK, "output", "$ "]):
+            self.unknown(self.send([before] * 5, before=before, command_name="bash"))
+
+    def test_unreadable_baseline_refuses_before_staging(self):
+        driver = com8_seat.SeatDriver()
+        driver._pane_exists = Mock(return_value=True)
+        driver._field = Mock(return_value="0")
+        driver._tmux = Mock(side_effect=AssertionError("no input"))
+        for before in ([], [" ", ""]):
+            driver._capture = Mock(return_value=before)
+            with self.assertRaisesRegex(com8_seat.SeatError, "nothing sent"):
+                driver.send("%7", TASK)
+        driver._tmux.assert_not_called()
 
     def test_full_viewport_includes_wrapped_draft_above_last_eight_rows(self):
         for repeats in (1, 6):
@@ -156,7 +189,7 @@ class Submit(unittest.TestCase):
         raw = TASK.replace(" ", "\n", 1) + "\x1b"
         for frame in (["shell output", "$ "], ["Welcome to shell", "host % "],
                       ["bash-3.2$ " + TASK], ["host# " + TASK, "done", "host# "]):
-            self.assertEqual(self.send([frame] * 2, message=raw, command_name="bash"), OBSERVED)
+            self.assertEqual(self.send([frame] * 2, message=raw, command_name="bash", before=["$ "]), OBSERVED)
             self.assertEqual(self.captures, 2)
         self.unknown(self.send([["$ " + TASK, "> "]] * 5, command_name="bash"))
         self.assertFalse(com8_seat.SeatDriver._cmd_is_agent("agy"))
@@ -164,7 +197,10 @@ class Submit(unittest.TestCase):
     def test_cli_treats_old_uncertain_receipts_as_unknown(self):
         old = {"ok": False, "sent": True, "confirmed": False, "err": "staged but not submitted"}
         for reply, code in ((old, 2), (com8_seat.submission_unknown(), 2),
-                            (OBSERVED, 0), (dict(OBSERVED, enter_acknowledged=1), 2),
+                            (ENTER, 0), (OBSERVED, 0), (dict(OBSERVED, enter_acknowledged=1), 2),
+                            (dict(OBSERVED, screen_changed=False), 2),
+                            (dict(OBSERVED, screen_changed=1), 2),
+                            ({"ok": True, "sent": True, "screen_changed": True}, 2),
                             (dict(OBSERVED, delivery_verified=True), 2),
                             (dict(OBSERVED, confirmed=True), 2),
                             (com8_seat.submission_unknown(entered=True), 2),
@@ -178,7 +214,11 @@ class Submit(unittest.TestCase):
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 self.assertEqual(com8.cli_call(["seat", "send", "%7", "--", TASK]), code)
             call.assert_called_once_with({"op": "seat", "sub": "send", "seat": "%7", "text": TASK})
-            good = "sent (tmux acknowledged one Enter, delivery unverified)\n" if reply == OBSERVED else "sent\n"
+            good = "sent\n"
+            if reply == OBSERVED:
+                good = "sent (tmux acknowledged one Enter, screen changed, delivery unverified)\n"
+            elif reply == ENTER:
+                good = "sent (tmux acknowledged one Enter, delivery unverified)\n"
             self.assertEqual(out.getvalue(), "" if code else good)
             if code == 2:
                 self.assertEqual(err.getvalue().strip(), com8_seat.submission_unknown()["err"])
@@ -237,7 +277,8 @@ class Submit(unittest.TestCase):
             self.unknown(send(lambda mid: ack))
         for item in (None, {}, {"ok": 1}, dict(success, confirmed=False), dict(success, err="oops")):
             self.unknown(send(lambda mid: {"ok": True, "ack": mid, "result": item}))
-        for extra in ({"sent": False}, {"confirmed": False}, {"submission": "unknown"}, {"err": {}}):
+        for extra in ({"sent": False}, {"confirmed": False}, {"submission": "unknown"}, {"err": {}},
+                      {"screen_changed": True}):
             self.unknown(send(lambda mid: {"ok": True, "ack": mid, "result": success, **extra}))
         self.assertEqual(send(lambda mid: {"ok": True, "ack": mid, "result": success}), success)
         for receipt in (OBSERVED, com8_seat.submission_unknown(entered=True)):

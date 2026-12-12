@@ -272,9 +272,11 @@ selection unchanged. Put program flags inside the quoted command or after `--`;
 `--json` outside the command selects COM8 JSON output.
 Ordinary shell input can execute commands. Do not deliver agent messages into a
 shell just because native messaging is unavailable. With the updated daemon,
-`seat send` stages text once and presses Enter at most once per attempt. A `sent` response
-with the updated daemon means tmux accepted one Enter and two consecutive
-observations looked clear. Check the task result for confirmation. On
+`seat send` stages text once and presses Enter at most once per attempt.
+The updated daemon refuses a blank or unreadable starting screen. Its
+`screen changed` result means two consecutive clear samples differed from
+the starting screen. An identical prompt stays unconfirmed, even if the
+client finished silently. Check the task result for confirmation. On
 `Submission unknown` (exit 2 or MCP error) the work may already be running.
 Inspect the seat and result before any retry. Never automatically repeat the
 text or Enter. Older daemons can still repeat Enter.

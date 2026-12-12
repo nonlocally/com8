@@ -225,7 +225,8 @@ class ConsultRouting(unittest.TestCase):
         ent = a.identities["worker"]
         ent.update(seat="%7", seat_relay=True, relay_pane={"seat": "%7"})
         a._seat.state.return_value = "idle"
-        a._seat.send.return_value = {"ok": True}
+        a._seat.send.return_value = {"ok": True, "sent": True, "enter_acknowledged": True,
+                                     "screen_changed": True, "delivery_verified": False}
         a._deliver_via_seat("worker", ent, a._inbox_lines("worker"), 0)
         a._seat.send.assert_called_once()
         self.assertIn("question-ordinary", a._seat.send.call_args.args[1])
@@ -348,7 +349,8 @@ class ConsultRouting(unittest.TestCase):
         ent = a.identities["worker"]
         ent.update(seat="%7", seat_relay=True, relay_pane={"seat": "%7"})
         a._seat.state.return_value = "idle"
-        a._seat.send.return_value = {"ok": True}
+        a._seat.send.return_value = {"ok": True, "sent": True, "enter_acknowledged": True,
+                                     "screen_changed": True, "delivery_verified": False}
         a._deliver_via_seat("worker", ent, a._inbox_lines("worker"), 0)
         a._seat.send.assert_called_once()
         self.assertIn("question-ordinary", a._seat.send.call_args.args[1])

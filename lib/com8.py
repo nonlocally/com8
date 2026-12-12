@@ -1794,7 +1794,7 @@ class Com8:
                     return com8_seat.submission_result(ack)  # e.g. link refused seat control
                 if (ack.get("ok") is not True or ack.get("ack") != env["msg_id"]
                         or any(key in ack for key in ("err", "sent", "confirmed", "submission",
-                                                      "enter_acknowledged", "delivery_verified"))):
+                                                      "enter_acknowledged", "delivery_verified", "screen_changed"))):
                     return com8_seat.submission_unknown()
                 return com8_seat.submission_result(ack.get("result"))
             if not ack.get("ok"):
@@ -4463,10 +4463,11 @@ class Com8:
                 or guard.get("seat") != seat):
             return  # A legacy opt-in without a measured pane cannot authorize typing.
 
-        def still_bound(*, reserve=False):
+        def still_bound(*, reserve=False, during_send=False):
             with self.mu:
                 epoch = epochs.get(name, 0)
-                if (epoch % 2 or self.identities.get(name) is not ent or ent.get("kind") != "local"
+                if (bool(epoch % 2) != during_send or self.identities.get(name) is not ent
+                        or ent.get("kind") != "local"
                         or name in self.spawning or seat in self.retiring or ent.get("seat") != seat
                         or ent.get("seat_relay") is not True or ent.get("relay_pane") is not guard
                         or "adoption" in (ent.get("supervision") or {})):
@@ -4476,6 +4477,9 @@ class Com8:
                 if reserve:
                     epochs[name] = epoch + 1
                 return True
+
+        def relay_guard():
+            return self._same_spawn_pane(guard) and still_bound(during_send=True)
 
         if not still_bound():
             return
@@ -4506,8 +4510,10 @@ class Com8:
                 return
             try:
                 try:
-                    res = drv.send(seat, message)
-                    if isinstance(res, dict) and res.get("ok") is True:
+                    res = drv.send(seat, message, relay_guard=relay_guard)
+                    # A legacy "sent" receipt is not evidence of a transition.
+                    if (isinstance(res, dict) and res.get("screen_changed") is True
+                            and com8_seat.submission_result(res).get("ok") is True):
                         # A failed cursor update after typing is also unsafe
                         # to repeat, even if the screen appeared clear.
                         self._count_delivered(name, i + 1, notice)
@@ -8278,8 +8284,12 @@ def cli_call(argv):
             req.update({"seat": sargs[0], "text": " ".join(text_args)})
             r = com8_seat.submission_result(_call(req))
             if r.get("ok"):
-                print("sent (tmux acknowledged one Enter, delivery unverified)"
-                      if r.get("enter_acknowledged") else "sent")
+                if r.get("screen_changed"):
+                    print("sent (tmux acknowledged one Enter, screen changed, delivery unverified)")
+                elif r.get("enter_acknowledged"):
+                    print("sent (tmux acknowledged one Enter, delivery unverified)")
+                else:
+                    print("sent")
                 return 0
             sys.stderr.write(_err_text(r, "failed") + "\n")
             return 2 if r.get("submission") == "unknown" else 1

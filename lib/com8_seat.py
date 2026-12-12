@@ -110,7 +110,10 @@ def submission_result(result):
     staged = result.get("sent") is True
     # Legacy "sent" conveys neither how many Enters the daemon tried nor
     # whether the application received the input. Never infer either fact.
-    if "enter_acknowledged" in result or "delivery_verified" in result:
+    if "screen_changed" in result and (result["screen_changed"] is not True
+                                       or result.get("ok") is not True):
+        return submission_unknown(staged=staged)
+    if any(key in result for key in ("enter_acknowledged", "delivery_verified", "screen_changed")):
         if (not staged or result.get("enter_acknowledged") is not True
                 or result.get("delivery_verified") is not False):
             return submission_unknown(staged=staged)
@@ -424,18 +427,63 @@ class SeatDriver:
         below = [line.strip() for line in lines[prompt_index + 1:] if line.strip()]
         return not below or bool(re.fullmatch(r"─{3,}", below[0])) or cls._claude_footer(below)
 
-    def send(self, seat, text):
+    @staticmethod
+    def _screen_text(lines):
+        # Ignore padding, blank lines and wrapping. Only
+        # compare in memory, never include a pane's contents in a receipt.
+        return "".join("".join(lines).split())
+
+    @staticmethod
+    def _relay_staging_matches(before, staged, message):
+        # Some clients still show the original empty prompt at this point.
+        # Otherwise only accept the original frame with our literal inserted.
+        # A new menu, another draft or a truncated paste must not get Enter.
+        if staged == before:
+            return True
+        expected = list(before)
+        for i in range(len(expected) - 1, -1, -1):
+            if expected[i].strip() in ("›", "❯", ">"):
+                expected[i] = expected[i].rstrip() + " " + message
+                break
+        else:
+            return False
+        # Allow padding at physical line breaks, not edits inside a row.
+        text = " ".join(line.strip() for line in expected if line.strip())
+        pos = 0
+        for line in staged:
+            row = line.strip()
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if not text.startswith(row, pos):
+                return False
+            pos += len(row)
+        return pos == len(text)
+
+    def send(self, seat, text, *, relay_guard=None):
         if not self._pane_exists(seat):
             raise self._missing(seat)
         # Flatten newlines/tabs to spaces and strip control bytes, so the
         # payload cannot drive the target's terminal.
         msg = text.replace("\n", " ").replace("\r", " ").replace("\t", " ")
         msg = msg.translate(_SANITIZE)
-        # exit copy-mode if the pane is scrolled back
-        if self._field(seat, "#{pane_in_mode}") == "1":
+        mode = self._field(seat, "#{pane_in_mode}")
+        if relay_guard is not None and mode != "0":
+            raise SeatError("relay pane is not in input mode")
+        if mode == "1":
             self._tmux("send-keys", "-t", seat, "-X", "cancel")
-        # Once a shell starts a long command it may leave the foreground.
-        shell = self._field(seat, "#{pane_current_command}") in _SHELLS
+        # Measure before the literal write. A stalled client can leave its
+        # old empty prompt on screen for several seconds after Enter.
+        before = self._capture(seat, None)
+        baseline = self._screen_text(before)
+        if not baseline:
+            raise SeatError("cannot observe the pane before input, nothing sent")
+        # Recheck the relay after its earlier idle check and pane measurement.
+        # Manual sends can target a shell or a nonempty TUI deliberately.
+        cmd = self._field(seat, "#{pane_current_command}")
+        if relay_guard is not None and (not self._cmd_is_agent(cmd)
+                                        or not self._looks_clear(before, "") or not relay_guard()):
+            raise SeatError("relay no longer has a clear, bound agent prompt")
+        shell = cmd in _SHELLS
         try:
             self._tmux("send-keys", "-t", seat, "-l", "--", msg, check=True)
         except (SeatUnavailable, UnicodeError):
@@ -444,6 +492,13 @@ class SeatDriver:
         time.sleep(0.3)
         entered = False
         try:
+            if relay_guard is not None:
+                staged = self._capture(seat, None)
+                if (not self._relay_staging_matches(before, staged, msg)
+                        or self._field(seat, "#{pane_in_mode}") != "0"
+                        or self._field(seat, "#{pane_current_command}") != cmd
+                        or not relay_guard()):
+                    return submission_unknown(staged=True)
             if self._tmux("send-keys", "-t", seat, "Enter").returncode:
                 return submission_unknown(staged=True)
             entered = True
@@ -458,10 +513,11 @@ class SeatDriver:
                 frame = self._capture(seat, None)
                 if not frame:
                     return submission_unknown(entered=True)
-                clear = self._looks_clear(frame, probe, shell=shell)
+                clear = (self._screen_text(frame) != baseline
+                         and self._looks_clear(frame, probe, shell=shell))
                 if clear and previous_clear:
                     return {"ok": True, "sent": True, "enter_acknowledged": True,
-                            "delivery_verified": False}
+                            "screen_changed": True, "delivery_verified": False}
                 previous_clear = clear
         except (SeatError, UnicodeError):
             pass
