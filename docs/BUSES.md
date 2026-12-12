@@ -30,6 +30,11 @@ headless sessions. Mailbox registration requires an explicit `--name` or
 Codex process. A named bus requires explicit membership; use
 `com8 bus register --bus photonics` only when that is the intended destination.
 
+For a dedicated Codex thread, [resume on mail](IDLE-CONTINUITY.md#request-a-codex-resume-on-bus-mail)
+lets a running local app server load the conversation when work arrives.
+Opt in with `--resume-on-mail` only after reviewing pending work on that
+thread. Default registrations continue to queue ordinarily.
+
 ### First-class Antigravity and headless bus mailboxes
 
 Clients without a Claude messaging socket or Codex thread ID register with

@@ -130,6 +130,20 @@ inbound senders to broker-attested users with `--allow-from <user_or_pattern>`
 user intends to expose an auto-accepting session to untrusted peers. Use
 `--clear-allow-from` on re-registration to remove a saved allowlist.
 
+**Resume a dedicated Codex chat on mail.** Use this only when the owner
+wants incoming work to start a turn. Check pending inputs from all sources
+and who owns the thread. A running local Codex app server on the same
+profile can process earlier queued work too. Keep native consultations on
+their original route until an explicit handoff. Check for `--resume` in
+`codex queue --help` and `resume_on_mail` in `bus_register`. For self
+or an exact thread UUID, opt in with `--resume-on-mail` or
+`resume_on_mail: true` and verify the returned flag. Use the existing
+sender restrictions and auto-accept rules. Only the selected Bus triggers
+the request. Registering this thread again on the hub without the flag
+clears it. A `queued` receipt can include a resume warning. Verify a
+correlated reply before reporting success. Do not send a second question
+to wake the reader.
+
 To keep the local outbound worker running across crashes or reboots, install OS
 supervision with `communicate bus worker install` (`status` / `uninstall`,
 `--dry-run` to preview).

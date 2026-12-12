@@ -57,6 +57,7 @@ REQUEST_TIMEOUT = 12
 LONG_POLL_WAIT_MS = 25000
 LONG_POLL_TIMEOUT_SLACK = 10
 POLL_INTERVAL = 2
+DELIVERY_HISTORY = 172800
 BACKOFF_INITIAL = 0.5
 BACKOFF_MAX = 30.0
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -204,11 +205,15 @@ def attribution(result):
             if key in result}
 
 
-def state_dir():
+def state_path():
     base = (os.environ.get("COMM_STATE")
             or os.environ.get("COMMUNICATE_STATE_DIR")
             or str(Path(os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")) / "communicate"))
-    root = Path(base) / "bus"
+    return Path(base) / "bus"
+
+
+def state_dir():
+    root = state_path()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.is_symlink() or root.stat().st_uid != os.getuid():
         raise BusError("bus state directory must be owned by this user")
@@ -813,6 +818,35 @@ def _mailbox_identity(session=None, name=None):
     }
 
 
+def supports_queue_resume(help_text):
+    return any(line.strip() == "--resume" or line.lstrip().startswith("--resume  ")
+               for line in help_text.splitlines())
+
+
+def codex_reader_allowed(thread):
+    """Do not compete with a known native owner in this COM8 state."""
+    from native_run import RunError, current, load, read_record, valid_thread, workspace_identity, REQUEST_ID
+    from codex_run import Codex
+    if not valid_thread(thread):
+        return False
+    root = state_dir().parent / "codex-runs"
+    head = root / ("thread." + thread + ".head")
+    try:
+        saved = read_record(head)
+        if saved is None:
+            return True  # Regular interactive thread, no recorded native head.
+        key = saved.get("request_id")
+        if saved.get("owner") != "terminal" or not isinstance(key, str) or not REQUEST_ID.fullmatch(key):
+            return False
+        provider = Codex()
+        record = load(root / (key + ".json"), key, provider)
+        return bool(record and record.get("thread_id") == thread and
+                    current(head, record, provider, changing=False)["owner"] == "terminal"
+                    and workspace_identity(record["dir"], saved))
+    except (OSError, RunError, ValueError, KeyError, TypeError):
+        return False
+
+
 def identity(target="self", session=None, kind=None, name=None):
     if kind in ("mailbox", "antigravity"):
         return _mailbox_identity(session=session, name=name)
@@ -840,6 +874,7 @@ def identity(target="self", session=None, kind=None, name=None):
         return {"session_key": "codex:" + thread, "kind": "codex", "thread": thread,
                 "name": name or slug(idx.get(thread, {}).get("thread_name", "")) or "codex-" + thread[:8],
                 "binary": binary, "codex_home": str(home), "status": "queueable",
+                "_queue_resume": supports_queue_resume(check.stdout),
                 "_is_self": target == "self" and not session}
     if kind != "codex":
         sock = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET") if target == "self" else None
@@ -1298,6 +1333,8 @@ def apply_retirement(conn, result):
         for row in rows:
             if epoch >= row.get("epoch", 0):
                 row["buses"], row["reply_until"], row["retired"], row["epoch"] = [], 0, True, epoch
+                row.pop("codex_resume_bus", None)
+                row.pop("codex_resume_generation", None)
         write_json(state_dir() / "registrations.json", regs)
     agent_id = result.get("agent")
     if isinstance(agent_id, str) and MAILBOX_AGENT_ID_RE.fullmatch(agent_id):
@@ -1360,8 +1397,24 @@ def register(args):
     if clear_allow_from and allow_from is not None:
         raise BusError("choose --allow-from or --clear-allow-from, not both")
     ident = identity(args.target, args.session, args.kind, args.name)
+    resume = bool(getattr(args, "resume_on_mail", False))
+    if resume:
+        if ident["kind"] != "codex":
+            raise BusError("--resume-on-mail needs an existing Codex thread")
+        if not ident.get("_is_self") and ident["thread"] not in (args.session, args.target):
+            raise BusError("--resume-on-mail requires self or an exact Codex thread UUID")
+        if ident.get("_queue_resume") is not True:
+            raise BusError("--resume-on-mail requires codex queue --resume support")
+        if not codex_reader_allowed(ident["thread"]):
+            raise BusError("check the saved native owner and handoff before enabling --resume-on-mail")
+        # Local only. A subsequent registration replaces the entire choice.
+        ident["codex_resume_bus"] = args.bus
+        # The hub epoch need not change when the owner replaces a local opt-in.
+        ident["codex_resume_generation"] = secrets.token_hex(16)
     conn = connection(hub=args.hub)
     auto_accept_reasons = detect_auto_accept(ident)
+    if resume:
+        auto_accept_reasons.append("Codex --resume-on-mail")
     allow_untrusted = bool(getattr(args, "allow_untrusted", False))
     if auto_accept_reasons and not allow_untrusted and not _restrictive_allow_from(allow_from):
         untrusted, bus_desc = is_untrusted_bus(conn, args.bus)
@@ -1391,13 +1444,19 @@ def register(args):
         note = ("Registered local bus mailbox adapter. Messages are stored durably in the local mailbox; "
                 "read with com8 bus inbox or wait with com8 bus wait.")
     elif ident["kind"] == "codex":
-        note = "Registered existing session. Queueable means messages enter the Codex thread queue, not that it is running."
+        note = ("Registered existing session. Queueable means messages can enter its queue. "
+                "Check for a matching reply to verify consumption.")
+        if ident.get("codex_resume_bus") == args.bus:
+            note += (" Requested resume on mail for this bus via the local Codex server."
+                     " Earlier queued work can also run. Register again without --resume-on-mail to turn it off.")
     else:
         note = "Registered existing session; socket connection verified."
     output = {**attribution(result), "ok": True, "id": ident["id"], "name": ident["name"], "bus": args.bus,
               "status": ident["status"], "hub": ident["url"], "note": note}
     if ident["kind"] == "mailbox":
         output["kind"] = "mailbox"
+    if ident["kind"] == "codex":
+        output["resume_on_mail"] = ident.get("codex_resume_bus") == args.bus
     if ident.get("allow_from"):
         output["allow_from"] = ident["allow_from"]
     return output
@@ -1579,10 +1638,104 @@ def format_delivered_message(record, envelope, boundary=None):
     )
 
 
-def deliver(record, envelope):
+def resume_route(record, envelope):
+    """Only consider the explicitly selected local route of this exact reader."""
+    selected = record.get("codex_resume_bus")
+    return (record.get("kind") == "codex" and isinstance(selected, str) and bool(selected)
+            and envelope.get("bus") == selected and not record.get("retired")
+            and isinstance(record.get("buses"), list) and selected in record["buses"]
+            and envelope.get("target") == record["id"]
+            and sender_allowed(record, envelope))
+
+
+_CODEX_ROUTE = ("url", "session_key", "id", "epoch", "kind", "thread", "codex_home", "binary",
+                "retired", "buses", "codex_resume_bus", "codex_resume_generation", "allow_from")
+
+
+def codex_route_current(record, rows=None):
+    # The poll can hold a snapshot across a leave, opt-out or re-registration.
+    matches = [row for row in (registrations() if rows is None else rows).values()
+               if active_adapter(row) and row["url"] == record["url"] and row["id"] == record["id"]]
+    return len(matches) == 1 and all(matches[0].get(k) == record.get(k) for k in _CODEX_ROUTE)
+
+
+def _dispatch_route(record, message_id, team):
+    """Bind the registration and provider directory, without storing their contents in receipts."""
+    try:
+        thread = record["thread"]
+        home = Path(record["codex_home"])
+        if (record["kind"] != "codex" or record.get("retired") or not home.is_absolute()
+                or not all(isinstance(k, str) and k for k in (record["id"], record["url"], message_id, team))
+                or team != record["codex_resume_bus"] or not isinstance(record["buses"], list) or team not in record["buses"]
+                or type(record["epoch"]) is not int or record["epoch"] < 0
+                or not re.fullmatch("[0-9a-f]{32}", record["codex_resume_generation"])
+                or str(uuid.UUID(thread)) != thread or record["session_key"] != "codex:" + thread):
+            return None
+        path = home.resolve(strict=True)
+        info = path.stat()
+        if not stat.S_ISDIR(info.st_mode):
+            return None
+        scope = [record.get(k) for k in _CODEX_ROUTE]
+        data = [scope, message_id, team, str(path), info.st_dev, info.st_ino]
+        return hashlib.sha256(json.dumps(data).encode()).hexdigest()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        return None
+
+
+def _dispatch_checksum(route, submission, digest, at):
+    return hashlib.sha256(json.dumps([route, submission, digest, at]).encode()).hexdigest()
+
+
+def codex_dispatch(root, record, message_id, team):
+    """Read one private Bus state directory using the exact current Codex registration.
+
+    Returns the queue submission ID, frame SHA-256 and local acceptance time (Unix seconds).
+    None means unavailable. Neither result establishes consumption or authorizes a retry.
+    Re-registering replaces the opt-in even when the hub epoch stays the same.
+    """
+    try:
+        if type(record["epoch"]) is not int:
+            return None
+        root = Path(root)
+        path, registry = root / "receipts.sqlite", root / "registrations.json"
+        for item in (root, path, registry):
+            st = item.lstat()
+            if (st.st_uid != os.getuid() or st.st_mode & 0o077 or
+                    not (stat.S_ISDIR(st.st_mode) if item == root else stat.S_ISREG(st.st_mode))):
+                return None
+        # SQLite mode=ro can create auxiliary files for a WAL database.
+        # Only read the normal rollback-journal format used by this worker.
+        # https://www.sqlite.org/fileformat.html (header offsets 18 and 19)
+        with path.open("rb") as raw:
+            header = raw.read(20)
+        if header[:16] != b"SQLite format 3\0" or header[18:] != b"\x01\x01":
+            return None
+        with contextlib.closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+            row = db.execute("""SELECT c.binding,c.submission,c.digest,c.at FROM codex_dispatch_v1 c
+                JOIN delivered d USING(hub,id) WHERE c.hub=? AND c.id=? AND d.status='queued'
+                AND c.at<=d.at""", (record["url"], message_id)).fetchone()
+        if not row:
+            return None
+        binding, submission, digest, at = row
+        if (not 0 <= time.time() - at <= DELIVERY_HISTORY or not re.fullmatch("[0-9a-f]{64}", digest)
+                or not re.fullmatch("[a-zA-Z0-9_-]{1,128}", submission)):
+            return None
+        rows = read_json(registry)
+        if not rows or not codex_route_current(record, rows):
+            return None
+        current = rows[record["url"] + "|" + record["session_key"]]
+        route = _dispatch_route(current, message_id, team)
+        if route and binding == _dispatch_checksum(route, submission, digest, at):
+            return {"submission": submission, "digest": digest, "at": at}
+    except (OSError, sqlite3.Error, KeyError, ValueError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def deliver(record, envelope, *, _observe=False):
+    if record["kind"] in ("mailbox", "codex") and not sender_allowed(record, envelope):
+        raise BusError("blocked by recipient local allow-from policy", "forbidden")
     if record["kind"] == "mailbox":
-        if not sender_allowed(record, envelope):
-            raise BusError("blocked by recipient local allow-from policy", "forbidden")
         mailbox_append(record, envelope)
         return "delivered", "written to local bus mailbox"
     if record["kind"] == "service":
@@ -1597,11 +1750,47 @@ def deliver(record, envelope):
     env = dict(os.environ)
     if record.get("codex_home"):
         env["CODEX_HOME"] = record["codex_home"]
-    result = subprocess.run([record["binary"], "queue", "--thread=" + record["thread"],
-                             "--message=" + content], env=env, capture_output=True, text=True, timeout=20)
+    cmd = [record["binary"], "queue", "--thread=" + record["thread"], "--message=" + content]
+    detail = ""
+    route = None
+    if resume_route(record, envelope):
+        # A user may replace the CLI after registration. Probe before the only
+        # enqueue. Never retry a real queue command to work around an error.
+        try:
+            help_result = subprocess.run([record["binary"], "queue", "--help"], env=env,
+                                         capture_output=True, text=True, timeout=5)
+            capable = not help_result.returncode and supports_queue_resume(help_result.stdout)
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            capable = False
+        if not codex_route_current(record):
+            return None  # No effect yet. Refetch using the current registration.
+        if capable and codex_reader_allowed(record["thread"]):
+            cmd.append("--resume")
+        else:
+            detail = "resume unavailable, queued only; "
+        epoch = envelope.get("recipient_epoch")
+        if _observe and (epoch is None or (type(epoch) is int and epoch == record.get("epoch"))):
+            route = _dispatch_route(record, envelope["id"], envelope["bus"])
+    try:
+        result = subprocess.run(cmd, env=env, capture_output=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        raise BusError("Codex queue timed out; outcome unknown, check the thread before retrying") from None
     if result.returncode:
         raise BusError("Codex queue rejected delivery (exit %d)" % result.returncode)
-    return "queued", "enqueued in the existing Codex thread; consumption/answer not confirmed"
+    if cmd[-1] == "--resume":
+        # CLI 0.177.1 returns success with a warning if the message was
+        # accepted but the resume failed. Never copy diagnostics to the hub.
+        detail = ("resume failed, queued only; " if b"could not resume thread" in result.stderr
+                  else "resume requested; ")
+    receipt = ("queued", "enqueued in the existing Codex thread; " + detail + "consumption/answer not confirmed")
+    if route and isinstance(getattr(result, "stdout", None), bytes):
+        match = re.fullmatch(rb"Queued message ([a-zA-Z0-9_-]{1,128}) for thread "
+                             + record["thread"].encode() + rb"\.(?:\r?\n)?", result.stdout)
+        if match and route == _dispatch_route(record, envelope["id"], envelope["bus"]):
+            submission = match[1].decode()
+            digest, at = hashlib.sha256(os.fsencode(content)).hexdigest(), float(time.time())
+            return (*receipt, (_dispatch_checksum(route, submission, digest, at), submission, digest, at))
+    return receipt
 
 
 # ---- Canonical shared on-disk mailbox store (interoperable with nl-bus 0.9.0) ----
@@ -2946,6 +3135,45 @@ def worker_main(supervised=False):
     return result
 
 
+def _journal_delivery(db, hub, message_id, outcome, detail, dispatch=None):
+    # Mandatory dedup survives a lost ACK even if optional observation fails.
+    # Update in place so an ACK retry cannot fire a DELETE trigger on SQLite
+    # builds with recursive triggers enabled.
+    db.execute("""INSERT INTO delivered VALUES (?,?,?,?,?) ON CONFLICT(hub,id) DO UPDATE SET
+                  status=excluded.status,detail=excluded.detail,at=excluded.at""",
+               (hub, message_id, outcome, detail, time.time()))
+    db.commit()
+    if dispatch is None or outcome != "queued":
+        return
+    with contextlib.suppress(sqlite3.Error), db:
+        db.execute("BEGIN")
+        db.execute("""CREATE TABLE IF NOT EXISTS codex_dispatch_v1
+            (hub TEXT,id TEXT,binding TEXT,submission TEXT,digest TEXT,at REAL,PRIMARY KEY(hub,id))""")
+        db.execute("INSERT OR REPLACE INTO codex_dispatch_v1 VALUES (?,?,?,?,?,?)",
+                   (hub, message_id, *dispatch))
+        # Older workers also delete delivered rows. Do not change the five-column
+        # layout or copy an observation when rehome copies dedup to another origin.
+        db.execute("""CREATE TRIGGER IF NOT EXISTS forget_codex_dispatch_v1 AFTER DELETE ON delivered
+            BEGIN DELETE FROM codex_dispatch_v1 WHERE hub=OLD.hub AND id=OLD.id; END""")
+
+
+def _prune_deliveries(db):
+    cutoff = time.time() - DELIVERY_HISTORY
+    # A trigger belongs to its source table. Removing only the optional table
+    # would leave SQLite unable to compile even an ordinary delivered DELETE.
+    schema = dict(db.execute("""SELECT name,type FROM sqlite_master
+        WHERE name IN ('codex_dispatch_v1','forget_codex_dispatch_v1')"""))
+    has_dispatch = schema.get("codex_dispatch_v1") == "table"
+    if not has_dispatch and schema.get("forget_codex_dispatch_v1") == "trigger":
+        db.execute("DROP TRIGGER forget_codex_dispatch_v1")
+    db.execute("DELETE FROM delivered WHERE at < ?", (cutoff,))
+    db.commit()
+    # A repeated ACK can refresh delivered.at, never the original dispatch time.
+    if has_dispatch:
+        with contextlib.suppress(sqlite3.Error), db:
+            db.execute("DELETE FROM codex_dispatch_v1 WHERE at < ?", (cutoff,))
+
+
 def worker(supervised=False):
     from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
@@ -3129,6 +3357,10 @@ def worker(supervised=False):
             # retry rather than dispatching to a recycled socket/session.
             if current_status(record) == "offline":
                 return None
+            if record.get("kind") == "codex" and not codex_route_current(record):
+                return None
+            if record.get("codex_resume_generation"):
+                return deliver(record, envelope, _observe=True)
             return deliver(record, envelope)
 
         def lookup_delivered(url, message_id):
@@ -3138,14 +3370,12 @@ def worker(supervised=False):
                 return db.execute("SELECT status,detail FROM delivered WHERE hub=? AND id=?",
                                   (url, message_id)).fetchone()
 
-        def record_and_ack(conn, record, envelope, outcome, detail):
+        def record_and_ack(conn, record, envelope, outcome, detail, dispatch=None):
             # Journal before ACK. An ACK failure must not lose the outcomes of
             # other deliveries in this batch or cause their re-execution.
             with db_lock:
                 if not db_closed:
-                    db.execute("INSERT OR REPLACE INTO delivered VALUES (?,?,?,?,?)",
-                               (record["url"], envelope["id"], outcome, detail, time.time()))
-                    db.commit()
+                    _journal_delivery(db, record["url"], envelope["id"], outcome, detail, dispatch)
             selectors = {"expected_epoch": service_epoch(record)} if service_epoch(record) is not None else {}
             request(conn, "ack", agent=record["id"], id=envelope["id"],
                     status=outcome, detail=detail, lease=envelope["lease"], **selectors)
@@ -3153,8 +3383,7 @@ def worker(supervised=False):
         def prune_delivered():
             with db_lock:
                 if not db_closed:
-                    db.execute("DELETE FROM delivered WHERE at < ?", (time.time() - 172800,))
-                    db.commit()
+                    _prune_deliveries(db)
 
         try:
             with ThreadPoolExecutor(max_workers=32, thread_name_prefix="bus-delivery") as delivery_pool:
@@ -3800,6 +4029,9 @@ def parser():
     reg.add_argument("--session")
     reg.add_argument("--kind", choices=["claude", "codex", "mailbox", "antigravity"])
     reg.add_argument("--description")
+    reg.add_argument("--resume-on-mail", action="store_true",
+                     help="ask a running local Codex server to resume this thread on mail to this bus. "
+                          "Earlier queued work can run. Register again without this flag to disable")
     reg.add_argument("--allow-untrusted", action="store_true",
                      help="explicitly allow publishing an auto-accept or permission-bypass session on general or event-code buses")
     reg.add_argument("--allow-from", action="append", default=None,
@@ -3882,6 +4114,15 @@ def parser():
     reply.add_argument("message", nargs="*")
     receipt = commands.add_parser("receipt")
     receipt.add_argument("id")
+    reader = commands.add_parser("reader-status", allow_abbrev=False,
+                                 help="inspect one opt-in Codex dispatch locally without starting a reader")
+    reader.add_argument("id", help="exact message ID on the send receipt")
+    reader.add_argument("--hub", default=argparse.SUPPRESS, help="exact URL of the registered hub")
+    reader.add_argument("--bus", required=True, help="registered resume-on-mail Bus")
+    reader.add_argument("--target", required=True, help="recipient ID from the original send")
+    reader.add_argument("--wait", type=float, default=0, metavar="SECONDS",
+                        help="continue observing a matched pending item for up to this long")
+    reader.add_argument("--json", action="store_true", help="JSON is the only output")
     invite = commands.add_parser("invite")
     invite.add_argument("bus", nargs="?", default="general")
     invite.add_argument("--url", required=True)
@@ -3959,6 +4200,21 @@ def checked_device_name(name, flag):
 
 def run_command(args):
     cmd = args.command
+    if cmd == "reader-status":
+        import math
+        if not args.hub or args.hub == "local" or not args.target or not args.bus or not args.id:
+            raise BusError("supply the original message ID, --hub URL, --bus NAME and --target ID")
+        if not math.isfinite(args.wait) or args.wait < 0:
+            raise BusError("--wait must be a finite nonnegative number of seconds")
+        # state_dir() would initialize or chmod state. Read the exact configured
+        # path instead. The observer looks up only an existing opt-in dispatch.
+        sys.path.insert(0, str(LIB))
+        try:
+            import codex_reader
+        finally:
+            del sys.path[0]
+        scope = codex_reader.Scope(state_path().absolute(), args.hub, args.bus, args.target, args.id)
+        return codex_reader.status(scope, codex_dispatch, args.wait)
     # Before anything else runs, so a refused name starts no broker and sends nothing.
     if cmd == "connect" and args.device is not None:
         checked_device_name(args.device, "--device")
@@ -4198,6 +4454,9 @@ def run_command(args):
                 for row in regs.values():
                     if row["url"] == url and row["id"] == record["id"]:
                         row["buses"] = [b for b in row["buses"] if b != args.bus]
+                        if row.get("codex_resume_bus") == args.bus:
+                            row.pop("codex_resume_bus", None)
+                            row.pop("codex_resume_generation", None)
                         updated_row = dict(row)
                 write_json(state_dir() / "registrations.json", regs)
             if record.get("kind") == "mailbox" and updated_row is not None:

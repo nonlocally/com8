@@ -15,6 +15,7 @@ Covers:
    and Linux systemd user unit, plus install-bus-hub.py dry-run/Linux support.
 """
 import base64
+import hashlib
 import http.server
 import importlib.util
 import io
@@ -27,6 +28,7 @@ import re
 import shlex
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -865,6 +867,362 @@ class SafetyGuardrailsAndAllowFromTests(unittest.TestCase):
         self.assertNotIn("lab-*", acks["m_spoof"][1])  # never leak allowlist patterns to sender!
         self.assertEqual(acks["m_guest"][0], "failed")
         self.assertEqual(acks["m_ok"][0], "queued")
+
+
+class CodexReaderTests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name).resolve()
+        self.url = "https://bus.example"
+        self.tid = "12345678-9abc-4def-8000-0123456789ab"
+        self.key = self.url + "|codex:" + self.tid
+        self.envelope = dict(bus="one", target="a_worker", id="m_test", message="x\n--resume",
+                             sender={"user": "reader"})
+        self.home = self.root / "codex"
+        self.home.mkdir()
+        self.env = dict(HOME=str(self.root), CODEX_HOME=str(self.home), CODEX_THREAD_ID=self.tid,
+                        COMM_STATE=str(self.root / "state"), PATH=os.defpath)
+        def start(patch):
+            self.addCleanup(patch.stop)
+            return patch.start()
+        start(mock.patch.dict(os.environ, self.env, clear=True))
+        start(mock.patch.object(bus, "sidecars", return_value=[]))
+        start(mock.patch.object(bus, "session_index", return_value={self.tid: dict(thread_name="mutable")}))
+        start(mock.patch.object(bus, "connection", return_value={"url": self.url}))
+        start(mock.patch.object(bus, "device_metadata", return_value={}))
+        start(mock.patch.object(bus, "start_worker"))
+        start(mock.patch.object(bus, "_process_info", return_value=(0, "")))
+        start(mock.patch("codex_path.local_codex", return_value="/bin/fixture"))
+        self.wire = start(mock.patch.object(bus, "request", side_effect=self.request))
+        self.cli = start(mock.patch.object(bus.subprocess, "run", side_effect=self.command))
+        self.help = "  --message <TEXT>\n  --resume\n       Attempt to resume.\n"
+        self.code, self.stdout, self.stderr = 0, b"", b""
+
+    def command(self, args, **kw):
+        if args[1:] == ["queue", "--help"]:
+            return subprocess.CompletedProcess(args, 0, self.help, "")
+        return subprocess.CompletedProcess(args, self.code, self.stdout, self.stderr)
+
+    def request(self, conn, op, **kw):
+        if op == "snapshot":
+            return {"buses": [{"name": "one", "visibility": "private"}]}
+        self.assertNotIn("codex_resume_bus", kw)
+        self.assertNotIn("codex_resume_generation", kw)
+        self.assertNotIn("resume_on_mail", kw)
+        self.assertIn(op, ("register", "leave"))
+        return dict(ok=True, id="a_worker", epoch=1, buses=["one", "two"])
+
+    def register(self, *args, team="one"):
+        return bus.run(bus.parser().parse_args(["register", "--bus", team, *args]))
+
+    def reader(self):
+        return bus.registrations()[self.key]
+
+    def prepare_dispatch(self):
+        self.register("--resume-on-mail")
+        self.stdout = f"Queued message native_18-ab for thread {self.tid}.\n".encode()
+        self.envelope.update(lease="temporary-lease", message="private, exact body β\n")
+        self.cli.reset_mock()
+        return bus.state_dir(), self.reader()
+
+    def journal(self, state):
+        path = state / "receipts.sqlite"
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        path.chmod(0o600)
+        db.execute("CREATE TABLE delivered(hub TEXT,id TEXT,status TEXT,detail TEXT,at REAL,PRIMARY KEY(hub,id))")
+        return db
+
+    def test_worker_keeps_only_local_dispatch_across_lost_ack(self):
+        state, record = self.prepare_dispatch()
+        self.stderr = b"Warning: message was queued, but could not resume thread private-diagnostic"
+        cfg = {"connections": {self.url: {"url": self.url}}}
+        acks, seen = [], []
+
+        def broker(conn, operation, **payload):
+            if operation == "heartbeat":
+                return {"ok": True}
+            if operation == "poll_device":
+                return {"messages": [dict(self.envelope, lease="lease-" + str(len(acks)))]}
+            if operation == "ack":
+                acks.append(payload)
+                seen.append(bus.codex_dispatch(state, record, "m_test", "one"))
+                if len(acks) == 1:
+                    raise bus.BusError("lost first ACK")
+                (state / "worker.stop").touch()
+                return {"ok": True}
+            raise AssertionError(operation)
+
+        self.wire.reset_mock()  # The original registration already sends a session key.
+        self.wire.side_effect = broker
+        with mock.patch.object(bus, "config", return_value=cfg), \
+                mock.patch.object(bus, "worker_process_metadata", return_value={}), \
+                mock.patch.object(bus, "current_status", return_value="queueable"), \
+                mock.patch.object(bus, "POLL_INTERVAL", .02), mock.patch.object(bus.signal, "signal"):
+            stop = threading.Timer(4, (state / "worker.stop").touch)
+            stop.start()
+            try:
+                bus.worker()
+            finally:
+                stop.cancel()
+                stop.join()
+        self.assertEqual(len(acks), 2)
+        self.assertEqual(set(acks[0]), {"agent", "id", "lease", "status", "detail"})
+        self.assertEqual(acks[0]["status"], "queued")
+        self.assertIn("resume failed", acks[0]["detail"])
+        self.assertEqual(seen[0], seen[1])
+        self.assertEqual(seen[0]["submission"], "native_18-ab")
+        cmd, = [c.args[0] for c in self.cli.call_args_list if "--help" not in c.args[0]]
+        fingerprint = hashlib.sha256(cmd[3][len("--message="):].encode()).hexdigest()
+        self.assertEqual(seen[0]["digest"], fingerprint)
+        wire = repr(self.wire.call_args_list)
+        self.assertNotIn(fingerprint, wire)
+        self.assertNotIn(seen[0]["submission"], wire)
+        stored = (state / "receipts.sqlite").read_bytes()
+        for secret in (self.tid, str(self.home), self.envelope["message"], "private-diagnostic",
+                       record["codex_resume_generation"]):
+            self.assertNotIn(secret.encode(), stored)
+            self.assertNotIn(secret, wire)
+
+    def test_dispatch_unavailable_never_changes_queue_acceptance(self):
+        state, record = self.prepare_dispatch()
+        self.assertIsNone(bus.codex_dispatch(state, record, "m_test", "one"))
+        self.assertFalse((state / "receipts.sqlite").exists())
+        exact = self.stdout
+        for self.stdout in (b"", b"\xff", exact * 2, b"other " + exact,
+                            exact.replace(self.tid.encode(), b"wrong"), exact.rstrip() + b" more"):
+            result = bus.deliver(record, self.envelope, _observe=True)
+            self.assertEqual(len(result), 2)
+            self.assertEqual(result[0], "queued")
+        self.stdout = exact
+        self.assertEqual(len(bus.deliver(record, self.envelope)), 2)  # original caller
+        self.assertEqual(len(bus.deliver(record, dict(self.envelope, bus="two"), _observe=True)), 2)
+        self.assertEqual(len(bus.deliver(record, dict(self.envelope, target="other"), _observe=True)), 2)
+        for stale in (True, 2):
+            self.assertEqual(len(bus.deliver(record, dict(self.envelope, recipient_epoch=stale), _observe=True)), 2)
+        self.assertEqual(len(bus.deliver(record, self.envelope, _observe=True)), 3)
+        db = self.journal(state)
+        db.execute("CREATE VIEW codex_dispatch_v1 AS SELECT 1")  # optional storage unavailable
+        bus._journal_delivery(db, self.url, "m_test", *bus.deliver(record, self.envelope, _observe=True))
+        self.assertEqual(db.execute("SELECT status FROM delivered").fetchall(), [("queued",)])
+        self.assertIsNone(bus.codex_dispatch(state, record, "m_test", "one"))
+        bus._prune_deliveries(db)
+
+    def test_dispatch_exact_route_and_generation(self):
+        state, record = self.prepare_dispatch()
+        db = self.journal(state)
+        bus._journal_delivery(db, self.url, "m_test", *bus.deliver(record, self.envelope, _observe=True))
+
+        def lookup(row=record, message="m_test", team="one"):
+            return bus.codex_dispatch(state, row, message, team)
+
+        self.assertTrue(lookup())
+        self.assertIsNone(lookup(team="two"))
+        self.assertIsNone(lookup(message="other"))
+        self.assertIsNone(lookup(dict(record, epoch=True)))
+        for change in ({"epoch": 2}, {"epoch": True}, {"id": "other"}, {"allow_from": ["changed"]},
+                       {"retired": True}, {"codex_resume_bus": "two"}, {"thread": "other"},
+                       {"codex_home": str(self.root)}, {"codex_resume_generation": "0" * 32}):
+            other = dict(record, **change)
+            bus.write_json(state / "registrations.json", {self.key: other})
+            self.assertIsNone(lookup(other))
+        bus.write_json(state / "registrations.json", {self.key: record})
+        moved = self.root / "saved"
+        self.home.rename(moved)
+        self.home.mkdir()
+        self.assertIsNone(lookup())
+        self.home.rmdir()
+        moved.rename(self.home)
+        self.assertTrue(lookup())
+        # Rehome copies the old five-column dedup row, not a new native dispatch.
+        new = "https://moved.example"
+        db.execute("INSERT OR IGNORE INTO delivered SELECT ?,id,status,detail,at FROM delivered WHERE hub=?",
+                   (new, self.url))
+        db.commit()
+        other = dict(record, url=new)
+        bus.write_json(state / "registrations.json", {new + "|" + record["session_key"]: other})
+        self.assertIsNone(lookup(other))
+        self.assertIsNone(lookup())
+        bus.write_json(state / "registrations.json", {self.key: record})
+        self.register()
+        self.assertIsNone(lookup())
+        self.register("--resume-on-mail")
+        self.assertEqual(record["epoch"], self.reader()["epoch"])
+        self.assertIsNone(lookup())
+        self.assertIsNone(lookup(self.reader()))
+
+    def test_reader_declines_wal_without_creating_sidecars(self):
+        state, record = self.prepare_dispatch()
+        db = self.journal(state)
+        result = bus.deliver(record, self.envelope, _observe=True)
+        bus._journal_delivery(db, self.url, "m_test", *result)
+        self.assertIsNotNone(bus.codex_dispatch(state, record, "m_test", "one"))
+        self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        db.close()
+        prior = set(state.iterdir())
+        with mock.patch.object(sqlite3, "connect", side_effect=AssertionError("opened WAL database")):
+            self.assertIsNone(bus.codex_dispatch(state, record, "m_test", "one"))
+        self.assertEqual(set(state.iterdir()), prior)
+
+    def test_dispatch_follows_deletion_but_not_ack_time(self):
+        state, record = self.prepare_dispatch()
+        db = self.journal(state)
+        db.execute("PRAGMA recursive_triggers=ON")
+        for key in ("m_test", "m_delete"):
+            result = bus.deliver(record, dict(self.envelope, id=key), _observe=True)
+            bus._journal_delivery(db, self.url, key, *result)
+        db.execute("DELETE FROM delivered WHERE id='m_delete'")
+        db.commit()
+        self.assertEqual(db.execute("SELECT id FROM codex_dispatch_v1").fetchall(), [("m_test",)])
+        lookup = lambda: bus.codex_dispatch(state, record, "m_test", "one")
+        original = lookup()
+        db.execute("UPDATE codex_dispatch_v1 SET digest=?", ("a"*64,))
+        db.commit()
+        self.assertIsNone(lookup())
+        db.execute("UPDATE codex_dispatch_v1 SET digest=?", (original["digest"],))
+        status, note = db.execute("SELECT status,detail FROM delivered").fetchone()
+        with mock.patch.object(bus.time, "time", return_value=original["at"] + 30):
+            bus._journal_delivery(db, self.url, "m_test", status, note)
+            self.assertEqual(lookup(), original)
+        with mock.patch.object(bus.time, "time", return_value=original["at"] + bus.DELIVERY_HISTORY + 1):
+            self.assertIsNone(lookup())
+            bus._prune_deliveries(db)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM delivered").fetchone(), (1,))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM codex_dispatch_v1").fetchone(), (0,))
+
+    def test_missing_observation_table_cannot_break_normal_pruning(self):
+        state, record = self.prepare_dispatch()
+        db = self.journal(state)
+        result = bus.deliver(record, self.envelope, _observe=True)
+        bus._journal_delivery(db, self.url, "m_test", *result)
+        db.execute("DROP TABLE codex_dispatch_v1")  # SQLite leaves a trigger on delivered.
+        self.assertIsNone(bus.codex_dispatch(state, record, "m_test", "one"))
+        db.execute("UPDATE delivered SET at=0")
+        bus._prune_deliveries(db)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM delivered").fetchone(), (0,))
+        self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='forget_codex_dispatch_v1'").fetchone())
+        fresh = bus.deliver(record, dict(self.envelope, id="m_next"), _observe=True)
+        bus._journal_delivery(db, self.url, "m_next", *fresh)
+        self.assertIsNotNone(bus.codex_dispatch(state, record, "m_next", "one"))
+
+    def dispatched(self, record, resume):
+        self.cli.reset_mock()
+        result = bus.deliver(record, self.envelope)
+        writes = [c for c in self.cli.call_args_list if "--help" not in c.args[0]]
+        self.assertEqual(len(writes), 1)
+        c, = writes
+        args = c.args[0]
+        self.assertEqual(args[:3], ["/bin/fixture", "queue", "--thread=" + self.tid])
+        self.assertTrue(args[3].startswith("--message=[communicate bus message m_test]"))
+        self.assertIn(self.envelope["message"], args[3])
+        self.assertEqual(args[4:], ["--resume"] if resume else [])
+        self.assertEqual(c.kwargs["env"]["CODEX_HOME"], str(self.home))
+        self.assertEqual(result[0], "queued")
+        self.assertIn("not confirmed", result[1])
+        return result[1]
+
+    def test_scoped_and_replaced(self):
+        self.assertFalse(self.register()["resume_on_mail"])
+        original = self.reader()
+        self.dispatched(original, False)
+        self.assertTrue(self.register("--resume-on-mail")["resume_on_mail"])
+        self.assertFalse(bus.codex_route_current(original))
+        record = self.reader()
+        self.assertNotIn("_queue_resume", record)
+        self.assertIn("resume requested", self.dispatched(record, True))
+        self.envelope["bus"] = "two"
+        self.dispatched(record, False)
+        self.assertFalse(self.register(team="two")["resume_on_mail"])
+        self.assertNotIn("codex_resume_bus", self.reader())
+        self.assertFalse(bus.codex_route_current(record))
+
+    def test_supported_exact_thread(self):
+        for text in ("--resume", "   --resume  Ask the server"):
+            self.assertTrue(bus.supports_queue_resume(text))
+        for text in ("--resume-id", "Usage: queue --resume", "  --resume VALUE", "--resume=<n>"):
+            self.assertFalse(bus.supports_queue_resume(text))
+        with self.assertRaisesRegex(bus.BusError, "exact Codex"):
+            self.register("--resume-on-mail", "mutable")
+        with self.assertRaisesRegex(bus.BusError, "needs an existing Codex"):
+            self.register("--kind", "mailbox", "--name", "box", "--resume-on-mail")
+        self.help = "--resume-id"
+        with self.assertRaisesRegex(bus.BusError, "support"):
+            self.register("--resume-on-mail")
+        self.wire.assert_not_called()
+        self.assertFalse(self.register()["resume_on_mail"])
+
+    def test_existing_guard_and_allowlist(self):
+        with self.assertRaisesRegex(bus.BusError, "shared bus"):
+            self.register("--resume-on-mail", team="general")
+        self.assertTrue(self.register("--resume-on-mail", "--allow-from", "alice", team="general")["resume_on_mail"])
+        self.assertFalse(bus.resume_route(self.reader(), dict(self.envelope, bus="general")))
+        self.assertTrue(self.register("--kind", "codex", "--session", self.tid,
+                                      "--resume-on-mail", "--allow-from", "reader")["resume_on_mail"])
+        record = self.reader()
+        self.assertTrue(bus.resume_route(record, self.envelope))
+        self.assertFalse(bus.resume_route(record, dict(self.envelope, target="a_other")))
+        self.assertFalse(bus.resume_route(dict(record, buses="one"), self.envelope))
+        self.cli.reset_mock()
+        with self.assertRaisesRegex(bus.BusError, "allow-from"):
+            bus.deliver(record, dict(self.envelope, sender={"user": "other"}))
+        self.cli.assert_not_called()
+        self.register("--resume-on-mail", "--allow-from", "other")
+        self.cli.reset_mock()
+        self.assertIsNone(bus.deliver(record, self.envelope))
+        self.assertEqual([c.args[0][1:] for c in self.cli.call_args_list], [["queue", "--help"]])
+
+    def test_downgrade_warning_failure_and_timeout(self):
+        self.register("--resume-on-mail")
+        record = self.reader()
+        self.stderr = b"Warning: message was queued, but could not resume thread <private>"
+        note = self.dispatched(record, True)
+        self.assertIn("resume failed", note)
+        self.assertNotIn("private", note)
+        self.help = "queue help"
+        self.assertIn("resume unavailable", self.dispatched(record, False))
+        self.help = "--resume"
+        self.code = 1
+        self.cli.reset_mock()
+        with self.assertRaisesRegex(bus.BusError, "rejected"):
+            bus.deliver(record, self.envelope)
+        self.assertEqual(self.cli.call_count, 2)
+        self.cli.reset_mock()
+        self.cli.side_effect = [subprocess.CompletedProcess([], 0, self.help),
+                                subprocess.TimeoutExpired(["queue", "private"], 20)]
+        with self.assertRaisesRegex(bus.BusError, "outcome unknown") as caught:
+            bus.deliver(record, self.envelope)
+        self.assertNotIn("private", str(caught.exception))
+        self.assertEqual(self.cli.call_count, 2)
+
+    def test_leave_and_retire(self):
+        self.register("--resume-on-mail")
+        bus.run(bus.parser().parse_args(["leave", "--bus", "one"]))
+        self.assertNotIn("codex_resume_bus", self.reader())
+        self.register("--resume-on-mail")
+        bus.apply_retirement({"url": self.url}, {"agent": "a_worker", "epoch": 2})
+        self.assertNotIn("codex_resume_bus", self.reader())
+
+    def test_recorded_native_ownership(self):
+        from codex_run import Codex
+        from native_run import result_head, workspace_identity
+        registry = self.root / "state/codex-runs"
+        registry.mkdir(parents=True)
+        p = registry / ("thread." + self.tid + ".head")
+        record = dict(ok=True, request_id="prior", status="completed", thread_id=self.tid,
+                      fingerprint="c"*64, dir=str(self.root), resume=None, reply="answer")
+        (registry / "prior.json").write_text(json.dumps(record))
+        owner = result_head(record, Codex(), "a"*64, workspace_identity(record["dir"]))
+        for state in (owner, dict(owner, owner="uncertain"), {}, dict(owner, owner="terminal", result_digest="bad")):
+            p.write_text(json.dumps(state))
+            with self.assertRaisesRegex(bus.BusError, "owner"):
+                self.register("--resume-on-mail")
+        self.wire.assert_not_called()
+        p.write_text(json.dumps(dict(owner, owner="terminal")))
+        self.register("--resume-on-mail")
+        self.dispatched(self.reader(), True)
+        p.write_text("broken")
+        self.assertIn("resume unavailable", self.dispatched(self.reader(), False))
 
 
 class SupervisedWorkerAndInstallerTests(unittest.TestCase):

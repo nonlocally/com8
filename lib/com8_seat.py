@@ -148,10 +148,10 @@ class SeatDriver:
                       ["tmux"] + (["-L", sock] if sock else []))
 
     # -- tmux plumbing ---------------------------------------------------------
-    def _tmux(self, *args, check=False, timeout=10):
+    def _tmux(self, *args, check=False, timeout=10, encoding=None):
         try:
             r = subprocess.run(self._base + list(args), capture_output=True,
-                               text=True, timeout=timeout)
+                               text=True, encoding=encoding, timeout=timeout)
         except (subprocess.TimeoutExpired, OSError, UnicodeError) as e:
             # Distinguishable on purpose: nothing here says anything about the
             # SEAT, only about our ability to reach tmux.
@@ -772,12 +772,14 @@ class SeatDriver:
         return result.returncode == 0 and result.stdout.strip() == "retired"
 
     def ls(self):
-        r = self._tmux("list-panes", "-a", "-F",
-                       "#{pane_id}\t#{pane_current_command}\t#{pane_title}")
+        # With LC_ALL=C, tmux can replace even field separators with
+        # underscores. Ask only this listing client for UTF-8 output.
+        r = self._tmux("-u", "list-panes", "-a", "-F",
+                       "#{pane_id}\t#{pane_current_command}\t#{pane_title}", encoding="utf-8")
         seats = []
         if r.returncode == 0:
             for ln in r.stdout.splitlines():
-                parts = ln.split("\t")
+                parts = ln.split("\t", 2)
                 if len(parts) >= 3:
                     seats.append({"seat": parts[0], "cmd": parts[1],
                                   "title": parts[2]})
