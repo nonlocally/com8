@@ -1,6 +1,7 @@
 """One Antigravity CLI conversation turn with explicit, verified continuation."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -19,21 +20,36 @@ def local_agy():
     return shutil.which("agy", path=os.pathsep.join(paths))
 
 
+def finite_number(text):
+    number = float(text)
+    if not math.isfinite(number):
+        raise RunError("non-finite number in Antigravity output")
+    return number
+
+
 def completed_turn(stream, workspace, model, parent):
     """Require one init and terminal result, including on a provider resume."""
     session = found_model = answer = None
     for line in stream:
         if not line.strip():
             continue
-        row = json.loads(line, object_pairs_hook=unique_fields)
+        row = json.loads(line, object_pairs_hook=unique_fields,
+                         parse_constant=finite_number, parse_float=finite_number)
         if not isinstance(row, dict) or answer is not None:
             raise RunError("unexpected Antigravity output")
         kind = row.get("event")
+        # A tagged event has exactly one payload. A tool step may report a
+        # failed action inside an otherwise successful conversation turn.
+        if (kind not in ("init", "step_update", "result")
+                or {"init", "step_update", "result"}.intersection(row) != {kind}
+                or row.get("error") is not None
+                or ("status" in row and (kind != "result" or row["status"] != "SUCCESS"))):
+            raise RunError("contradictory Antigravity event")
         if session is None:
             session = row.get("conversation_id")
             info = row.get("init")
             if (kind != "init" or not valid_thread(session) or not isinstance(info, dict)
-                    or info.get("conversation_id", session) != session
+                    or info.get("error") is not None or info.get("conversation_id", session) != session
                     or (parent and session != parent["conversation_id"])):
                 raise RunError("missing or different Antigravity conversation")
             cwd = info.get("cwd")
@@ -54,7 +70,8 @@ def completed_turn(stream, workspace, model, parent):
             raise RunError("event from a different Antigravity conversation")
         if kind == "result":
             n = data.get("num_turns")
-            if (data.get("status") != "SUCCESS" or not nonempty(data.get("response"))
+            if (data.get("status") != "SUCCESS" or data.get("error") is not None
+                    or not nonempty(data.get("response"))
                     or type(n) is not int or n != (parent["num_turns"] + 1 if parent else 1)):
                 raise RunError("no successful Antigravity turn")
             answer = dict(conversation_id=session, num_turns=n,

@@ -73,6 +73,30 @@ if mode == "missing-permission":
     del init["init"]["permission_mode"]
 if mode == "wrong-permission":
     init["init"]["permission_mode"] = "auto"
+if mode == "mixed-step":
+    step["result"] = dict(result["result"], conversation_id=OTHER)
+if mode == "mixed-init":
+    init["step_update"] = step["step_update"]
+if mode == "mixed-result":
+    result["init"] = init["init"]
+if mode == "outer-status":
+    result["status"] = "ERROR"
+if mode == "outer-error":
+    step["error"] = {}
+if mode == "init-error":
+    init["init"]["error"] = "provider rejected"
+if mode == "result-error":
+    result["result"]["error"] = "provider rejected"
+if mode == "result-empty-error":
+    result["result"]["error"] = ""
+if mode == "nan":
+    result["result"]["usage"] = {"tokens": float("nan")}
+if mode == "infinity":
+    init["init"]["invalid"] = float("-inf")
+if mode == "overflow":
+    result["result"]["duration_seconds"] = "too-big"
+if mode == "tool-denied":
+    step["step_update"].update(step_type="tool_call", state="ERROR", error="permission denied")
 if mode == "malformed":
     result["result"] = ["SUCCESS"]
 
@@ -93,6 +117,8 @@ if mode == "duplicate-key":
     print('{"event":"unrelated",' + json.dumps(result)[1:])
 elif mode == "duplicate-nested-key":
     print(json.dumps(result).replace('"status":', '"status":"ERROR","status":'))
+elif mode == "overflow":
+    print(json.dumps(result).replace('"too-big"', "1e400"))
 elif mode != "partial":
     send(result)
 if mode == "duplicate-result":
@@ -218,6 +244,20 @@ class AgyRunTest(unittest.TestCase):
                 self.assertEqual(self.request(mode, rc=1), failure)
                 self.assertEqual(self.request(mode, "check", rc=1), failure)
         self.assertEqual(len(self.calls()), len(modes))
+
+    def test_contradictory_events_cannot_advance_the_head(self):
+        self.request("seed", "start")
+        modes = ("mixed-step", "mixed-init", "mixed-result", "outer-status", "outer-error",
+                 "init-error", "result-error", "result-empty-error", "nan", "infinity", "overflow")
+        for mode in modes:
+            with self.subTest(mode=mode):
+                failure = self.request(mode, "next", "--resume", "seed", mode=mode, rc=1)
+                self.assertEqual(self.request(mode, rc=1), failure)
+        self.assertEqual(self.request("valid", "next", "--resume", "seed")["num_turns"], 2)
+        self.assertEqual(len(self.calls()), len(modes) + 2)
+
+    def test_terminal_response_is_independent_of_tool_success(self):
+        self.assertEqual(self.request("denied", "next", mode="tool-denied")["status"], "completed")
 
     def test_resume_never_restarts_or_picks_a_different_conversation(self):
         self.request("seed", "start")
