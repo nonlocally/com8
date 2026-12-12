@@ -19,6 +19,10 @@ class RunError(Exception):
     pass
 
 
+class SessionBusy(RunError):
+    """Another process holds the per-session lock."""
+
+
 REQUEST_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 REQUEST_FIELDS = {"request_id", "status", "ok", "fingerprint", "dir", "resume"}
 
@@ -198,7 +202,7 @@ def session_lock(root, session):
     head = root / ("thread." + session + ".head")
     with lock(head.with_suffix(".lock")) as acquired:
         if not acquired:
-            raise RunError("another run or handoff owns this session")
+            raise SessionBusy("another run or handoff owns this session")
         yield head
 
 
@@ -363,7 +367,13 @@ def run(root, args, message, provider):
                     raise RunError(provider.key + " is unavailable on PATH")
                 prior_head = None
                 if parent:
-                    head = stack.enter_context(session_lock(root, parent[provider.session_key]))
+                    try:
+                        head = stack.enter_context(session_lock(root, parent[provider.session_key]))
+                    except SessionBusy as exc:
+                        # The previous answer may already be readable while
+                        # its runner still holds the lock. No turn has been
+                        # reserved here, so leave this follow-up ID reusable.
+                        return dict(record, status="failed", error_code="resume_busy", error=str(exc))
                     prior_head = current(head, parent, provider, changing=True)
                 workspace_id = workspace_identity(workspace, prior_head)
                 if workspace_id is None:
