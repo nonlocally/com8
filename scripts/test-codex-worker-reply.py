@@ -45,6 +45,8 @@ class WorkerReply(unittest.TestCase):
         end = dict(type="turn.completed")
         for body in ([turn, done, final], [turn, comment, start, update, done, comment, final]):
             self.assertEqual(self.check_events([thread, *body, end]), self.receipt)
+        with self.assertRaises(gate["Failure"]):
+            self.check_events([start, thread, turn, done, final, end])
         for case, body in (
             ("before turn", [start, turn, done, final]),
             ("late start", [turn, done, start, final]),
@@ -56,6 +58,34 @@ class WorkerReply(unittest.TestCase):
         ):
             with self.subTest(case=case), self.assertRaises(gate["Failure"]):
                 self.check_events([thread, *body, end])
+
+    def test_all_supplied_arguments_match_the_same_reply(self):
+        def events():
+            return [dict(type="thread.started", thread_id=THREAD), dict(type="turn.started"),
+                    dict(type="item.started", item=dict(self.item, status="in_progress")),
+                    dict(type="item.updated", item=dict(self.item, status="in_progress")),
+                    dict(type="item.completed", item=self.item),
+                    dict(type="item.completed", item=dict(type="agent_message", phase="final_answer", text="DONE")),
+                    dict(type="turn.completed")]
+
+        args = self.item["arguments"]
+        for phase in ("item.started", "item.updated", "item.completed"):
+            stream = events()
+            item = next(event["item"] for event in stream if event["type"] == phase)
+            with self.subTest(event=phase):
+                item["arguments"] = json.dumps(args, sort_keys=True)
+                self.assertEqual(self.check_events(stream), self.receipt)
+                del item["arguments"]
+                if phase == "item.completed":
+                    with self.assertRaises(gate["Failure"]):
+                        self.check_events(stream)
+                else:
+                    self.assertEqual(self.check_events(stream), self.receipt)
+                for bad in (None, "{", {}, dict(args, id="m_wrong"), dict(args, hub="other"),
+                            dict(args, message="changed"), json.dumps({**args, "from": "other"})):
+                    item["arguments"] = bad
+                    with self.assertRaises(gate["Failure"]):
+                        self.check_events(stream)
 
     def test_only_one_successful_tool_event_on_the_original_thread(self):
         self.assertEqual(self.check(), self.receipt)

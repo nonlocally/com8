@@ -58,6 +58,7 @@ def tool_receipt(lines, completed_turn, thread, hub, sent, sender, expected):
     # Reuse the release's strict turn and thread checks. Prose or a started
     # call alone cannot establish who submitted the reply.
     completed_turn(lines, thread)
+    expected_args = {"id": sent["id"], "from": "self", "hub": hub, "message": expected}
     active = False
     call_id = call = None
     for line in lines:
@@ -84,15 +85,20 @@ def tool_receipt(lines, completed_turn, thread, hub, sent, sender, expected):
         if call_id is not None:
             require(call_id == item["id"] and kind != "item.started", "expected one bus_reply call")
         call_id = item["id"]
+        # Starts and updates may omit arguments. A later valid completion
+        # cannot repair contradictory evidence in an earlier event.
+        if kind == "item.completed" or "arguments" in item:
+            args = item.get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except (ValueError, RecursionError):
+                    raise Failure("invalid model reply arguments") from None
+            require(args == expected_args, "unexpected model reply arguments")
         if kind == "item.completed":
             call = item
     require(call is not None, "expected one completed bus_reply call")
     item = call
-    args = item["arguments"]
-    if isinstance(args, str):
-        args = json.loads(args)
-    require(args == {"id": sent["id"], "from": "self", "hub": hub, "message": expected},
-            "unexpected model reply arguments")
     result = item.get("result") or {}
     content = result.get("content", [])
     require(item.get("status") == "completed" and not item.get("error") and not result.get("isError")

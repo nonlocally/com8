@@ -127,8 +127,10 @@ Require an attributed answer before relying on a handoff. See [Buses](BUSES.md).
   with a temporary MCP configuration exposing just the package's `bus_reply`.
   The model combines its remembered value and the queued value. The test
   requires one completed tool call during the turn, before the final answer.
-  An optional start must precede completion and identify the same call. The test
-  matches the completed tool call to the broker receipt and mailbox record,
+  A start or update must precede completion and identify the same call.
+  Completion must include the expected arguments. Starts and updates can
+  omit them, but any arguments they supply must match. The test matches
+  the completed tool call to the broker receipt and mailbox record,
   including the broker target, local mailbox registration, worker ID,
   integer correlation version, conversation, parent message and exact bytes.
   This requires explicit resume. It does not test automatic plugin discovery.
