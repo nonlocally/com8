@@ -204,11 +204,15 @@ def attribution(result):
             if key in result}
 
 
-def state_dir():
+def _bus_root_path():
     base = (os.environ.get("COMM_STATE")
             or os.environ.get("COMMUNICATE_STATE_DIR")
             or str(Path(os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")) / "communicate"))
-    root = Path(base) / "bus"
+    return Path(base) / "bus"
+
+
+def state_dir():
+    root = _bus_root_path()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.is_symlink() or root.stat().st_uid != os.getuid():
         raise BusError("bus state directory must be owned by this user")
@@ -602,6 +606,74 @@ def request(connection, op, **payload):
                        if isinstance(data, dict) else "invalid hub response")
     _record_hub_capabilities(url, data, protocol_header=protocol_header)
     return data
+
+
+# Reason codes of `bus status` health. Stable identifiers: scripts may match on them.
+#   credential_missing   no client.json in the bus state directory
+#   credential_unreadable client.json exists but cannot be read (permissions, I/O error)
+#   credential_corrupt   client.json is not a valid connection document
+#   state_dir_new        the bus state directory did not exist before this call, so state was
+#                        probably not restored yet (or this is a first run)
+#   no_hub_selected      client.json is valid but names no usable default hub
+#   hub_unreachable      the selected hub did not answer (network, timeout, HTTP 5xx)
+#   hub_rejected         the selected hub answered 401/403: the credential is refused
+#   worker_stale         the worker is running but its heartbeat is old
+#   worker_not_running   no worker is alive
+# Health: "ok" nothing to report; "degraded" something that may heal by itself is wrong
+# (retrying later is reasonable); "failed" a human or a re-enrolment is needed.
+_FAILED_REASONS = frozenset({"credential_unreadable", "credential_corrupt", "no_hub_selected", "hub_rejected"})
+
+
+def credential_state():
+    """Classify the client credential file without ever returning its contents.
+
+    Returns (code, cfg): code is None when the file is a usable connection
+    document, else one of credential_missing, credential_unreadable, credential_corrupt.
+    """
+    path = _bus_root_path() / "client.json"
+    try:
+        raw = path.read_text()
+    except FileNotFoundError:
+        return "credential_missing", None
+    except OSError:
+        return "credential_unreadable", None
+    try:
+        cfg = json.loads(raw)
+    except ValueError:
+        return "credential_corrupt", None
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("connections", {}), dict):
+        return "credential_corrupt", None
+    cfg.setdefault("connections", {})
+    cfg.setdefault("default", None)
+    return None, cfg
+
+
+def classify_health(reasons):
+    """Fold reason codes into ok / degraded / failed."""
+    if not reasons:
+        return "ok"
+    return "failed" if any(r in _FAILED_REASONS for r in reasons) else "degraded"
+
+
+def hub_error_reason(exc):
+    """hub_rejected for an answer that refuses the credential, hub_unreachable otherwise."""
+    if getattr(exc, "http_status", None) in (401, 403):
+        return "hub_rejected"
+    return "hub_unreachable"
+
+
+def worker_reasons(observed):
+    if observed.get("worker_recent"):
+        return []
+    if observed.get("worker_alive") is False:
+        return ["worker_not_running"]
+    return ["worker_stale"]
+
+
+def with_health(result, reasons):
+    result["health"] = classify_health(reasons)
+    result["reasons"] = list(reasons)
+    return result
 
 
 def config():
@@ -3926,7 +3998,12 @@ def run(args):
     result = run_command(args)
     if args.command == "status" and isinstance(result, dict) and "worker" in result:
         # Both status forms pass the worker's own file through.
-        result.update(observed_worker(result["worker"]))
+        observed = observed_worker(result["worker"])
+        result.update(observed)
+        reasons = list(result.get("reasons", []))
+        if result.get("configured"):
+            reasons += worker_reasons(observed)
+        with_health(result, reasons)
     if args.command in ("list", "agents"):
         # The listing is the result; what happened to the worker goes to stderr.
         try:
@@ -4135,21 +4212,33 @@ def run_command(args):
         save_connection(conn)
         return {"ok": True, "hub": conn["url"]}
     if cmd == "status" and args.no_start:
-        cfg = config()
+        existed = _bus_root_path().is_dir()
+        cred, cfg = credential_state()
+        reasons = []
+        if cred:
+            reasons.append(cred)
+            if cred == "credential_missing" and not existed:
+                reasons.append("state_dir_new")
+            cfg = {"connections": {}, "default": None}
+        selected = None
         if args.hub == "local":
             selected = next((conn for conn in cfg["connections"].values() if conn.get("local")), None)
         else:
             url = validate_url(args.hub) if args.hub else cfg.get("default")
             selected = cfg["connections"].get(canonical_hub(cfg, url)) if url else None
+        if selected is None and not cred:
+            reasons.append("no_hub_selected")
         info = read_json(state_dir() / "worker.json", {})
         result = {"ok": True, "configured": selected is not None, "hub": selected["url"] if selected else None,
-                  "worker": info, "worker_recent": info.get("state") == "running" and time.time() - info.get("heartbeat_at", 0) < 15}
+                  "worker": info, "worker_recent": info.get("state") == "running" and time.time() - info.get("heartbeat_at", 0) < 15,
+                  "reasons": reasons}
         if selected:
             try:
                 snapshot = request(selected, "snapshot")
                 result.update(attribution(snapshot), reachable=True, server_id=snapshot["server_id"], buses=len(snapshot["buses"]))
             except BusError as exc:
                 result.update(reachable=False, error=str(exc))
+                result["reasons"].append(hub_error_reason(exc))
         return result
     if cmd == "inbox":
         return mailbox_inbox(args)
@@ -4174,7 +4263,7 @@ def run_command(args):
         return {**attribution(snapshot), "ok": True, "configured": True, "hub": conn["url"], "server_id": snapshot["server_id"],
                 "worker": info, "worker_recent": info.get("state") == "running" and
                 time.time() - info.get("heartbeat_at", 0) < 15,
-                "buses": len(snapshot["buses"])}
+                "buses": len(snapshot["buses"]), "reasons": []}
     if cmd == "create":
         return request(conn, "create", bus=args.bus)
     if cmd == "leave":

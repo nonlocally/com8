@@ -807,6 +807,28 @@ is running now. A worker that is gone while its file says `starting` or
 `running` is reported with `worker.state` `dead` and the file's word in
 `worker.recorded_state`, and `worker_recent` is false for it. Neither form of
 status starts the worker, and `bus status --no-start` starts nothing at all.
+
+### Health and reason codes
+
+Both forms of `bus status` add `health` (`ok`, `degraded` or `failed`) and `reasons`,
+a list of stable codes, to the existing fields. One reading is one observation:
+read `health` and `reasons` before deciding that anything is broken.
+
+| code | meaning | health |
+| --- | --- | --- |
+| `credential_missing` | no `client.json` in the bus state directory | degraded |
+| `state_dir_new` | the bus state directory did not exist before this call (state probably not restored yet, or a first run); only with `credential_missing` | degraded |
+| `credential_unreadable` | `client.json` exists but cannot be read | failed |
+| `credential_corrupt` | `client.json` is not a valid connection document (for example half written) | failed |
+| `no_hub_selected` | the credential file is valid but names no usable default hub | failed |
+| `hub_unreachable` | the hub did not answer (network, timeout, HTTP 5xx) | degraded |
+| `hub_rejected` | the hub answered HTTP 401/403: the credential is refused | failed |
+| `worker_stale` | a worker is alive but its heartbeat is old | degraded |
+| `worker_not_running` | no worker is alive | degraded |
+
+`degraded` means the condition can heal by itself, so trying again later is
+reasonable; `failed` needs a person or a new enrolment. The file's contents are
+never shown. Existing fields keep their meaning.
 `bus list` and `bus agents` start the worker again when it is gone, this device
 has an active registration on a connected hub, and no `bus stop` was asked for;
 a line on stderr says so and gives the last heartbeat. A stop made in the same
