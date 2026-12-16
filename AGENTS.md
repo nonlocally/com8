@@ -57,3 +57,12 @@ manifest lint alone is insufficient. See `docs/RELEASING.md`.
 
 Before publication, audit retained Git history as well as source and artifacts.
 Do not expose personal deployment details through universal instructions.
+
+## Trusted Computing Base (TCB) / Proof-Carrying Code & `neo4j-shared`
+
+This repository participates in the `nonlocally` **Trusted Computing Base (TCB) / Proof-Carrying Code** architecture (see org defaults in `nonlocally/.github`):
+
+- **Two-Pillar Layer 1 Ground Truth:** Only (1) machine-checked Lean 4 Locked Foundation Bundles derived from `Axiomatic-AI/AxQMLib` via `Englund-Garage/axiomatic-world-model` (zero `sorry`, per-theorem `#print axioms` subset of `{propext, Classical.choice, Quot.sound}`) and (2) **validated, externally tested executable code** (independent test suites, reference simulators, and falsification harnesses, plus explicitly named `TRUSTED-FFI` boundaries) form Layer 1 ground truth.
+- **Canonical Indexing in `neo4j-shared`:** Validated artifacts, proofs, validity regimes, and external test verdicts are indexed canonically in **`neo4j-shared`** via staged write-audit-publish only, reusing existing shared schema labels (`:MathObject`, `:LeanDeclaration`, `:Parameter`) and relationships (`:DERIVES_FROM`, `:BRIDGES_TO`, `:REALIZES`, `:VERIFIED_BY`, `:HAS_PARAMETER`, `:DEPENDS_ON`) with zero ad-hoc custom labels. Verification badges (`kernel_verified`, `externally_validated`, `:VERIFIED_BY`) must be earned from passing CI certificates or external test runs; uncertified items stay explicitly `unverified`.
+- **Closing Loopholes #1–#4:** Every downstream specification, document claim, or agent proposal sits in untrusted Layers 2–3 outside the TCB and must pass fail-closed checks for (1) non-vacuity and zero ad-hoc un-derived physics formulas, (2) cross-bundle validity-regime metadata and intersection, (3) domain-completeness checklists with explicit reasoned waivers plus external test parity, and (4) strict Layer 1 TCB boundary isolation.
+- **Role in TCB Ecosystem:** Agent messages and peer proposals carried over COM8 are untrusted Layer 2–3 traffic outside the TCB; binding contracts, proofs, and `neo4j-shared` promotions must clear fail-closed kernel/external-test gates (Loopholes #1–#4) before acceptance.
