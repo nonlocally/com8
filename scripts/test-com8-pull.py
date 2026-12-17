@@ -76,24 +76,26 @@ def late(self, name, sess=None):
     return drain(self, name, sess)
 com8.Com8._deliver_pending = late
 """
-# For a daemon started by start_changed_daemon: every identity's seat relay is on, and the keyboard it types into
-# writes each text it is given to the file named here, one JSON line each.
+# For a daemon started by start_changed_daemon: bind an observed fixture seat through the usual --relay path.
+# The keyboard writes each text it is given to the file named here, one JSON line each.
 RELAY_TO = """
 import json
 typed = %r
-via_seat = com8.Com8._deliver_via_seat
-def relayed(self, name, ent, *rest):
-    return via_seat(self, name, dict(ent, seat="%%9", seat_relay=True), *rest)
-com8.Com8._deliver_via_seat = relayed
 class Keyboard:
+    def pane_identity(self, seat):
+        return {"seat": seat, "pane_pid": 310, "tmux_server": {"pid": 300, "socket_path": "/fixture/tmux"}}
+    def measure(self, seat):
+        return {"driver": "tmux", "handle": seat, "state": "idle", "measured_at": time.time()}
     def is_agent_seat(self, seat):
         return True
     def state(self, seat):
         return "idle"
-    def send(self, seat, text):
+    def send(self, seat, text, *, relay_guard):
+        assert relay_guard()
         with open(typed, "a") as f:
             f.write(json.dumps(text) + "\\n")
-        return {"ok": True}
+        return {"ok": True, "sent": True, "enter_acknowledged": True,
+                "screen_changed": True, "delivery_verified": False}
 com8.Com8._seat_drv = lambda self: Keyboard()
 """
 # For a daemon started by start_changed_daemon after RELAY_TO: the keyboard waits before it types until the file named
@@ -103,12 +105,12 @@ HELD_KEYBOARD = """
 import os
 waiting, gate = %r, %r
 typing = Keyboard.send
-def held(self, seat, text):
+def held(self, seat, text, *, relay_guard):
     with open(waiting, "w") as f:
         f.write("waiting")
     while not os.path.exists(gate):
         time.sleep(0.05)
-    return typing(self, seat, text)
+    return typing(self, seat, text, relay_guard=relay_guard)
 Keyboard.send = held
 """
 # For a daemon started by start_changed_daemon: a message for "newcomer" is stored the moment that name is listed as
@@ -516,12 +518,13 @@ class PullTest(unittest.TestCase):
         self.assertLess(time.monotonic() - began, 25)
 
     def test_a_pull_is_refused_for_an_identity_whose_mail_goes_elsewhere(self):
-        for change, said in (({"seat": "%0", "seat_relay": True}, "typed into its seat"),
+        pane = {"seat": "%0", "pane_pid": 310, "tmux_server": {"pid": 300, "socket_path": "/fixture/tmux"}}
+        for change, said in (({"seat": "%0", "seat_relay": True, "relay_pane": pane}, "typed into its seat"),
                              ({"boxed": True}, "pushed to its container"),
                              ({"kind": "proxy", "home": "elsewhere"}, "not claimed here")):
             with self.subTest(change=change):
                 self.restart_daemon({"seat": None, "seat_relay": False, "boxed": False, "kind": "local",
-                                     "home": None, **change})
+                                     "relay_pane": None, "home": None, **change})
                 proc = self.run_com8("wait", "reader", "--unread", "--timeout", "1", "--json")
                 answer = json.loads(proc.stdout)
                 self.assertFalse(answer["ok"])
@@ -1217,6 +1220,7 @@ class PullTest(unittest.TestCase):
     def test_a_push_that_runs_after_the_name_has_left_here_delivers_nothing(self):
         typed, gate = self.temp / "typed.jsonl", self.temp / "go"
         self.start_changed_daemon(RELAY_TO % str(typed) + LATE_DRAIN % str(gate))
+        self.com8("seat", "bind", "%9", "reader", "--relay")
         # The send stores the message and starts its push, which waits at the gate; so do the ticks.
         sender = subprocess.Popen([COMM, "com8", "send", "reader", "pushed too late", "--from", "writer"], env=self.env,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1233,6 +1237,7 @@ class PullTest(unittest.TestCase):
     def test_a_relay_that_typed_the_older_mail_a_moved_name_brought_ends_its_notice(self):
         typed = self.temp / "typed.jsonl"
         self.start_changed_daemon(RELAY_TO % str(typed))
+        self.com8("seat", "bind", "%9", "reader", "--relay")
         self.assertTrue(self.control({"op": "arrive", "name": "reader", "staged": self.staged(), "cursor": None})["ok"])
         self.wait_for(lambda: self.lines_in(typed) == 3 and self.undelivered() == 0, "the relay did not type the mail the name brought")
         self.assertFalse((self.temp / "state/com8/mail/reader/.earlier").exists(),
@@ -1247,6 +1252,7 @@ class PullTest(unittest.TestCase):
         first.close()  # not acknowledged: the notice stays open
         typed = self.temp / "typed.jsonl"
         self.start_changed_daemon(RELAY_TO % str(typed))
+        self.com8("seat", "bind", "%9", "reader", "--relay")
         self.send("typed by the relay")
         self.wait_for(lambda: self.lines_in(typed) == 1 and self.undelivered() == 0, "the relay did not type the new message")
         self.assertIn("typed by the relay", typed.read_text())
@@ -1275,6 +1281,7 @@ class PullTest(unittest.TestCase):
         # The relay holds the name's lock until the gate opens, and a depart waits two seconds for it here.
         self.start_changed_daemon(RELAY_TO % str(typed) + HELD_KEYBOARD % (str(waiting), str(gate))
                                   + "com8.Com8.DEPART_WAIT_S = 2.0\n")
+        self.com8("seat", "bind", "%9", "reader", "--relay")
         self.com8("link", "elsewhere", "--sock", str(self.temp / "elsewhere.sock"))
         sender = subprocess.Popen([COMM, "com8", "send", "reader", "typed as the name moves", "--from", "writer"],
                                   env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

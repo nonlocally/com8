@@ -133,7 +133,7 @@ single fact is what makes cross-device peering possible without touching Claude.
 | Claude bridge | `ssh -L`/`-R` mirror both sockets to identical paths; plant each sidecar on the other host; supervise + re-plant. A remote session becomes a native peer. |
 | Codex peer | A daemon binds a `cc-socks` socket, plants a self-maintained sidecar, and backs the socket with `codex exec`. Codex becomes a native peer. |
 | Router | Aggregates all sidecars into one `name → {type, device, socket}` table; `route` resolves a name and writes the socket — same verb for any agent kind. |
-| Wake | Periodically routes a message to an agent by name (a message to an idle/finished session resumes it → a wake-up). |
+| Wake | Periodically routes a message by name. Whether it starts another turn depends on the [receiving client](IDLE-CONTINUITY.md). |
 
 Everything is the same primitives Claude already trusts: sidecar files, unix
 sockets, newline-JSON. The only new ingredient is an SSH tunnel that makes a

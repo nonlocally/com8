@@ -56,6 +56,8 @@ wait $ASKPID 2>/dev/null
 if [ "$(jget ok < "$T/ask1.json")" = "True" ]; then ok "ask returned ok"; else bad "ask returned ok"; fi
 if [ "$(jget reply < "$T/ask1.json")" = "the answer is 4" ]; then ok "ask returned the correlated reply"; else bad "ask returned reply (got: $(cat "$T/ask1.json"))"; fi
 
+if [ "$(jget strict < "$T/ask1.json")" = False ] && [ "$(jget reply_mode < "$T/ask1.json")" = explicit ]; then ok "ordinary token reply reports explicit mode"; else bad "ordinary token reply mode"; fi
+
 echo "== ask — natural reply (best-effort, no token) resolves oldest pending"
 ( "$COMM" com8 ask target "ping?" --from asker --timeout 12 --json > "$T/ask2.json" 2>/dev/null ) &
 ASKPID=$!
@@ -64,6 +66,8 @@ sleep 1
 "$COMM" com8 send asker "pong (natural)" --from target >/dev/null 2>&1
 wait $ASKPID 2>/dev/null
 if grep -q 'pong (natural)' "$T/ask2.json"; then ok "natural reply resolved the ask"; else bad "natural reply resolved ask (got: $(cat "$T/ask2.json"))"; fi
+
+if [ "$(jget strict < "$T/ask2.json")" = False ] && [ "$(jget reply_mode < "$T/ask2.json")" = natural ]; then ok "plain mail reports natural mode"; else bad "plain mail mode"; fi
 
 echo "== ask — timeout returns cleanly"
 start=$SECONDS

@@ -48,7 +48,9 @@ class AntigravityPluginTest(unittest.TestCase):
     def test_the_tools_the_mailbox_skill_names_are_offered_without_a_search(self):
         tools = load("mcp_config.json")["mcpServers"]["communicate"]["tools"]
         skill = (PLUGIN / "skills/communicate-antigravity/SKILL.md").read_text()
-        named = sorted(set(re.findall(r"`((?:com8|bus)_[a-z_]+)`", skill)))
+        named = sorted(set(re.findall(r"`((?:com8|bus|agy)_[a-z_]+)`", skill)))
+        self.assertIn("agy_run", named)
+        self.assertIn("agy_result", named)
         self.assertIn("com8_wait", named)
         self.assertIn("com8_reply", named)
         self.assertIn("bus_wait", named)

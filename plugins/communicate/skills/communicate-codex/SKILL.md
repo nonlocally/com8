@@ -1,9 +1,9 @@
 ---
 name: communicate-codex
-description: Register this Codex session on a bus, or talk to Codex agents through the existing-session queue and headless lanes. Use for Codex bus registration, messaging, queueing into an open session, synchronous headless answers, or presenting a separate Codex peer.
+description: Register this Codex session on a bus, queue messages to an existing session, run a bounded local task, recover its answer, resume an exact worker thread, or present a separate Codex peer.
 ---
 
-# communicate-codex — the three Codex lanes
+# communicate-codex — sessions and headless tasks
 
 For bus discovery or registration, first inspect
 `communicate bus status --no-start --json` and use its configured hub. An
@@ -20,12 +20,56 @@ shell if MCP lacks that environment. `CODEX_SESSION_ID` may differ and is not
 the queue target. Verify the returned ID in `communicate bus agents --json`.
 Its status is queueable, not proof that the thread is actively processing a turn.
 Read `communicate-bus` for the dashboard and membership-scoped sending.
-Never start a `codex peer` or `codex ask` to satisfy "register yourself".
+Never launch another worker to satisfy "register yourself".
 
-For the legacy socket/SSH lane, communicate offers three primitives. Choose
-by where you want the conversation to live.
+## Run a bounded local task and recover its answer
 
-## Lane 1 — `codex queue`: into an EXISTING session (async)
+Use `codex_run` for one read-only Codex task without a terminal seat. Supply
+`request_id`, an absolute `dir` and `message` with the question, scope and required
+evidence. Choose a fresh ID for each turn and save it before calling. Use 1–64
+letters, digits, underscores or hyphens, starting with a letter or digit.
+This path requires a signed-in local Codex CLI supporting `--ignore-user-config`.
+Local native commands and new Codex bus registrations search `COMM_CODEX_PATH`
+first, then the caller's `PATH`, then the usual local and standalone install
+directories. Existing registrations retain the executable they probed.
+It skips the user's configuration. Pass a Codex model ID as `model` and
+a supported reasoning level as `effort` when needed. Both are optional.
+Check the active MCP schema first. Older servers can silently ignore new
+fields. Compare `requested_model` and `requested_effort` with the choices
+you sent. They record the request only. The CLI equivalents are `--model`
+and `--effort`. Repeat desired choices on each resume and preserve them
+when replaying an ID. Named profiles and connections require another route.
+
+```sh
+communicate codex run --request-id review-1 --dir "$PWD" --timeout 120 --stdin <<'TASK'
+Read the tests and identify one untested failure. Cite the file and line.
+TASK
+communicate codex result --request-id review-1
+communicate codex run --request-id review-2 --dir "$PWD" --resume review-1 -- "Propose one test for that failure."
+```
+
+After a disconnect, use `codex_result` with the original `request_id`. Check
+`status` for `completed` before reporting the `reply`. Replaying the same task
+with its ID returns saved status, including failures. For a follow-up,
+pass the latest completed request ID as `resume` and a fresh `request_id` in the same
+directory. Continue one turn at a time. A failed resume never starts over.
+
+Before opening the thread in a terminal, check `native_owner` with
+`provider=codex` and the completed `request_id`. Require native ownership,
+`workspace_bound: true` and the original directory. With the latest ID,
+call `native_handoff` once. Verify the transferred thread
+and directory before using `terminal_argv`. This ends native resume for
+that thread. If uncertain, reconcile the pending task. Use a fresh thread
+and an explicit summary to return to native work.
+
+Registration is separate. To publish this worker when requested, inspect
+`bus_status`, then call `bus_register` with the requested bus, `kind` set to
+`codex` and `session` set to the returned `thread_id`. Verify the returned
+agent ID on that bus. A queueable worker may need an explicit resume.
+
+## Legacy socket and SSH commands
+
+### `codex queue` sends to an existing session
 
 ```sh
 communicate codex queue <device> <session-name|uuid> "<message>"
@@ -42,7 +86,7 @@ communicate codex queue <device> <session-name|uuid> "<message>"
   `~/.codex/sessions/YYYY/MM/DD/rollout-*<thread-id>.jsonl` (look for the
   trailing `agent_message` / `task_complete` records).
 
-## Lane 2 — `codex ask`: fresh headless answer (sync)
+### `codex ask` waits for a headless answer
 
 ```sh
 communicate codex ask <device> [--dir D] [--thread NAME] [--new] [--auto] [--model M] "<question>"
@@ -50,13 +94,14 @@ communicate codex ask <device> [--dir D] [--thread NAME] [--new] [--auto] [--mod
 
 - Runs `codex exec --json` (message passed on stdin — quotes/newlines safe),
   prints the final answer on stdout.
-- **Continuity**: the thread id is cached per (device, thread-label); the next
-  ask with the same label resumes the same conversation. `--new` starts over;
+- **Continuity**: the thread id is cached per (device, thread-label). The next
+  ask can start over if resume fails. Prefer `codex_run` when the exact local
+  thread matters. `--new` starts over;
   `communicate codex forget <device|all>` clears the cache.
 - **Sandbox**: read-only by default (converses, reads, never edits). `--auto`
   opts into workspace-write. `--dir` sets the working directory.
 
-## Lane 3 — `codex peer`: Codex as a ListAgents peer (async, replies back)
+### `codex peer` creates a ListAgents peer
 
 ```sh
 communicate codex peer <device> [name]     # e.g. codex-studio
@@ -67,7 +112,7 @@ Stands up a small adapter: socket + sidecar, so the name appears in
 `ListAgents`/`communicate agents` like any Claude peer. Each inbound message
 runs a `codex ask` behind the scenes and the answer is written BACK to the
 sender's socket. Note: the peer owns its own headless thread — it is not
-attached to the target's existing thread (that's Lane 1's job).
+attached to the target's existing thread. Use `codex queue` for that.
 
 ## Getting a reply back (closing the queue lane's loop)
 

@@ -9,11 +9,34 @@ import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const entry = process.env.COM8_MCP_TEST_ENTRY || path.join(root, "packages/communicate/src/cli.mjs");
-const cli = path.join(root, "bin/communicate");
+const cli = process.env.COM8_TEST_CLI || path.join(root, "bin/communicate");
+// Check the selected package's result guard independently of the daemon.
+const { TOOLS } = await import(new URL("./serve.mjs", pathToFileURL(entry)));
+const strictTool = TOOLS.find((t) => t.name === "com8_ask_strict");
+const check = (target, from, via, changes = {}) => {
+  const row = { ok: true, strict: true, correlated: true, reply_mode: "explicit",
+    target, from, via, local_device: "Home", corr: "request", reply: "answer", ...changes };
+  const out = JSON.stringify(row);
+  assert.equal(strictTool.result(out, { target }), out);
+};
+check("bob@Home", "bob", null);
+check("bob", "bob", "east");
+check("bob@east", "bob", "east");
+check("bob@lab", "bob@lab", "lab");
+for (const change of [{ via: "west" }, { via: null }, { local_device: "east" }, { local_device: undefined },
+  { from: "bob@west" }, { from: "alice" }, { target: "alice" }, { corr: "bad id" },
+  { strict: 1 }, { correlated: false }, { reply_mode: "natural" }, { via: undefined }, { corr: "" }, { reply: " " }]) {
+  assert.throws(() => check("bob@east", "bob", "east", change), /No verified strict reply/);
+}
+for (const via of ["@@", "east/other", " upper "]) {
+  assert.throws(() => check("bob", "bob", via), /No verified strict reply/);
+}
+assert.equal(strictTool.argv({ target: "bob", from: "alice", message: "literal", strict: false })[1], "ask-strict");
+console.log("PASS: the named tool requires the strict CLI operation and rejects unverified route or reply fields");
 const temp = realpathSync(mkdtempSync(path.join("/tmp", "c8mcp-tok-")));
 const bin = path.join(temp, "bin");
 for (const d of ["bin", "canary", "sessions", "sockets", "claude", "codex", "data", "tmux"]) mkdirSync(path.join(temp, d));
@@ -86,6 +109,82 @@ try {
     assert.match(text, /letters, digits and \. _ -/);
   }
   const tools = (await rpc("tools/list", {})).result.tools;
+  assert.equal(tools.find((t) => t.name === "com8_ask").inputSchema.properties.strict.type, "boolean");
+  const named = tools.find((t) => t.name === "com8_ask_strict");
+  assert(named, "strict assignments need a separate tool name");
+  assert(!named.inputSchema.required.includes("strict"));
+  const untouched = async () => Promise.all(["alice", "bob"].map(async (name) => (await tool("com8_inbox", { name })).text));
+  const before = await untouched();
+  for (const target of ["--timeout", "--from", "--", "bob@east@west"]) {
+    for (const name of ["com8_ask", "com8_ask_strict"]) {
+      const rejected = await tool(name, { target, from: "alice", message: "no reroute", strict: true, timeout: 1 });
+      assert(rejected.refused, rejected.text);
+      assert.match(rejected.text, /target/);
+    }
+  }
+  const invalid = await tool("com8_ask_strict", { target: "bob", from: "alice", message: "no downgrade", strict: false, timeout: 1 });
+  assert(invalid.refused, invalid.text);
+  assert.deepEqual(await untouched(), before, "invalid strict requests must not dispatch");
+  const seed = await tool("com8_send", { target: "bob", from: "alice", message: "earlier mail" });
+  assert(!seed.refused, seed.text);
+  const send = async (name, args) => {
+    const result = await tool(name, args);
+    assert(!result.refused, result.text);
+  };
+  for (const [name, options, message, target] of [
+    ["com8_ask_strict", {}, "--strict", "bob@fixture"],
+    ["com8_ask", { strict: true }, "--timeout", "bob"],
+  ]) {
+    const strict = tool(name, { target, from: "alice", message, timeout: 15, ...options });
+    let request;
+    for (let i = 0; i < 50 && !request; i++) {
+      const mail = await tool("com8_inbox", { name: "bob" });
+      assert(!mail.refused, mail.text);
+      const question = mail.text.trim().split("\n").filter(Boolean).map(JSON.parse)
+        .find((row) => row.text.startsWith(message + "\n"));
+      request = question?.text.match(/com8 reply ([^\s\\]+)/)?.[1];
+      if (!request) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert(request, message + " must reach the addressed mailbox");
+    await send("com8_send", { target: "alice", from: "bob", message: "unrelated plain mail" });
+    await send("com8_reply", { token: request.split("~")[1], from: "bob", message: "bare ID" });
+    await send("com8_reply", { token: request.replace("alice@", "bob@"), from: "bob", message: "wrong asker" });
+    await send("com8_reply", { token: request, from: "alice", message: "wrong sender" });
+    await send("com8_reply", { token: request, from: "bob", message: "matched" });
+    const outcome = await strict;
+    assert(!outcome.refused, outcome.text);
+    const verified = JSON.parse(outcome.text);
+    assert.equal(verified.reply, "matched");
+    assert.equal(verified.from, "bob");
+    assert.equal(verified.reply_mode, "explicit");
+    assert.equal(verified.strict, true);
+    assert.equal(verified.correlated, true);
+    assert.equal(verified.target, target);
+    if (target.includes("@")) assert.equal(verified.local_device, "fixture");
+    assert.equal(verified.via, null);
+    assert(request.endsWith("~" + verified.corr));
+    console.log("PASS: " + name + " ignores plain mail, partial tokens and the wrong declared sender");
+  }
+  for (const options of [{}, { strict: false }]) {
+    const marker = "ordinary-" + String(options.strict);
+    const waiting = tool("com8_ask", { target: "bob", from: "alice", message: marker, timeout: 15, ...options });
+    let arrived = false;
+    for (let i = 0; i < 50 && !arrived; i++) {
+      arrived = (await tool("com8_inbox", { name: "bob" })).text.includes(marker);
+      if (!arrived) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert(arrived, marker);
+    await send("com8_send", { target: "alice", from: "bob", message: "plain update" });
+    const result = await waiting;
+    assert(!result.refused, result.text);
+    const ordinary = JSON.parse(result.text);
+    assert.equal(ordinary.reply, "plain update");
+    assert.equal(ordinary.strict, false);
+    assert.equal(ordinary.correlated, false);
+    assert.equal(ordinary.reply_mode, "natural");
+    assert.equal(ordinary.target, "bob");
+  }
+  console.log("PASS: default and explicit false retain ordinary replies and mark them uncorrelated");
   assert(tools.find((t) => t.name === "com8_reply").inputSchema.properties.token.pattern, "com8_reply publishes its token rule");
   assert.equal(tools.find((t) => t.name === "codex_queue").inputSchema.properties.session.pattern, "^[A-Za-z0-9._-]+$",
     "codex_queue publishes its session rule");

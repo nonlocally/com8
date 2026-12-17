@@ -140,7 +140,7 @@ const TOOLS: Tool[] = [
   },
   {
     name: "seat_send",
-    description: "Type into a seat (sanitized; separate verified Enter). seat may be device:pane.",
+    description: "Type into a seat, optionally on device:pane. An identical screen leaves submission unknown. Screen changes alone cannot confirm delivery. Check the task result. Never resend automatically.",
     schema: { seat: z.string(), text: z.string() },
     run: (a) => call({ op: "seat", sub: "send", seat: a.seat, text: a.text }, { timeoutMs: 30_000 }),
   },

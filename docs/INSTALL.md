@@ -14,7 +14,9 @@ open a fresh session and ask your agent to create peers, send messages, or
 coordinate work. See the [Quickstart](QUICKSTART.md) for examples and
 [Homebrew](#homebrew) below for upgrades and removal.
 
-You can also install from the [COM8 0.7.1 release archive](https://github.com/nonlocally/com8/releases/tag/v0.7.1).
+You can also install a [published release archive](https://github.com/nonlocally/com8/releases).
+The examples below use the [0.8.0 candidate](RELEASE-CANDIDATE.md).
+For a published build, substitute the version listed with its assets.
 
 ## Requirements
 
@@ -39,14 +41,16 @@ repository can fail on paths that contain it.
 
 ## Get the archive
 
-The release provides `com8-VERSION.tar.gz` and its matching `.sha256` file.
-Download both, then verify the archive before extracting it:
+A published release provides `com8-VERSION.tar.gz` and its matching
+`.sha256` file. Run the downloads only for a version listed on the releases
+page. For an unreleased candidate, start with the reviewed archive and its
+checksum and skip the two download commands.
 
 ```sh
-curl -fLO https://github.com/nonlocally/com8/releases/download/v0.7.1/com8-0.7.1.tar.gz
-curl -fLO https://github.com/nonlocally/com8/releases/download/v0.7.1/com8-0.7.1.tar.gz.sha256
-shasum -a 256 -c com8-0.7.1.tar.gz.sha256
-tar -xzf com8-0.7.1.tar.gz
+version=0.8.0
+curl -fLO "https://github.com/nonlocally/com8/releases/download/v$version/com8-$version.tar.gz"
+curl -fLO "https://github.com/nonlocally/com8/releases/download/v$version/com8-$version.tar.gz.sha256"
+shasum -a 256 -c "com8-$version.tar.gz.sha256" && tar -xzf "com8-$version.tar.gz"
 ```
 
 The archive contains the CLI, the MCP server, the plugin, the daemon, and its
@@ -60,7 +64,7 @@ to a machine over SSH installs exactly like a downloaded one.
 For Homebrew, run `com8 setup`. From an extracted archive, use:
 
 ```sh
-./com8-0.7.1/bin/com8 setup
+./com8-0.8.0/bin/com8 setup
 ```
 
 With no flags in an interactive terminal, `setup` guides you through the clients,
@@ -73,13 +77,13 @@ For automation or a selection you already know, use explicit flags:
 
 ```sh
 # Preview only: no downloads, login, package installation or configuration writes.
-./com8-0.7.1/bin/com8 setup --install-missing --claude --codex --terminal --mesh --dry-run
+./com8-0.8.0/bin/com8 setup --install-missing --claude --codex --terminal --mesh --dry-run
 
 # Apply that selection; omit either client or profile you do not want.
-./com8-0.7.1/bin/com8 setup --install-missing --claude --codex --terminal --mesh --yes
+./com8-0.8.0/bin/com8 setup --install-missing --claude --codex --terminal --mesh --yes
 
 # CLI-only configuration, including on a server:
-./com8-0.7.1/bin/com8 setup --no-clients --no-service
+./com8-0.8.0/bin/com8 setup --no-clients --no-service
 ```
 
 Add `--ghostty` on macOS to select the application, the configured Nerd Font,
@@ -627,7 +631,7 @@ If you installed optional profiles, remove their configuration separately with
 ```sh
 com8 upgrade --check                    # active, launcher and latest versions; changes nothing
 com8 upgrade                            # move to the latest published release
-/path/to/com8-0.7.1/bin/com8 update     # or update from an archive you verified yourself
+/path/to/com8-0.8.0/bin/com8 update     # or update from an archive you verified yourself
 com8 rollback --dry-run
 com8 rollback
 com8 uninstall --claude                 # remove only this client's registration
@@ -692,9 +696,9 @@ a `noexec` mount works. If the default folder is too small or shared, point
 
 ```sh
 com8 upgrade --dry-run                  # download and verify, then run the new release's update --dry-run
-com8 upgrade --version 0.7.1            # a specific release
+com8 upgrade --version 0.8.0            # once this version is published
 com8 upgrade --version 0.7.0 --allow-downgrade
-com8 upgrade --version 0.7.1 --reinstall  # 0.7.1 again, when 0.7.1 is the active release
+com8 upgrade --version 0.8.0 --reinstall  # reinstall the published version when it is active
 com8 upgrade --no-clients               # client and service flags pass to the new release's update
 ```
 
@@ -930,7 +934,7 @@ PATH. The active release's `setup` prints the same findings for `com8` (not
 When the launcher you ran belongs to another copy (an archive before its setup,
 a Homebrew keg, or an older launcher that handed `version` to the active
 release), the same line adds that copy's version and place, for example
-`COM8 0.7.1 (<commit>) (active) - this launcher is COM8 0.6.0 at
+`COM8 0.8.0 (<commit>) (active) - this launcher is COM8 0.6.0 at
 /opt/homebrew/Cellar/com8/0.6.0/libexec`, and a note on stderr says what the
 difference means.
 
