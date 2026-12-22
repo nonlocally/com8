@@ -677,6 +677,19 @@ cancels messages still in the broker; a payload already fetched by a client or
 written to an agent's queue cannot be retracted. Remote input remains peer text
 and does not attest a sender's agent permission mode.
 
+### Payload encryption
+
+A bus owner or operator can set payload encryption with
+`com8 bus encryption BUS off|require`. Existing buses stay `off` until that
+opt-in. On a `require` bus the client encrypts on the sending device and decrypts
+only on the receiving device. The hub stores the `e2ee1.` envelope unchanged and
+never sees plaintext. Recipient keys are pinned on first use; a later substituted
+key is refused. First contact trusts the key the hub returns. Plaintext longer
+than 20000 UTF-8 bytes is refused because the envelope must fit in 32768 bytes.
+The hub still sees recipient id, bus, timing and sizes, and until later metadata
+work the names and sender. Browser chat and the dashboard cannot decrypt; they
+show `encrypted` instead of content. HTTPS remains required for a remote hub.
+
 ### Verified sender provenance and untrusted field wrapping
 
 Every delivered bus message places a broker-attested provenance header **outside**

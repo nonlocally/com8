@@ -1,0 +1,24 @@
+{
+  "suite": "X25519-HKDF-SHA256-CHACHA20-HMAC-SHA256",
+  "cases": [
+    {
+      "plaintext": "known-answer-plaintext",
+      "recipient_private_pem": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VuBCIEIEA5z/Ae3hZV0pHiPVNZLqC3uMxYD015Z+8hjaN57CVn\n-----END PRIVATE KEY-----\n",
+      "ephemeral_private_pem": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VuBCIEIECvo7Hyl2zAjPfy4nucQro5Dr2okfh9XpQ8LR3QVFVa\n-----END PRIVATE KEY-----\n",
+      "sender_signing_private": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACB6tCrCYDxjn+0Hj2eiHVDey7Kt6wbcjgnce6jDGtT+pwAAAJAU/MXFFPzF\nxQAAAAtzc2gtZWQyNTUxOQAAACB6tCrCYDxjn+0Hj2eiHVDey7Kt6wbcjgnce6jDGtT+pw\nAAAEAVZrqLnstnhQvi94fiLJJuUraipTyMvVsZGb0Zt9S1mHq0KsJgPGOf7QePZ6IdUN7L\nsq3rBtyOCdx7qMMa1P6nAAAADWNvbTgtYnVzLWUyZWU=\n-----END OPENSSH PRIVATE KEY-----\n",
+      "sender_signing_public": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHq0KsJgPGOf7QePZ6IdUN7Lsq3rBtyOCdx7qMMa1P6n",
+      "recipient_public": "yLztJ4RnKfLHOYeFySw69Y3T-FFZUjQVje1xPrn6Vk4",
+      "recipient_kid": "2160259193404cf3",
+      "sender_kid": "0e6e781f259d835c",
+      "bus": "sealed",
+      "recipient": "a_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "sender": "a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "conversation": null,
+      "in_reply_to": null,
+      "nonce": "AAECAwQFBgcICQoLDA0ODw",
+      "envelope": "e2ee1.eyJidXMiOiJzZWFsZWQiLCJjb252ZXJzYXRpb24iOm51bGwsImN0IjoiYzREUmhYQ1lmUjFTVmlSa04wSzRNMWd5a1AxLVJnIiwiZW5jIjoiQ0RtUnVfdGFZQXUteDdnTW92dm1RWEVzZEg3OGE0R2hSSzJmeWd6YlBHQSIsImluX3JlcGx5X3RvIjpudWxsLCJraWQiOiIyMTYwMjU5MTkzNDA0Y2YzIiwibWFjIjoiOE16VGJnSVFITzI3WHlpSFhaTENCekhLNWg2MmNUZWU5NWhiV2tKUTh1byIsIm4iOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R3IiwicmVjaXBpZW50IjoiYV9iYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYiIsInNlbmRlciI6ImFfYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJzaWQiOiIwZTZlNzgxZjI1OWQ4MzVjIiwic2lnIjoiTFMwdExTMUNSVWRKVGlCVFUwZ2dVMGxIVGtGVVZWSkZMUzB0TFMwS1ZURk9TVlV3YkVoQlFVRkJRVkZCUVVGRVRVRkJRVUZNWXpOT2IweFhWbXROYWxVeFRWUnJRVUZCUVdkbGNsRnhkMjFCT0ZrMUwzUkNORGx1YjJneFVUTnpkWGx5WlFwelJ6TkpORW96U0hWdmQzaHlWUzl4WTBGQlFVRk9XVEk1ZEU5RE1XbGtXRTEwV2xSS2JGcFJRVUZCUVVGQlFVRkJSMk15YUdoT1ZFVjVRVUZCUVZWM1FVRkJRWFI2Q21NeVozUmFWMUY1VGxSVmVFOVJRVUZCUlVFeGMwOXpTalppZWtWTFppOXNNRkZ0YlhoMWFFbFNSM0l2TTJKcVRuSlhlVzlFU1hoS1VucFBjWEJKTlhSNldVbFZabThLVkcxTk5rOVNNVXBpVEhCTVZYaGlSamxFYWxkaWFGQlpPVTVqYUZBMk5taEJSd290TFMwdExVVk9SQ0JUVTBnZ1UwbEhUa0ZVVlZKRkxTMHRMUzBLIiwic3VpdGUiOiJYMjU1MTktSEtERi1TSEEyNTYtQ0hBQ0hBMjAtSE1BQy1TSEEyNTYiLCJ2IjoxfQ",
+      "ct": "c4DRhXCYfR1SViRkN0K4M1gykP1-Rg",
+      "mac": "8MzTbgIQHO27XyiHXZLCBzHK5h62cTee95hbWkJQ8uo"
+    }
+  ]
+}

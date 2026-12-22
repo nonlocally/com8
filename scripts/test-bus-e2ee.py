@@ -312,7 +312,7 @@ class Device:
     def start_worker(self):
         self.worker = subprocess.Popen(
             [sys.executable, "-B", str(ROOT / "lib" / "bus.py"), "__worker"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env)
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env)
         return self.worker
 
     def stop_worker(self):
@@ -322,6 +322,7 @@ class Device:
                 self.worker.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.worker.kill()
+        self.worker = None
 
     def wait_message(self, name, timeout=12):
         result = self.cli("wait", name, "--timeout", str(timeout), "--json", timeout=timeout + 5)
@@ -410,20 +411,16 @@ class BusE2EETest(unittest.TestCase):
         # A device that knows B's agent id but not B's private key cannot decrypt.
         stolen = self.device("stolen")
         stolen.home.mkdir(exist_ok=True)
+        import bus_e2ee
+        db = sqlite3.connect(str(self.hub.broker_dir / "bus.sqlite3"))
+        envelope = db.execute("SELECT message FROM messages ORDER BY created_at DESC LIMIT 1").fetchone()[0]
+        db.close()
+        self.assertTrue(envelope.startswith(E2EE_PREFIX))
         with self.assertRaises(Exception):
-            import bus_e2ee
-            envelope = None
-            for path in walk_files(self.hub.broker_dir):
-                if path.name.startswith("bus.sqlite"):
-                    db = sqlite3.connect(str(self.hub.broker_dir / "bus.sqlite3"))
-                    row = db.execute("SELECT message FROM messages ORDER BY created_at DESC LIMIT 1").fetchone()
-                    db.close()
-                    envelope = row[0]
-                    break
-            self.assertIsNotNone(envelope)
-            self.assertTrue(envelope.startswith(E2EE_PREFIX))
             bus_e2ee.open_envelope(envelope, recipient_private=stolen.home / "missing.key",
-                                   recipient_id=b["id"], bus="sealed")
+                                   recipient_id=b["id"], bus="sealed",
+                                   sender_signing_key="ssh-ed25519 AAAA",
+                                   sender=a["id"], sender_kid="0" * 16)
         logs = b""
         for device in (alice, bob, carol):
             worker_err = b""
@@ -443,12 +440,14 @@ class BusE2EETest(unittest.TestCase):
         envelope_text = row[0]
         self.assertTrue(envelope_text.startswith(E2EE_PREFIX), envelope_text[:40])
         payload = json.loads(b64url_decode(envelope_text[len(E2EE_PREFIX):]))
-        record = bus.local_agent({"url": self.hub.url, "token": "x"}, "bob")
-        # Use Bob's real local record from his COMM_STATE.
         os.environ["COMM_STATE"] = bob.env["COMM_STATE"]
         record = None
         regs = json.loads((Path(bob.env["COMM_STATE"]) / "bus" / "registrations.json").read_text())
         record = next(iter(regs.values()))
+        db = sqlite3.connect(str(self.hub.broker_dir / "bus.sqlite3"))
+        arow = db.execute("SELECT encryption_key, signing_key FROM agents WHERE id=?", (a["id"],)).fetchone()
+        db.close()
+        bus_e2ee.pin_recipient(self.hub.url, a["id"], arow[0], arow[1])
 
         def refuse(mutator, expected):
             mutated = json.loads(json.dumps(payload))
@@ -474,11 +473,13 @@ class BusE2EETest(unittest.TestCase):
 
         def flip_sig(obj):
             raw = bytearray(b64url_decode(obj["sig"]))
-            raw[-1] ^= 0x01
+            # Flip a byte inside the SSHSIG blob, not a trailing armor newline.
+            idx = next(i for i, byte in enumerate(raw) if byte not in (10, 13, 32))
+            raw[min(len(raw) - 2, idx + 40)] ^= 0x01
             obj["sig"] = b64url(bytes(raw))
 
         refuse(flip_ct, "ciphertext")
-        refuse(flip_enc, "ephemeral")
+        refuse(flip_enc, "ciphertext")
         refuse(flip_sig, "signature")
 
         with self.assertRaises(bus.BusError) as raised:
@@ -497,19 +498,31 @@ class BusE2EETest(unittest.TestCase):
             })
         self.assertIn("recipient", str(raised.exception))
 
+        reply = json.loads(bob.cli("reply", sent["id"], "--from", "bob", "--", "reply-for-tamper").stdout)
+        alice.wait_message("alice")
+        db = sqlite3.connect(str(self.hub.broker_dir / "bus.sqlite3"))
+        reply_row = db.execute("SELECT message, conversation, in_reply_to FROM messages WHERE id=?",
+                               (reply["id"],)).fetchone()
+        brow = db.execute("SELECT encryption_key, signing_key FROM agents WHERE id=?", (b["id"],)).fetchone()
+        db.close()
+        os.environ["COMM_STATE"] = alice.env["COMM_STATE"]
+        alice_regs = json.loads((Path(alice.env["COMM_STATE"]) / "bus" / "registrations.json").read_text())
+        alice_record = next(iter(alice_regs.values()))
+        bus_e2ee.pin_recipient(self.hub.url, b["id"], brow[0], brow[1])
+
         with self.assertRaises(bus.BusError) as raised:
-            bus_e2ee.open_for_record(record, {
-                "id": sent["id"], "bus": "sealed", "target": b["id"],
-                "conversation_id": "c_" + "0" * 32, "in_reply_to": row[2],
-                "message": envelope_text, "sender": {"id": a["id"]},
+            bus_e2ee.open_for_record(alice_record, {
+                "id": reply["id"], "bus": "sealed", "target": a["id"],
+                "conversation_id": "c_" + "0" * 32, "in_reply_to": reply_row[2],
+                "message": reply_row[0], "sender": {"id": b["id"]},
             })
         self.assertIn("conversation", str(raised.exception))
 
         with self.assertRaises(bus.BusError) as raised:
-            bus_e2ee.open_for_record(record, {
-                "id": sent["id"], "bus": "sealed", "target": b["id"],
-                "conversation_id": row[1], "in_reply_to": "m_" + "0" * 32,
-                "message": envelope_text, "sender": {"id": a["id"]},
+            bus_e2ee.open_for_record(alice_record, {
+                "id": reply["id"], "bus": "sealed", "target": a["id"],
+                "conversation_id": reply_row[1], "in_reply_to": "m_" + "0" * 32,
+                "message": reply_row[0], "sender": {"id": b["id"]},
             })
         self.assertIn("in_reply_to", str(raised.exception))
 

@@ -665,7 +665,8 @@
         const article=node('article','chat-message');article.dataset.role=message.role;article.dataset.seq=message.seq;
         const heading=node('div','chat-message-header'),time=node('time','',new Date(message.created_at*1000).toLocaleString());
         heading.append(node('strong','',message.role === 'user' ? 'You' : chatState.active.agent.name || 'Agent'),time);
-        article.append(heading,node('div','chat-message-content',message.content),node('p','chat-message-status',messageStatus(message)));
+        const shown = (typeof message.content === 'string' && message.content.startsWith('e2ee1.')) ? 'encrypted' : message.content;
+        article.append(heading,node('div','chat-message-content',shown),node('p','chat-message-status',messageStatus(message)));
         $('chat-messages').append(article);
       }
       if (!chatState.messages.size) $('chat-messages').append(node('p','chat-notice','No messages yet. Send a message to this exact agent session.'));
