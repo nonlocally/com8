@@ -62,14 +62,33 @@ sys.stdout.write(tid + "\t" + text)
 # the remote's shell profile. Override with $COMM_CODEX_PATH if codex lives
 # elsewhere on a device.
 _codex_path_prefix() {
+  comm_is_local "$1" && return 0
   printf 'export PATH="%s:$PATH"; ' \
     "${COMM_CODEX_PATH:-\$HOME/.local/bin:\$HOME/.codex/packages/standalone/current/bin}"
 }
 
 # Is codex installed on a device? Prints version or empty.
 codex_probe() {
-  local dev="$1"
-  on_device "$dev" "$(_codex_path_prefix)"'command -v codex >/dev/null 2>&1 && codex --version 2>/dev/null || true'
+  local dev="$1" binary
+  if comm_is_local "$dev"; then
+    binary="$(python3 -I -B "$COMM_HOME/lib/codex_path.py")" || return 0
+    "$binary" --version 2>/dev/null || true
+  else
+    on_device "$dev" "$(_codex_path_prefix "$dev")"'command -v codex >/dev/null 2>&1 && codex --version 2>/dev/null || true'
+  fi
+}
+
+# Keep the local executable we actually probed, including when ask changes cwd.
+_codex_checked_binary() {
+  local dev="$1" binary
+  if comm_is_local "$dev"; then
+    binary="$(python3 -I -B "$COMM_HOME/lib/codex_path.py")" || return 1
+    [ -n "$("$binary" --version 2>/dev/null)" ] || return 1
+    printf '%s' "$binary"
+  else
+    [ -n "$(codex_probe "$dev")" ] || return 1
+    printf 'codex'
+  fi
 }
 
 # Queue a turn for an existing Codex session. This is deliberately
@@ -101,7 +120,8 @@ codex_queue() {
   done
   [ "${#msg[@]}" -gt 0 ] || die "empty message"
   device_reachable "$dev" || die "device '$dev' not reachable over ssh"
-  [ -n "$(codex_probe "$dev")" ] || die "codex is not installed on '$dev'"
+  local binary
+  binary="$(_codex_checked_binary "$dev")" || die "codex is not installed on '$dev'"
 
   local text
   printf -v text '%s ' "${msg[@]}"
@@ -109,7 +129,7 @@ codex_queue() {
   [ -n "$coach_sock" ] && text="$text
 
 $(comm_coach_text "$coach_as" "$coach_sock")"
-  local pp; pp="$(_codex_path_prefix)"
+  local pp; pp="$(_codex_path_prefix "$dev")"
 
   # `codex queue` requires --message rather than accepting stdin. Send the
   # target and text as a NUL-delimited payload to a tiny Python argv adapter so
@@ -118,16 +138,16 @@ $(comm_coach_text "$coach_as" "$coach_sock")"
   local py
   py='import subprocess, sys
 target, message = sys.stdin.buffer.read().split(b"\0", 1)
-p = subprocess.run(["codex", "queue", "--thread=" + target.decode(),
+p = subprocess.run([sys.argv[1], "queue", "--thread=" + target.decode(),
                     "--message=" + message.decode()])
 raise SystemExit(p.returncode)'
-  local remote_cmd="${pp}python3 -I -B -c $(comm_shq "$py")"
+  local remote_cmd="${pp}python3 -I -B -c $(comm_shq "$py") $(comm_shq "$binary")"
 
   # Whatever codex queue (and, remotely, the far device) prints is shown
   # through comm_show_far; the queue's own exit status is kept.
   local st
   if comm_is_local "$dev"; then
-    printf '%s\0%s' "$target" "$text" | bash -c "$remote_cmd" 2>&1 | comm_show_far
+    printf '%s\0%s' "$target" "$text" | python3 -I -B -c "$py" "$binary" 2>&1 | comm_show_far
     st=("${PIPESTATUS[@]}")
   else
     # Force no PTY: a host-level RequestTTY setting could otherwise transform
@@ -163,7 +183,8 @@ codex_ask() {
   [ "${#msg[@]}" -gt 0 ] || die "empty message"
   _codex_check_thread "$thread"
   device_reachable "$dev" || die "device '$dev' not reachable over ssh"
-  [ -n "$(codex_probe "$dev")" ] || die "codex is not installed on '$dev'"
+  local binary
+  binary="$(_codex_checked_binary "$dev")" || die "codex is not installed on '$dev'"
 
   local text; text="$(printf '%s ' "${msg[@]}")"; text="${text% }"
   local sandbox="read-only"; [ "$auto" -eq 1 ] && sandbox="workspace-write"
@@ -171,13 +192,14 @@ codex_ask() {
   local tid=""; [ "$fresh" -eq 0 ] && [ -f "$tf" ] && tid="$(cat "$tf")"
 
   local mopt=""; [ -n "$model" ] && mopt="-m $(comm_shq "$model")"
-  local pp; pp="$(_codex_path_prefix)"
+  local pp; pp="$(_codex_path_prefix "$dev")"
+  if comm_is_local "$dev"; then binary="$(comm_shq "$binary")"; fi
   local remote_cmd
   if [ -n "$tid" ]; then
     # Resume: no -s/-C/--color on resume; use config override + remote cd.
-    remote_cmd="${pp}cd $(comm_remote_path "$dir") 2>/dev/null; codex exec resume $(comm_shq "$tid") --json --skip-git-repo-check -c sandbox_mode='\"$sandbox\"' $mopt -"
+    remote_cmd="${pp}cd $(comm_remote_path "$dir") 2>/dev/null; $binary exec resume $(comm_shq "$tid") --json --skip-git-repo-check -c sandbox_mode='\"$sandbox\"' $mopt -"
   else
-    remote_cmd="${pp}codex exec -s $sandbox -C $(comm_remote_path "$dir") --json --color never --skip-git-repo-check $mopt -"
+    remote_cmd="${pp}$binary exec -s $sandbox -C $(comm_remote_path "$dir") --json --color never --skip-git-repo-check $mopt -"
   fi
 
   local out rc parsed newtid reply

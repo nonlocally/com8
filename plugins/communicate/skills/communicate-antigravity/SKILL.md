@@ -172,7 +172,11 @@ is then counted in `earlier`.
   and the message; or `com8_ask` to send and wait for its answer in one call.
   `com8_agents` lists the names claimed on this device. The answer comes back
   to your mailbox, and your wait hands it over.
-- An answer that `com8_ask` returns is kept in your mailbox as well, and a wait
+- For assignments, require `com8_ask_strict` on the connected server. If it
+  is absent, stop before sending. Older `com8_ask` servers can ignore the
+  strict option. Require an explicit reply with `strict` and `correlated`
+  both true and check the returned target, sender and incoming link.
+- An answer that either ask tool returns is kept in your mailbox as well, and a wait
   hands it over too, under a `msg_id` that `com8_ask` did not show you. When the
   peer answered with the reply token, that message has the same `corr` as the
   answer `com8_ask` returned; an answer that came as a plain message is that

@@ -88,11 +88,14 @@ try {
   const busWaitInput = tools.find((tool) => tool.name === "bus_wait").inputSchema.properties;
   assert(busWaitInput.timeout.maximum >= 86400, "bus_wait may wait up to a day");
   assert(tools.find((tool) => tool.name === "com8_spawn").inputSchema.properties.model_connection);
+  assert.equal(tools.find((tool) => tool.name === "com8_spawn").inputSchema.properties.recheck.type, "boolean");
   const waitInput = tools.find((tool) => tool.name === "com8_wait").inputSchema.properties;
   assert.equal(waitInput.unread?.type, "boolean", "com8_wait offers the pull of unread mail");
   assert(waitInput.timeout.maximum >= 86400, "a pull of unread mail may last a day");
-  assert.equal(tools.find((tool) => tool.name === "com8_ask").inputSchema.properties.timeout.maximum, 600,
-    "a foreground ask keeps its bound");
+  for (const name of ["com8_ask", "com8_ask_strict"]) {
+    assert.equal(tools.find((tool) => tool.name === name).inputSchema.properties.timeout.maximum, 600,
+      "a foreground ask keeps its bound");
+  }
   assert.deepEqual(JSON.parse(await call("com8_model_list")).connections, []);
   const invalidModel = await rpc("tools/call", { name: "com8_spawn", arguments: { name: "never-created", cli: "codex", model_connection: "missing" } });
   assert(invalidModel.result.isError, "missing model connection must fail before creation");
@@ -105,6 +108,12 @@ try {
     assert(!existsSync(path.join(env.COMM_STATE, "bus", file)), "status inspection must not start bus services");
   }
   await call("com8_start");
+  for (const args of [{ cli: "claude" }, { cli: "codex" }, { cli: "claude", cwd: temp }]) {
+    const check = await rpc("tools/call", { name: "com8_spawn",
+      arguments: { name: "never-created", recheck: true, ...args } });
+    assert(check.result.isError, "recheck must not start a new client");
+    assert.match(check.result.content[0].text, /recheck/i);
+  }
   const seat = JSON.parse(await call("com8_seat_spawn", { command: "bash --norc --noprofile", cwd: temp }));
   assert.match(seat.seat, /^%\d+$/);
   assert(path.isAbsolute(seat.tmux_server.socket_path), "seat response identifies its exact server");
@@ -137,6 +146,9 @@ try {
   await call("com8_reply", { token, from: "bob", message: "--from" });
   const reply = JSON.parse(await ask);
   assert.equal(reply.reply, "--from");
+  assert.equal(reply.strict, false);
+  assert.equal(reply.correlated, true);
+  assert.equal(reply.target, "bob");
   assert(reply.corr, "explicit reply correlation retained");
   assert(JSON.parse(await call("com8_agents")).agents.some((agent) => agent.name === "bob"));
 
@@ -180,9 +192,12 @@ try {
     // A name bound to a worker's seat is not this session's: its claim is refused, and the worker's mail is neither
     // pushed here nor read or pulled through this server.
     assert((await control({ op: "claim", name: "seated" })).ok);
-    await call("com8_seat_bind", { seat: "%9", name: "seated" });
+    const worker = JSON.parse(await call("com8_seat_spawn", { command: "bash --norc --noprofile", cwd: temp }));
+    assert.match(worker.seat, /^%\d+$/);
+    assert.deepEqual(worker.tmux_server, seat.tmux_server);
+    await call("com8_seat_bind", { seat: worker.seat, name: "seated" });
     const seated = (await rpc("tools/call", { name: "com8_claim", arguments: { name: "seated" } })).result;
-    assert(seated.isError && seated.content[0].text.includes("bound to a worker's seat (%9)"), seated.content[0].text);
+    assert(seated.isError && seated.content[0].text.includes(`bound to a worker's seat (${worker.seat})`), seated.content[0].text);
     await call("com8_send", { target: "seated", from: "alice", message: "for the seated worker" });
     for (const [tool, args] of [["com8_inbox", { name: "seated" }], ["com8_wait", { name: "seated", unread: true, timeout: 2 }],
       ["com8_wait", { name: "seated", timeout: 1 }]]) {
@@ -192,6 +207,7 @@ try {
     await pause(2500);
     assert(!pushed.some((frame) => frame.message.content.includes("for the seated worker")), "a seated worker's mail reached the session");
     assert.equal(JSON.parse(await call("com8_status")).identities.seated.inbox.undelivered, 1, "the worker's mail is held for the worker");
+    await call("com8_seat_kill", { seat: worker.seat });
     const notPulled = (await rpc("tools/call", { name: "com8_wait", arguments: { name: "frank", unread: true, timeout: 2 } }, 30000)).result;
     assert(notPulled.isError && /claimed it/.test(notPulled.content[0].text), "its mail is pushed, so it is not pulled");
   } finally {

@@ -17,6 +17,7 @@ path that owns the target; a matching label in another path is not a substitute.
 | --- | --- | --- |
 | Durable identity | `com8 agents`, `claim`, `send`, `ask`, `inbox` | A persistent name with saved messages and optional current execution. |
 | Existing native session | `com8 native agents`, `route`, `ask`, `codex queue` | An exact supported Claude Code socket or Codex queue target; no pane required. |
+| Bounded local Codex task | `com8 native codex run`, `com8 native codex result` | Read-only execution, saved reply and exact thread resume by request ID. |
 | Registered bus agent | `com8 bus status`, `register`, `agents`, `send`, `reply` | Exact registrations under the selected hub's membership rules. |
 | Terminal seat | `com8 seat spawn`, `read`, `send`, `state`, `bind` | Explicit terminal control on the configured tmux server or granted remote link. |
 
@@ -57,7 +58,18 @@ never from your own `com8_claim`: a name bound to a worker's seat is refused to
 any session but the agent in that seat, and this session then neither reads nor
 pulls its mail.
 
-## Complete an agent task
+## Delegate a bounded local Codex task
+
+For a read-only question using the local Codex CLI's default configuration,
+call `codex_run` with a fresh `request_id`, absolute `dir`, and a `message`
+that includes scope and evidence needed. No daemon, tmux seat or bus
+registration is required. This path uses `--ignore-user-config` and cannot
+select a model connection. After a disconnect, call `codex_result` with the
+same ID. Report the `reply` only for a completed request. To continue the
+exact thread, pass its completed request ID as `resume` with a new
+`request_id` and the same directory. See `communicate-codex` for CLI examples.
+
+## Complete a durable agent task
 
 1. Inspect daemon status and the durable roster. Reuse an intended existing
    identity when appropriate; do not overwrite an unrelated agent with the same
@@ -75,10 +87,26 @@ pulls its mail.
    Keep that server selection; do not replace it with the caller's ambient pane.
    Missing tmux/provider tools or provider sign-in are setup issues to report,
    not reasons to claim a model is running.
-3. For Claude, inspect the spawn result's `adopted` flag and the identity's
-   reported `route`, `seat` and `surface`. A usable native route is live and
+   Built-in selectors pin the executable found by the caller. Custom commands
+   and model connections select their own clients. A custom Claude command must
+   set the matching name at launch.
+3. For Claude, inspect `adopted`, `adoption.status` and the identity's
+   reported `route`, `seat` and `surface`. Automatic verification observes the
+   composer, pane ancestry and live endpoint without sending keys. Check the
+   returned PID and session ID before relying on the route. A usable native route is live and
    unambiguous; `ok:true` from spawning alone is insufficient. If adoption is
    incomplete, inspect that returned seat for startup, trust or login prompts.
+   The daemon holds mail for unverified Claude launches. Once a blocked
+   or timed-out worker is ready, use `com8_spawn` with its original name,
+   `cli: "claude"` and `recheck: true` only, or use
+   `com8 spawn NAME --recheck --json`. A recheck never launches a client.
+   Check for held mail before resending. A restarted Claude worker also
+   needs this check before the daemon will push mail to it.
+   A question marked `consult_state: "quarantined"` in `com8 inbox NAME`
+   was held back from a replacement. Its `consult_archive` identifies the
+   saved record under that mailbox's local `quarantine/` directory. Confirm
+   the intended session before asking again. Claude and Codex consultations
+   require the full reply token and the expected sender name.
    Resolve only actions already authorized; do not substitute another session
    or automatically enable keyboard relay. Codex spawning does not bind
    its durable name to a queue. Establish the exact thread belonging to the
@@ -88,7 +116,9 @@ pulls its mail.
 4. For a verified durable recipient, claim an unused per-task sender name with
    `com8_claim` when a reply destination is needed; in a Claude Code session the
    name is then yours, and other mail to it is pushed into this session. Use
-   `com8_ask` with that sender, the actual task and a bounded timeout. Tell the
+   `com8_ask_strict` with that sender, the task and a bounded timeout. Require
+   the exact tool on the connected server before sending. If absent, stop.
+   Older `com8_ask` servers can silently ignore a `strict` field. Tell the
    worker to answer using the supplied exact reply token (`com8_reply` /
    `com8 reply`), which is included in the delivered request. For a native or bus target, use that route's own
    reply mechanism; do not use a spawned Codex agent's durable name as though
@@ -152,16 +182,22 @@ conversation state. Surface that distinction when reporting recovery.
 
 ```sh
 com8 send reviewer --from worker -- "Review this result"
-com8 ask reviewer --from worker --timeout 90 --json -- "What should change?"
+com8 ask-strict reviewer --from worker --timeout 90 --json -- "What should change?"
 com8 inbox reviewer
 com8 wait reviewer --timeout 60 --json
 com8 reply EXACT_RETURN_TOKEN --from reviewer -- "Here is my answer"
 ```
 
 Use a claimed sender so replies have a durable destination. Preserve the exact
-return token. Existing ask also supports a best-effort natural-reply fallback;
-do not describe such a match as explicitly correlated. Timeout means the wait
-ended, not that the request was never stored or will never receive a reply.
+return token. Strict asks require a nonempty reply, matching declared sender
+and the original return route. Names are self-reported. For an assignment,
+check that `strict` and `correlated` are both true and `reply_mode` is
+`explicit`. Pin the target as `name@device` and check the returned
+`target`, `from` and `via`. Expect null locally and the selected link
+remotely. An ordinary ask accepts plain mail as `natural`
+and can accept a token from an unexpected sender. Both are uncorrelated.
+The outgoing `corr` alone cannot establish a match. A timeout ends the wait.
+Check the inbox for late replies.
 
 A plain `wait` returns only mail that arrives after it starts. An agent with no
 socket push, which waits, answers and waits again, uses
@@ -185,7 +221,13 @@ that older mail at its first pull: `earlier` says how many such messages there
 are, and `com8 inbox NAME` shows them. Keep one such wait running per name: a
 second is refused. A pull is also refused for a name not claimed here and for an
 identity whose mail is pushed to a session (the one that claimed it included), a
-container or a seat. A pull that says the daemon predates it took nothing:
+container or a seat. During a managed Claude session gap the whole pull
+is refused and the cursor stays put. Inspect with `com8 inbox NAME` and
+recheck the original seat when ready. After reclaim, a pull can return
+a quarantine marker for an earlier session's question. A damaged record
+also yields a marker. Neither marker is an answer.
+
+A pull that says the daemon predates it took nothing:
 restart the daemon (`com8 stop`, then `com8 start`) and pull again. For a name
 with no record of what it has read, mail from before the restart is then counted
 in `earlier`, and `com8 inbox NAME` shows it.
@@ -217,6 +259,10 @@ selection unchanged. Put program flags inside the quoted command or after `--`;
 Ordinary shell input can execute commands. Do not deliver agent messages into a
 shell just because native messaging is unavailable. Keyboard relay requires the
 existing explicit `seat bind --relay` opt-in and agent-surface checks.
+Relay holds mail if the original server or pane process changes or an older
+binding lacks that information. Verify the current pane before renewing any
+authorized opt-in. Restart can leave a busy or unverified old pane running.
+Inspect both panes before retrying a failed handover.
 
 `com8 seat interrupt` sends Escape; `seat kill` terminates a pane. `com8 release`
 releases a durable claim, and `com8 stop` stops the daemon. These are distinct

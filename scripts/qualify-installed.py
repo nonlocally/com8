@@ -6,12 +6,14 @@ Only disposable copies/homes are changed. No service manager, provider, network,
 package manager, Git checkout, or existing tmux server is used. JSON is stdout.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -24,6 +26,30 @@ import time
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def check_local_reply(reply, name, token, answer, *, device=None):
+    """Check the local strict ask outcome against the token saved with the request."""
+    require(isinstance(token, str) and re.fullmatch(r"[^@~\s]+@[^@~\s]+~[^@~\s]+", token),
+            "missing full local reply token")
+    target = f"{name}@{device}" if device else name
+    require(isinstance(reply, dict) and reply.get("ok") is True and reply.get("reply") == answer
+            and reply.get("from") == name and reply.get("target") == target and "via" in reply and reply["via"] is None,
+            "durable reply bytes, declared sender or local route do not match")
+    require(not device or reply.get("local_device") == device, "unexpected strict ask device")
+    require(reply.get("strict") is True and reply.get("correlated") is True
+            and reply.get("reply_mode") == "explicit" and reply.get("corr") == token.rsplit("~", 1)[1],
+            "expected explicit strict reply matching the saved token")
+
+
+def check_bus_delivery(row, sent, hub, agent):
+    require(row.get("kind") == "dm" and row.get("msg_id") == sent["id"]
+            and row.get("hub") == hub and row.get("agent_id") == agent,
+            "Bus mailbox identity changed during recovery")
+    for key in ("bus", "sender", "target", "message", "conversation_id", "in_reply_to", "correlation_version"):
+        # Python compares True and 1.0 equal to 1. Neither is a valid integer version.
+        require((key in row) == (key in sent) and type(row.get(key)) is type(sent.get(key))
+                and row.get(key) == sent.get(key), f"Bus mailbox changed {key} on {sent['id']}")
 
 
 def sha(path):
@@ -271,13 +297,80 @@ class Qualification:
             self.log.close()
             self.log = None
 
+    def bus_replies(self, root):
+        """Exercise the candidate's writer and a fresh CLI reader, without a broker."""
+        hub, agent = "https://mailbox.invalid", "a_controller"
+        record = {"url": hub, "id": agent, "kind": "mailbox", "name": "controller", "buses": ["lab"]}
+        reply = {"bus": "lab", "target": agent, "conversation_id": "c_task",
+                 "in_reply_to": "m_request", "correlation_version": 1,
+                 "sender": {"id": "a_worker01", "name": "worker"}, "message": "done"}
+        cases = [reply, dict(reply, target="a_other"), dict(reply, in_reply_to=None),
+                 dict(reply, conversation_id="c_other"), dict(reply, in_reply_to="m_followup"),
+                 dict(reply, sender={"id": "a_worker02", "name": "worker"}),
+                 {k: v for k, v in reply.items() if k not in ("correlation_version", "in_reply_to")}]
+        cases.extend(dict(reply, correlation_version=v) for v in (None, True, 1.0, "1", 2))
+        deliveries = [dict(item, id=f"m_reply_{i}", reply_to=f"m_reply_{i}") for i, item in enumerate(cases)]
+        writer = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import bus
+if not callable(getattr(bus, "mailbox_append", None)):
+    sys.exit("installed Bus has no mailbox writer")
+record, deliveries = json.loads(sys.argv[2])
+for envelope in deliveries:
+    bus.deliver(record, envelope)
+bus.deliver(record, deliveries[0])
+"""
+        self.run("python3", "-I", "-B", "-c", writer, root / "vendor/lib", json.dumps([record, deliveries]))
+        inbox = json.loads(self.cli(self.data, "bus", "inbox", agent, "--hub", hub, "--all", "--json").stdout)
+        messages = inbox["messages"]
+        require(len(messages) == inbox["unread_count"] == len(cases) and inbox["acked_seq"] == 0,
+                "Bus inbox lost, duplicated or consumed a delivery")
+        for sent, row in zip(deliveries, messages):
+            check_bus_delivery(row, sent, hub, agent)
+        return {"recovered": len(messages), "acked_seq": inbox["acked_seq"]}
+
+    def strict_ask(self, client):
+        asker, worker = "qualification-sender", "qualification-receiver"
+        device = self.env["COM8_SELF"]
+        args = {"from": asker, "target": f"{worker}@{device}", "message": "strict delivery test", "timeout": 15}
+        # Keep one outstanding RPC on the MCP connection. Reply through the installed CLI.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiting = pool.submit(client.call, "com8_ask_strict", args)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if waiting.done():
+                    raise RuntimeError(f"strict ask ended before a reply: {waiting.result()}")
+                mail = self.cli(self.data, "inbox", worker).stdout.splitlines()
+                questions = [json.loads(line).get("text", "") for line in mail if line]
+                request = next((q for q in questions if q.startswith(args["message"] + "\n")), "")
+                match = re.search(r"com8 reply (\S+)", request)
+                if match:
+                    token = match.group(1)
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("no installed strict ask token in the worker inbox")
+            require(token.startswith(asker + "@" + self.env["COM8_SELF"] + "~"), "wrong local return route")
+            self.cli(self.data, "send", asker, "--from", worker, "--", "ordinary mail")
+            self.cli(self.data, "reply", token.split("~")[-1], "--from", worker, "--", "bare ID")
+            self.cli(self.data, "reply", token, "--from", asker, "--", "wrong sender")
+            self.cli(self.data, "reply", token, "--from", worker, "--", "matched")
+            check_local_reply(json.loads(waiting.result()), worker, token, "matched", device=device)
+
     def mcp(self, root, mail=False):
         # Exercise the packed plugin launcher, not a repository test helper.
         client = MCP([str(root / "vendor/plugins/communicate/bin/communicate-mcp")], self.env, self.home)
         try:
             info = client.initialize()
-            names = {tool["name"] for tool in client.rpc("tools/list", {})["tools"]}
-            require({"com8_claim", "com8_send", "com8_inbox", "com8_status", "bus_status", "route"} <= names, "combined MCP tools missing")
+            schemas = {tool["name"]: tool["inputSchema"] for tool in client.rpc("tools/list", {})["tools"]}
+            names = schemas.keys()
+            require({"com8_claim", "com8_send", "com8_inbox", "com8_status", "bus_status", "route",
+                     "codex_run", "codex_result", "com8_ask"} <= names, "combined MCP tools missing")
+            require(schemas["com8_ask"]["properties"].get("strict", {}).get("type") == "boolean",
+                    "installed com8_ask does not advertise strict replies")
+            require("com8_ask_strict" in names and "strict" not in schemas["com8_ask_strict"].get("required", []),
+                    "installed MCP lacks a dedicated com8_ask_strict tool usable without flags")
             if (root / "vendor/lib/model_connections.py").exists():
                 require({"com8_model_list", "com8_model_doctor"} <= names, "model MCP tools missing")
                 connections = json.loads(client.call("com8_model_list", {}))
@@ -292,6 +385,7 @@ class Qualification:
                 client.call("com8_send", {"from": "qualification-sender", "target": "qualification-receiver", "message": text})
                 inbox = [json.loads(line) for line in client.call("com8_inbox", {"name": "qualification-receiver"}).splitlines() if line]
                 require(any(item.get("text") == text for item in inbox), "MCP message bytes were not retained")
+                self.strict_ask(client)
             return {"tools": len(names), "server": info.get("serverInfo"), "launcher": str(root / "vendor/plugins/communicate/bin/communicate-mcp")}
         finally:
             client.close()
@@ -416,10 +510,19 @@ class Qualification:
                 key_file.unlink()
                 require(files(installed) == immutable_before, "model configuration changed immutable payload")
                 row.update(configured=True, credentials_private=True, inference_tested=False)
-        with self.check("installed daemon and actual MCP mailbox") as row:
+        with self.check("installed Bus reply recovery") as row:
+            payload_before = files(installed)
+            row.update(self.bus_replies(installed))
+            require(files(installed) == payload_before, "Bus reply recovery modified the installed payload")
+        with self.check("installed daemon, MCP mailbox and strict reply") as row:
             payload_before = files(installed)
             row["daemon"] = self.start(installed)
             row["mcp"] = self.mcp(installed, mail=True)
+            # With no prior launch, rechecking must refuse without starting a seat.
+            result = self.cli(self.data, "spawn", "qualification-receiver", "--recheck", "--json", ok=False)
+            require(result.returncode == 1 and json.loads(result.stdout).get("err") == "no matching Claude launch to recheck",
+                    "installed daemon did not refuse a recheck without a launch")
+            row.update(strict_reply=True, refused_unlaunched_recheck=True)
             self.stop()
             require(files(installed) == payload_before, "daemon or MCP modified the installed payload")
         mail = self.state / "com8/mail/qualification-receiver/inbox.jsonl"

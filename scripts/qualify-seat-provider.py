@@ -265,7 +265,8 @@ def main():
         question = ("Use only mcp__seatproof__com8_reply once. Use the exact token in the appended reply instruction, "
                     "from=" + name + ". Set message to the string decoded from this JSON: " + json.dumps(answer) +
                     ". Do not run the shown shell command. After a successful tool result, answer DONE.")
-        ask = subprocess.Popen([str(cli), "ask", name, "--from", asker, "--timeout", str(args.timeout), "--json", "--", question],
+        ask = subprocess.Popen([str(cli), "ask-strict", name, "--from", asker,
+                                "--timeout", str(args.timeout), "--json", "--", question],
                                cwd=work, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
 
         def saved_request():
@@ -277,6 +278,7 @@ def main():
 
         request = wait_for(saved_request, 15, "durable saved request")
         token = re.search(r"communicate com8 reply (\S+)", request["text"]).group(1)
+        require(token.startswith(asker + "@" + env["COM8_SELF"] + "~"), "unexpected durable reply address")
         if args.launch == "command":
             forwarded = com8("seat", "send", seat, request["text"], ok=False)
             require(forwarded.returncode == 0, "durable request seat submission unconfirmed")
@@ -289,9 +291,7 @@ def main():
         private_text(evidence / "ask.json", out)
         require(ask.returncode == 0, "durable ask failed; inspect private evidence")
         reply = json.loads(out)
-        require(reply.get("ok") and reply.get("reply") == answer and reply.get("from") == name,
-                "durable reply bytes or claimed sender do not match")
-        require(reply.get("corr") == token.rsplit("~", 1)[1], "durable correlation mismatch")
+        checks.check_local_reply(reply, name, token, answer)
 
         def actual_tool():
             return next((block for row in rows() if row.get("type") == "assistant"
@@ -302,6 +302,8 @@ def main():
 
         tool = wait_for(actual_tool, 10, "actual model com8_reply with the exact token and bytes")
         report["correlated_reply"] = {"corr": reply["corr"], "from": reply["from"], "tool_use_id": tool["id"],
+                                      "strict": reply["strict"], "correlated": reply["correlated"],
+                                      "target": reply["target"], "via": reply["via"], "reply_mode": reply["reply_mode"],
                                       "bytes": len(answer.encode()), "sha256": hashlib.sha256(answer.encode()).hexdigest()}
         report["checks"]["model_correlated_durable_reply"] = "pass"
         private_json(evidence / "transcript.json", rows())
