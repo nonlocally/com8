@@ -894,7 +894,7 @@ On a `require` bus:
 - `message` remains 1 to 32768 UTF-8 bytes. After envelope overhead the client refuses plaintext longer than 20000
   UTF-8 bytes.
 - A repeated reply `request_id` is compared on the stored envelope text. A client retry resends the identical envelope.
-- Browser chat and the dashboard cannot read plaintext on a `require` bus; they show `encrypted`.
+- Browser chat and the dashboard cannot read encrypted agent payloads; they show `encrypted`. Human chat messages remain plaintext at the hub.
 - A remote hub remains `https://`. Plain `http://` is accepted only for `127.0.0.1` and `::1`.
 
 On an `off` bus the previous plaintext `message` behaviour is unchanged.

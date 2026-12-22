@@ -100,6 +100,7 @@ class TLSProxy(http.server.ThreadingHTTPServer):
         self.broker_host = broker_host
         self.broker_port = broker_port
         self.capture = capture
+        self.rewrite = None
         super().__init__(address, TLSProxyHandler)
         self.socket = context.wrap_socket(self.socket, server_side=True)
 
@@ -123,6 +124,8 @@ class TLSProxyHandler(http.server.BaseHTTPRequestHandler):
             conn.request("POST", self.path, body=body, headers=headers)
             response = conn.getresponse()
             payload = response.read()
+            if self.server.rewrite:
+                payload = self.server.rewrite(payload)
             self.server.capture.add(payload)
             self.send_response(response.status)
             for key, value in response.getheaders():
@@ -310,12 +313,16 @@ class Device:
         return json.loads(out.stdout)
 
     def start_worker(self):
+        self.worker_err = self.home / "worker.stderr"
+        self.worker_err_file = open(self.worker_err, "wb")
         self.worker = subprocess.Popen(
             [sys.executable, "-B", str(ROOT / "lib" / "bus.py"), "__worker"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env)
+            stdout=subprocess.DEVNULL, stderr=self.worker_err_file, env=self.env)
         return self.worker
 
     def stop_worker(self):
+        subprocess.run([sys.executable, "-B", str(ROOT / "lib" / "bus.py"), "stop"],
+                       capture_output=True, env=self.env, timeout=15)
         if self.worker and self.worker.poll() is None:
             self.worker.terminate()
             try:
@@ -323,6 +330,9 @@ class Device:
             except subprocess.TimeoutExpired:
                 self.worker.kill()
         self.worker = None
+        err = getattr(self, "worker_err_file", None)
+        if err and not err.closed:
+            err.close()
 
     def wait_message(self, name, timeout=12):
         result = self.cli("wait", name, "--timeout", str(timeout), "--json", timeout=timeout + 5)
@@ -388,6 +398,8 @@ class BusE2EETest(unittest.TestCase):
         # scanner is proven to catch plaintext.
         control = "canary-" + secrets.token_hex(16)
         admin.cli("encryption", "sealed", "off")
+        alice.cli("encryption-floor", "sealed", "off")
+        bob.cli("encryption-floor", "sealed", "off")
         alice.cli("send", b["id"], "--bus", "sealed", "--from", "alice", "--", control)
         bob.wait_message("bob")
         stored = b""
@@ -409,22 +421,35 @@ class BusE2EETest(unittest.TestCase):
             "poll", agent=c["id"])
         self.assertEqual(poll.get("messages") or [], [])
         # A device that knows B's agent id but not B's private key cannot decrypt.
-        stolen = self.device("stolen")
-        stolen.home.mkdir(exist_ok=True)
         import bus_e2ee
         db = sqlite3.connect(str(self.hub.broker_dir / "bus.sqlite3"))
-        envelope = db.execute("SELECT message FROM messages ORDER BY created_at DESC LIMIT 1").fetchone()[0]
+        envelope = db.execute("SELECT message FROM messages WHERE message LIKE 'e2ee1.%' ORDER BY created_at DESC LIMIT 1").fetchone()[0]
+        arow = db.execute("SELECT signing_key FROM agents WHERE id=?", (a["id"],)).fetchone()
         db.close()
         self.assertTrue(envelope.startswith(E2EE_PREFIX))
-        with self.assertRaises(Exception):
-            bus_e2ee.open_envelope(envelope, recipient_private=stolen.home / "missing.key",
-                                   recipient_id=b["id"], bus="sealed",
-                                   sender_signing_key="ssh-ed25519 AAAA",
-                                   sender=a["id"], sender_kid="0" * 16)
+        stolen_dir = self.temp / "stolen-keys"
+        stolen_dir.mkdir()
+        stolen_priv = stolen_dir / "x25519.pem"
+        bus_e2ee.generate_x25519(stolen_priv)
+        payload = bus_e2ee.parse_envelope(envelope)
+        with self.assertRaises(bus_e2ee.E2EEError) as raised:
+            bus_e2ee.open_sealed(
+                envelope=envelope,
+                recipient_enc_priv=stolen_priv,
+                sender_signing_key=arow[0],
+                bus=payload["bus"],
+                recipient=payload["recipient"],
+                sender=payload["sender"],
+                sender_kid=payload["sid"],
+                conversation=payload["conversation"],
+                in_reply_to=payload["in_reply_to"],
+            )
+        self.assertEqual(raised.exception.reason, "ciphertext")
         logs = b""
         for device in (alice, bob, carol):
-            worker_err = b""
-            logs += worker_err
+            path = getattr(device, "worker_err", None)
+            if path and path.exists():
+                logs += path.read_bytes()
         self.assertNotIn(canary.encode(), logs)
 
     def test_e3_tampering_is_refused_with_distinct_reasons(self):
@@ -538,13 +563,14 @@ class BusE2EETest(unittest.TestCase):
         os.environ["COMM_STATE"] = bob.env["COMM_STATE"]
         regs = json.loads((Path(bob.env["COMM_STATE"]) / "bus" / "registrations.json").read_text())
         record = next(iter(regs.values()))
-        with self.assertRaises(bus.BusError):
-            bus.deliver(record, {
-                "id": "m_" + "a" * 32, "target": b["id"], "bus": "sealed",
-                "message": "plaintext-not-allowed",
-                "sender": {"id": a["id"], "name": "alice"},
-                "conversation_id": "c_" + "b" * 32, "in_reply_to": None,
-            })
+        outcome = bus.deliver(record, {
+            "id": "m_" + "a" * 32, "target": b["id"], "bus": "sealed",
+            "message": "plaintext-not-allowed",
+            "sender": {"id": a["id"], "name": "alice"},
+            "conversation_id": "c_" + "b" * 32, "in_reply_to": None,
+        })
+        self.assertEqual(outcome[0], "failed")
+        self.assertEqual(outcome[1], "undeliverable")
 
     def test_e5_transport_refuses_remote_http_and_allows_https_and_loopback(self):
         for bad in ("http://example.com", "http://localhost:1234", "http://8.8.8.8"):
@@ -661,6 +687,90 @@ class BusE2EETest(unittest.TestCase):
         again = alice.register("alice", "legacy")
         self.assertEqual(again["encryption"]["mode"], "require")
         self.assertTrue(again["encryption"].get("key_id"))
+
+    def test_mailbox_refuses_bad_envelope_without_wedging_the_inbox(self):
+        admin, alice, bob, carol, a, b, c = self.prepare_bus("require")
+        alice.cli("send", c["id"], "--bus", "sealed", "--from", "alice", "--", "for-carol")
+        carol.wait_message("carol")
+        db = sqlite3.connect(str(self.hub.broker_dir / "bus.sqlite3"))
+        stolen = db.execute("SELECT message FROM messages WHERE target=? ORDER BY created_at DESC LIMIT 1",
+                            (c["id"],)).fetchone()[0]
+        db.close()
+        token = json.loads((Path(carol.env["COMM_STATE"]) / "bus" / "client.json").read_text())
+        token = token["connections"][self.hub.url]["token"]
+        moved = self.hub.handle(token, "send", sender=c["id"], target=b["id"], bus="sealed", message=stolen)
+        self.assertTrue(moved.get("ok"), moved)
+        canary = "canary-" + secrets.token_hex(16)
+        alice.cli("send", b["id"], "--bus", "sealed", "--from", "alice", "--", canary)
+        delivered = bob.wait_message("bob", timeout=20)
+        self.assertEqual(delivered["messages"][0]["message"], canary)
+        receipt = self.hub.handle(token, "receipt", id=moved["id"])
+        self.assertEqual(receipt.get("status"), "failed")
+        self.assertEqual(receipt.get("detail"), "undeliverable")
+
+    def test_off_bus_delivers_e2ee_prefixed_plaintext(self):
+        admin, alice, bob, carol, a, b, c = self.prepare_bus("off", bus_name="plain")
+        text = "e2ee1.hello"
+        token = json.loads((Path(alice.env["COMM_STATE"]) / "bus" / "client.json").read_text())
+        token = token["connections"][self.hub.url]["token"]
+        sent = self.hub.handle(token, "send", sender=a["id"], target=b["id"], bus="plain", message=text)
+        self.assertTrue(sent.get("ok"), sent)
+        delivered = bob.wait_message("bob")
+        self.assertEqual(delivered["messages"][0]["message"], text)
+
+    def test_lying_proxy_cannot_downgrade_require_to_plaintext(self):
+        admin, alice, bob, carol, a, b, c = self.prepare_bus("require")
+        canary = "canary-" + secrets.token_hex(16)
+        alice.cli("send", b["id"], "--bus", "sealed", "--from", "alice", "--", canary)
+        self.assertEqual(bob.wait_message("bob")["messages"][0]["message"], canary)
+
+        def rewrite(payload: bytes) -> bytes:
+            return payload.replace(b'"encryption": "require"', b'"encryption": "off"').replace(
+                b'"mode": "require"', b'"mode": "off"')
+
+        self.hub.proxy.rewrite = rewrite
+        second = "canary-" + secrets.token_hex(16)
+        alice.cli("send", b["id"], "--bus", "sealed", "--from", "alice", "--", second)
+        self.assertFalse(blob_contains_canary(self.hub.capture.joined(), second))
+        self.assertEqual(bob.wait_message("bob")["messages"][0]["message"], second)
+
+        def forge(payload: bytes) -> bytes:
+            payload = rewrite(payload)
+            if b"e2ee1." in payload and b'"messages"' in payload:
+                data = json.loads(payload.decode())
+                for item in data.get("messages") or []:
+                    item["message"] = "FORGED-by-gateway"
+                return json.dumps(data).encode()
+            return payload
+
+        self.hub.proxy.rewrite = forge
+        alice.cli("send", b["id"], "--bus", "sealed", "--from", "alice", "--", "third-secret")
+        timed = bob.cli("wait", "bob", "--timeout", "8", "--json", ok=False, timeout=15)
+        self.assertNotIn("FORGED-by-gateway", timed.stdout + timed.stderr)
+
+    def test_off_bus_register_without_x25519_or_ssh_keygen(self):
+        admin = self.device("admin")
+        admin.connect_admin()
+        admin.cli("create", "plain")
+        invite = self.hub.handle(self.hub.admin["token"], "invite", bus="plain")
+        alice = self.device("alice")
+        alice.redeem(invite["invite"], "alice")
+        fake = self.temp / "fakebin"
+        fake.mkdir()
+        openssl = fake / "openssl"
+        openssl.write_text("#!/bin/sh\necho 'Algorithm X25519 not found' >&2\nexit 1\n")
+        openssl.chmod(0o755)
+        env = dict(alice.env, PATH=str(fake) + ":/usr/bin:/bin")
+        # Hide a real ssh-keygen by putting an empty directory first and a stub that fails.
+        stub = fake / "ssh-keygen"
+        stub.write_text("#!/bin/sh\nexit 127\n")
+        stub.chmod(0o755)
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "lib" / "bus.py"),
+             "register", "--kind", "mailbox", "--name", "alice", "--bus", "plain"],
+            capture_output=True, text=True, env=env, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":

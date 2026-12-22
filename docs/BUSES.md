@@ -687,8 +687,12 @@ never sees plaintext. Recipient keys are pinned on first use; a later substitute
 key is refused. First contact trusts the key the hub returns. Plaintext longer
 than 20000 UTF-8 bytes is refused because the envelope must fit in 32768 bytes.
 The hub still sees recipient id, bus, timing and sizes, and until later metadata
-work the names and sender. Browser chat and the dashboard cannot decrypt; they
-show `encrypted` instead of content. HTTPS remains required for a remote hub.
+work the names and sender. Browser chat and the dashboard cannot decrypt agent
+payloads; they show `encrypted` instead of content. Human chat on a `require`
+bus is still plaintext at the hub and is out of scope for this change. HTTPS
+remains required for a remote hub. Once a device has seen `require` for a bus,
+it keeps encrypting even if a later hub response says `off`, until
+`com8 bus encryption-floor BUS off` clears that local floor.
 
 ### Verified sender provenance and untrusted field wrapping
 

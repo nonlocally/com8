@@ -25,6 +25,7 @@ You can also install from the [COM8 0.7.1 release archive](https://github.com/no
 | Terminal seats and spawned executions | tmux; included in guided dependency checks when either client is selected, even without a terminal profile |
 | Agent sessions | Claude Code CLI and/or Codex CLI; guided setup offers missing clients, with login separately selected; see [Clients](#clients). Antigravity CLI is optional and never installed by setup |
 | Other devices | SSH; Tailscale optional |
+| Bus payload encryption (`require` buses) | OpenSSL with X25519 (`openssl genpkey -algorithm X25519`) and `ssh-keygen`; macOS needs Homebrew OpenSSL because `/usr/bin/openssl` is LibreSSL |
 | Optional profiles | Bash 4+ and fzf; tmux for terminal, jq and SSH for mesh; see [PROFILES.md](PROFILES.md) |
 
 Guided setup can install missing dependencies and clients for selected features.

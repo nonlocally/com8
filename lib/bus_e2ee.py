@@ -225,12 +225,18 @@ def signing_public_openssh(path: Path) -> str:
     return parts[0] + " " + parts[1]
 
 
-def signing_public_raw(path: Path) -> bytes:
-    blob = base64.b64decode(signing_public_openssh(path).split()[1])
-    # OpenSSH: string "ssh-ed25519" + string key
+def signing_public_raw_from_openssh(text: str) -> bytes:
+    parts = text.split()
+    if len(parts) < 2 or parts[0] != "ssh-ed25519":
+        raise E2EEError("invalid Ed25519 public key", "signature")
+    blob = base64.b64decode(parts[1])
     if len(blob) < 32:
         raise E2EEError("invalid Ed25519 public key", "signature")
     return blob[-32:]
+
+
+def signing_public_raw(path: Path) -> bytes:
+    return signing_public_raw_from_openssh(signing_public_openssh(path))
 
 
 def ssh_sign(private_key: Path, payload: bytes) -> bytes:
@@ -345,6 +351,42 @@ def ensure_agent_keys(state_root: Path, hub: str, agent_id: str):
         "encryption_kid": key_id(enc_pub),
         "signing_kid": key_id(sig_pub),
     }
+
+
+def _floor_path(hub: str, state_root: Path | None = None) -> Path:
+    if state_root is None:
+        from bus import state_dir
+        state_root = state_dir()
+    return keys_dir(state_root, hub) / "floors.json"
+
+
+def load_floors(hub: str, state_root: Path | None = None) -> dict:
+    path = _floor_path(hub, state_root)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def note_require(hub: str, bus: str, state_root: Path | None = None):
+    floors = load_floors(hub, state_root)
+    if floors.get(bus) == "require":
+        return
+    floors[bus] = "require"
+    _write_private(_floor_path(hub, state_root), json.dumps(floors, sort_keys=True, indent=2).encode() + b"\n")
+
+
+def floor_require(hub: str, bus: str, state_root: Path | None = None) -> bool:
+    return load_floors(hub, state_root).get(bus) == "require"
+
+
+def clear_floor(hub: str, bus: str, state_root: Path | None = None):
+    floors = load_floors(hub, state_root)
+    floors.pop(bus, None)
+    _write_private(_floor_path(hub, state_root), json.dumps(floors, sort_keys=True, indent=2).encode() + b"\n")
 
 
 def load_pins(hub: str, state_root: Path | None = None) -> dict:
@@ -570,10 +612,18 @@ def open_for_record(record, envelope):
     sender_pin = pins.get(sender) if sender else None
     if sender_pin is None:
         raise BusError("sender signing key is not pinned", "signature")
+    try:
+        pinned_raw = signing_public_raw_from_openssh(sender_pin["signing_key"])
+        if payload.get("sid") != key_id(pinned_raw):
+            raise E2EEError("envelope sender key id does not match", "signature")
+    except E2EEError as exc:
+        raise BusError("e2ee signature verification failed", "signature") from exc
     keys = ensure_agent_keys(state_dir(), hub, record["id"])
     try:
         if envelope.get("bus") != payload.get("bus"):
             raise E2EEError("envelope bus mismatch", "bus")
+        if sender and payload.get("sender") != sender:
+            raise E2EEError("envelope sender mismatch", "signature")
         if recipient and payload.get("recipient") != recipient:
             raise E2EEError("envelope recipient mismatch", "recipient")
         if payload.get("conversation") != conversation:

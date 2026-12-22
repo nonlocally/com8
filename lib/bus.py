@@ -1253,6 +1253,9 @@ def _remember_adapter(conn, ident, result, description="", bus=None, allow_from=
             clean["fence_protocol"] = SERVICE_FENCE_PROTOCOL
         if isinstance(result.get("encryption"), dict):
             clean["encryption"] = result["encryption"]
+            if result["encryption"].get("mode") == "require" and bus:
+                import bus_e2ee
+                bus_e2ee.note_require(url, bus)
         regs[key] = clean
         write_json(state_dir() / "registrations.json", regs)
     return clean
@@ -1308,15 +1311,14 @@ def apply_retirement(conn, result):
 
 def identify_sender(conn):
     ident = identity()
-    pending_keys = _e2ee_keys_for_session(conn["url"], ident["session_key"])
+    fields = _e2ee_register_fields(conn, ident["session_key"], "general")
     result = request(conn, "identify", session_key=ident["session_key"], name=ident["name"],
                      kind=ident["kind"], description="", status=ident["status"],
-                     device_metadata=device_metadata(),
-                     encryption_key=pending_keys["encryption_key"],
-                     signing_key=pending_keys["signing_key"])
+                     device_metadata=device_metadata(), **fields)
     _record_hub_capabilities(conn["url"], result)
     remembered = remember_adapter(conn, ident, result)
-    _e2ee_bind_agent_keys(conn["url"], ident["session_key"], remembered["id"])
+    if fields:
+        _e2ee_bind_agent_keys(conn["url"], ident["session_key"], remembered["id"])
     return remembered
 
 
@@ -1388,9 +1390,39 @@ def _e2ee_agent_keys(hub, agent_id):
 def _e2ee_bus_row(conn, bus_name):
     snapshot = request(conn, "snapshot")
     for row in snapshot.get("buses", []):
-        if row.get("name") == bus_name:
+        if isinstance(row, dict) and row.get("name") == bus_name:
             return row
     return None
+
+
+def _e2ee_hub_mode(conn, bus_name):
+    import bus_e2ee
+    row = _e2ee_bus_row(conn, bus_name)
+    mode = (row or {}).get("encryption")
+    if mode == "require":
+        bus_e2ee.note_require(conn["url"], bus_name)
+        return "require", row
+    if bus_e2ee.floor_require(conn["url"], bus_name):
+        return "require", row
+    if mode in (None, "off"):
+        return "off", row
+    # An unknown mode from the hub fails closed once this device has any floor.
+    return "require", row
+
+
+def _e2ee_register_fields(conn, session_key, bus_name):
+    import bus_e2ee
+    try:
+        mode, _row = _e2ee_hub_mode(conn, bus_name)
+    except (BusError, OSError, ValueError, KeyError, ssl.SSLError):
+        mode = "require" if bus_e2ee.floor_require(conn["url"], bus_name) else "off"
+    if mode != "require":
+        return {}
+    try:
+        keys = _e2ee_keys_for_session(conn["url"], session_key)
+    except bus_e2ee.E2EEError as exc:
+        raise BusError(str(exc), exc.reason) from exc
+    return {"encryption_key": keys["encryption_key"], "signing_key": keys["signing_key"]}
 
 
 def _e2ee_find_agent(bus_row, target):
@@ -1420,8 +1452,7 @@ def _e2ee_pin_from_snapshot(conn, agent_row):
 def _e2ee_seal_send(conn, sender, target, bus_name, plaintext, request_id):
     import bus_e2ee
     bus_e2ee.assert_transport_for_e2ee(conn["url"])
-    row = _e2ee_bus_row(conn, bus_name)
-    mode = (row or {}).get("encryption") or "off"
+    mode, row = _e2ee_hub_mode(conn, bus_name)
     if mode != "require":
         return plaintext
     if len(plaintext.encode("utf-8")) > bus_e2ee.max_plaintext_bytes():
@@ -1469,8 +1500,7 @@ def _e2ee_seal_reply(conn, sender, message_id, plaintext, request_id):
     bus_e2ee.assert_transport_for_e2ee(conn["url"])
     receipt = request(conn, "receipt", id=message_id)
     bus_name = receipt.get("bus") or "general"
-    row = _e2ee_bus_row(conn, bus_name)
-    mode = (row or {}).get("encryption") or "off"
+    mode, row = _e2ee_hub_mode(conn, bus_name)
     if mode != "require":
         return plaintext
     if len(plaintext.encode("utf-8")) > bus_e2ee.max_plaintext_bytes():
@@ -1529,18 +1559,18 @@ def _e2ee_open_delivery(record, envelope):
             conn = stored
     except (BusError, OSError, ValueError, KeyError):
         stored = {}
-    # Existing off-mode traffic must not add a snapshot round trip: mailbox
-    # fixtures mock request() and refuse unexpected operations.
-    if not bus_e2ee.looks_like_envelope(message) and stored_mode != "require":
-        return envelope
-    mode = stored_mode or "off"
-    if conn.get("token") and bus_name:
-        try:
-            row = _e2ee_bus_row(conn, bus_name)
-            mode = (row or {}).get("encryption") or mode
-        except (BusError, OSError, ValueError, KeyError, ssl.SSLError):
-            pass
+    floored = bool(bus_name) and bus_e2ee.floor_require(hub, bus_name)
+    mode = "require" if floored or stored_mode == "require" else "off"
+    # Ordinary off-mode plaintext must not snapshot: mailbox fixtures mock
+    # request() and refuse unexpected operations.
     if mode != "require" and not bus_e2ee.looks_like_envelope(message):
+        return envelope
+    if not floored and conn.get("token") and bus_name:
+        try:
+            mode, _row = _e2ee_hub_mode(conn, bus_name)
+        except (BusError, OSError, ValueError, KeyError, ssl.SSLError):
+            mode = stored_mode or mode
+    if mode != "require":
         return envelope
     if not bus_e2ee.looks_like_envelope(message):
         raise BusError("undeliverable", "plaintext")
@@ -1560,9 +1590,7 @@ def _e2ee_open_delivery(record, envelope):
     except bus_e2ee.E2EEError as exc:
         raise BusError("undeliverable", exc.reason) from exc
     except BusError as exc:
-        if mode == "require":
-            raise BusError("undeliverable", exc.code or "e2ee") from exc
-        raise
+        raise BusError("undeliverable", exc.code or "e2ee") from exc
 
 
 def register(args):
@@ -1589,16 +1617,23 @@ def register(args):
         request(conn, "create", bus=args.bus)
     desc = args.description or ""
     wire_kind = "service" if ident["kind"] == "mailbox" else ident["kind"]
-    pending_keys = _e2ee_keys_for_session(conn["url"], ident["session_key"])
+    fields = _e2ee_register_fields(conn, ident["session_key"], args.bus)
     result = request(conn, "register", session_key=ident["session_key"], name=ident["name"],
                      kind=wire_kind, description=desc, bus=args.bus, status=ident["status"],
-                     device_metadata=device_metadata(),
-                     encryption_key=pending_keys["encryption_key"],
-                     signing_key=pending_keys["signing_key"])
+                     device_metadata=device_metadata(), **fields)
     _record_hub_capabilities(conn["url"], result)
+    if isinstance(result.get("encryption"), dict) and result["encryption"].get("mode") == "require":
+        import bus_e2ee
+        bus_e2ee.note_require(conn["url"], args.bus)
+        if not fields:
+            fields = _e2ee_register_fields(conn, ident["session_key"], args.bus)
+            result = request(conn, "register", session_key=ident["session_key"], name=ident["name"],
+                             kind=wire_kind, description=desc, bus=args.bus, status=ident["status"],
+                             device_metadata=device_metadata(), **fields)
     ident = remember_adapter(conn, ident, result, desc, args.bus,
                              allow_from=allow_from, clear_allow_from=clear_allow_from)
-    _e2ee_bind_agent_keys(conn["url"], ident["session_key"], ident["id"])
+    if fields:
+        _e2ee_bind_agent_keys(conn["url"], ident["session_key"], ident["id"])
     if isinstance(result.get("encryption"), dict):
         ident["encryption"] = result["encryption"]
     if ident["kind"] == "mailbox":
@@ -1799,7 +1834,19 @@ def format_delivered_message(record, envelope, boundary=None):
 
 
 def deliver(record, envelope):
-    envelope = _e2ee_open_delivery(record, envelope)
+    try:
+        envelope = _e2ee_open_delivery(record, envelope)
+    except Exception as exc:
+        # The worker loads this file as __main__, while bus_e2ee imports BusError
+        # from the bus module. Those are different classes, so match by name.
+        code = getattr(exc, "code", None) or getattr(exc, "reason", None)
+        if exc.__class__.__name__ in ("BusError", "E2EEError") and (
+                str(exc) == "undeliverable" or code in (
+                    "plaintext", "malformed", "ciphertext", "signature", "decrypt",
+                    "e2ee", "recipient", "bus", "conversation", "in_reply_to",
+                    "key_substitution", "ephemeral")):
+            return "failed", "undeliverable"
+        raise
     if record["kind"] == "mailbox":
         if not sender_allowed(record, envelope):
             raise BusError("blocked by recipient local allow-from policy", "forbidden")
@@ -4055,6 +4102,9 @@ def parser():
     encryption = commands.add_parser("encryption", help="set a bus payload encryption mode to off or require")
     encryption.add_argument("bus")
     encryption.add_argument("mode", choices=["off", "require"])
+    floor = commands.add_parser("encryption-floor", help="clear this device's local require floor for a bus")
+    floor.add_argument("bus")
+    floor.add_argument("mode", choices=["off"])
     leave = commands.add_parser("leave")
     leave.add_argument("target", nargs="?", default="self")
     leave.add_argument("--bus", default="general")
@@ -4228,15 +4278,15 @@ def run_command(args):
                     sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             else:
                 selectors["device_metadata"] = device_metadata()
-            pending_keys = _e2ee_keys_for_session(conn["url"], ident["session_key"])
+            fields = _e2ee_register_fields(conn, ident["session_key"], args.bus)
             result = request(conn, "register", session_key=ident["session_key"], name=ident["name"],
                              kind="service", description=args.description, bus=args.bus, status="queueable",
-                             encryption_key=pending_keys["encryption_key"],
-                             signing_key=pending_keys["signing_key"], **selectors)
+                             **fields, **selectors)
             _record_hub_capabilities(conn["url"], result)
             ident = remember_adapter(conn, ident, result, args.description, args.bus,
                                      allow_from=allow_from, clear_allow_from=clear_allow_from)
-            _e2ee_bind_agent_keys(conn["url"], ident["session_key"], ident["id"])
+            if fields:
+                _e2ee_bind_agent_keys(conn["url"], ident["session_key"], ident["id"])
             start_worker()
             output = {**attribution(result), "ok": True, "id": ident["id"], "name": ident["name"],
                       "bus": args.bus, "hub": ident["url"], "status": "queueable", "kind": "service",
@@ -4406,7 +4456,15 @@ def run_command(args):
     if cmd == "create":
         return request(conn, "create", bus=args.bus)
     if cmd == "encryption":
-        return request(conn, "encryption", bus=args.bus, mode=args.mode)
+        result = request(conn, "encryption", bus=args.bus, mode=args.mode)
+        import bus_e2ee
+        if args.mode == "require":
+            bus_e2ee.note_require(conn["url"], args.bus)
+        return result
+    if cmd == "encryption-floor":
+        import bus_e2ee
+        bus_e2ee.clear_floor(conn["url"], args.bus)
+        return {"ok": True, "bus": args.bus, "floor": "off"}
     if cmd == "leave":
         record = local_agent(conn, args.target)
         selectors = {"expected_epoch": service_epoch(record)} if service_epoch(record) is not None else {}
@@ -4545,6 +4603,11 @@ def main():
     except (BusError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print("communicate bus: %s" % _shown(str(exc), 500), file=sys.stderr)
         return 1
+    except Exception as exc:
+        if exc.__class__.__name__ == "E2EEError":
+            print("communicate bus: %s" % _shown(str(exc), 500), file=sys.stderr)
+            return 1
+        raise
     except KeyboardInterrupt:
         return 130
     return 0
