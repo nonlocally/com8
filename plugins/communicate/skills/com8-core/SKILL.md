@@ -17,6 +17,7 @@ path that owns the target; a matching label in another path is not a substitute.
 | --- | --- | --- |
 | Durable identity | `com8 agents`, `claim`, `send`, `ask`, `inbox` | A persistent name with saved messages and optional current execution. |
 | Existing native session | `com8 native agents`, `route`, `ask`, `codex queue` | An exact supported Claude Code socket or Codex queue target; no pane required. |
+| Bounded local Codex task | `com8 native codex run`, `com8 native codex result` | Read-only execution, saved reply and exact thread resume by request ID. |
 | Registered bus agent | `com8 bus status`, `register`, `agents`, `send`, `reply` | Exact registrations under the selected hub's membership rules. |
 | Terminal seat | `com8 seat spawn`, `read`, `send`, `state`, `bind` | Explicit terminal control on the configured tmux server or granted remote link. |
 
@@ -57,7 +58,18 @@ never from your own `com8_claim`: a name bound to a worker's seat is refused to
 any session but the agent in that seat, and this session then neither reads nor
 pulls its mail.
 
-## Complete an agent task
+## Delegate a bounded local Codex task
+
+For a read-only question using the local Codex CLI's default configuration,
+call `codex_run` with a fresh `request_id`, absolute `dir`, and a `message`
+that includes scope and evidence needed. No daemon, tmux seat or bus
+registration is required. This path uses `--ignore-user-config` and cannot
+select a model connection. After a disconnect, call `codex_result` with the
+same ID. Report the `reply` only for a completed request. To continue the
+exact thread, pass its completed request ID as `resume` with a new
+`request_id` and the same directory. See `communicate-codex` for CLI examples.
+
+## Complete a durable agent task
 
 1. Inspect daemon status and the durable roster. Reuse an intended existing
    identity when appropriate; do not overwrite an unrelated agent with the same
