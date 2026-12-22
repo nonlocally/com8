@@ -35,7 +35,7 @@ if RUNTIME:
     artifact_checks = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(artifact_checks)
     artifact_checks.artifact(RUNTIME)
-for name in ("bus.py", "bus_service.py", "bus_broker.py"):
+for name in ("bus.py", "bus_service.py", "bus_broker.py", "bus_e2ee.py", "ed25519_verify.py"):
     if not (LIB / name).is_file():
         raise RuntimeError("selected runtime component missing: " + str(LIB / name))
 sys.path.insert(0, str(LIB))
