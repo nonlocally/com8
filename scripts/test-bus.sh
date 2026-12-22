@@ -4,7 +4,7 @@
 # agent, account credentials, user config, or public gateway is used.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-for tool in python3 node openssl; do
+for tool in python3 node openssl ssh-keygen; do
   command -v "$tool" >/dev/null 2>&1 || {
     printf 'test-bus: required executable not found: %s\n' "$tool" >&2
     exit 127
@@ -38,6 +38,7 @@ python3 "$ROOT/scripts/test-bus-worker-liveness.py"
 python3 "$ROOT/scripts/test-bus-v08.py"
 python3 "$ROOT/scripts/test-bus-mailbox-adapter.py"
 python3 "$ROOT/scripts/test-bus-delivery.py"
+python3 "$ROOT/scripts/test-bus-e2ee.py"
 python3 "$ROOT/scripts/test-bus-remote-fixture.py"
 node "$ROOT/scripts/test-bus-ui.js"
 printf 'PASS: complete bus suite (broker, existing-session client, verified TLS, dashboard)\n'
