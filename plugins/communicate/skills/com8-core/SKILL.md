@@ -28,6 +28,27 @@ MCP tools `com8_*` expose durable identities/seats; existing `bus_*` and native
 tools retain their meanings. `com8 profile` is optional terminal/mesh setup;
 do not alter shell or desktop settings to satisfy a messaging request.
 
+## Choose a workflow, a fresh reader or a returning specialist
+
+Ask what the next step needs. A workflow can reproduce a calculation from
+pinned inputs. For a second opinion, give a fresh helper the evidence and
+withhold the proposed answer. Explore independent approaches in parallel
+when useful. Each helper can run workflows or recruit further help.
+
+When a result depends on an earlier choice that the artifact omits, check
+whether the original conversation is resumable. Inspect the installed tools,
+the exact session or request, its current owner and the workspace. Resume that
+conversation if available. A new agent with the same name starts with different
+context. If the original is gone, give a successor the inputs, one failed
+approach, a runnable check and the open question. Identify it as a successor.
+
+Use a terminal seat for work that needs an interactive client. For recurring
+questions, preserve a route back to the worker. If other people need to reach
+it, have the helper register itself on the intended bus and return its exact
+agent ID. Test the route after idle with a new question about the earlier work.
+Check who replied and which request they answered. Label a parent's relay
+explicitly. A live mailbox alone cannot establish wake or retained context.
+
 ## Start with the intended identity
 
 Inspect `com8 status --json` before assuming the local daemon is available.
