@@ -5,6 +5,12 @@ and durable COM8 identities/mailboxes are packaged as one product. Reuse the
 existing implementations. Do not invent a transport or migrate every identity
 merely to unify naming.
 
+## Org policy
+
+Org-wide rules are in [nonlocally/.github `docs/org-gates.md`](https://github.com/nonlocally/.github/blob/main/docs/org-gates.md).
+In short: a requirement is stated as Lean proof obligations first, and TDD fills in the code that
+satisfies them; the lane that authored a pull request merges it once it is green and approved.
+
 ## Boundaries
 
 - `bin/com8`: public entry point. Durable operations by default; `bus` and `native`
