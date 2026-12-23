@@ -217,12 +217,19 @@ arrives unread and is handed over. A session that holds such a name is pushed
 all of its mail, as before, and mail it was pushed is not announced later as
 older mail.
 
-The daemon refuses a pull for a name not claimed on this device as a local
-identity (a proxy included), for a boxed identity, for one whose seat has the
-keyboard relay on, for a name whose session record names a running process
-with a socket file, and for a name bound to a live session by its `com8_claim`:
-their mail goes elsewhere. The check is repeated while a pull waits and ends it. A name whose session is down for a moment is not refused, and
-the mail held for that session can be pulled in the gap.
+Only a locally claimed identity can pull mail. The daemon refuses
+`wait --unread` while a launch is in progress, a container or keyboard
+relay owns delivery, or a live session receives mail through its native
+name or `com8_claim`. The daemon repeats these checks while a pull waits.
+
+For an ordinary session, a pull can take held mail while the session is
+offline. A managed Claude launch keeps its route even when the session
+record disappears. The daemon refuses the whole pull and leaves the cursor
+unchanged, including when a managed route appears during a session check.
+Use `com8 inbox NAME` for inspection. Once the original route is verified
+and ready again, queued mail drains in order. A plain wait skips pinned
+questions. After release and reclaim, a pull can receive a quarantine
+marker and later mail. Only its acknowledgement advances the cursor.
 
 One caller at a time pulls for a name. A second caller is refused: at once when
 the holder ends its wait in the ordinary way, and otherwise after about 12 to 17
@@ -260,6 +267,77 @@ the exact session. Screen capture is execution observation, not an agent reply.
 Native filesystem/SSH trust, broker membership, and remote seat control are separate
 capabilities. A bus invitation does not authorize arbitrary shell control. A pane
 is not a container; select isolation explicitly when needed.
+
+## Verify a new worker
+
+For a built-in `--cli claude` or `--cli codex` launch, the CLI resolves the
+executable on its own PATH before sending the command to the daemon. This
+avoids selecting another installed version on an older tmux server. An
+explicit `COM8_CLAUDE_CMD`, `COM8_CODEX_CMD`, model connection or raw
+command owns its executable selection. Codex still needs its exact native
+thread ID for queue delivery.
+
+`com8 spawn reviewer --cli claude --cwd "$PWD" --json` passes the name at
+launch. Automatic adoption observes the seat without typing into it. Use
+a Claude client that supports `--name`. A custom Claude command must set
+its own matching name. Older daemons reject the new verified launch
+operations. Use a matching CLI and daemon and leave active workers intact.
+
+Check `adopted` and `adoption.status` in the JSON result. A seat can start
+successfully while the client is still on a trust or login screen. A
+`verified` observation requires an empty composer and a single live Claude
+endpoint in the launched pane's process tree. The result includes the PID
+and session ID observed at verification. Recheck the current route before
+sending work. Only a correlated answer demonstrates that the worker
+handled the request.
+
+The daemon holds mail during launch and while it cannot confirm the route.
+`blocked` covers login and approval menus. `timeout` means the client did
+not become ready within the boot window. For either, inspect the returned
+seat on the recorded tmux server. When the prompt clears or work finishes,
+run `com8 spawn reviewer --recheck --json` with the original name. This
+observes the same pane without starting a client or sending keys. A
+successful check lets the daemon drain held mail. A Claude worker started
+by an explicit `restart` also needs a recheck. Restart binds a live replacement
+and records its server and pane process together. It retires the previous pane
+only when idle, still owned and on the same server as the replacement.
+A saved record without a pane PID or complete server identity leaves the
+old pane running. The CLI refuses a daemon without guarded restart support.
+If the bind fails, inspect the returned pane before retrying. An unbound
+replacement may still be running.
+
+Manual `seat bind` requires a live pane ID on the configured server and
+refuses a pane already bound to another name. Binding keeps the saved restart
+command but gives restart no authority to retire the manually selected pane.
+Keyboard relay consent applies to the measured server and pane process.
+Older relay records without those observations hold mail until the owner
+checks the pane and explicitly binds it again with `--relay`.
+
+`wrong_session`, `changed` and `ambiguous` require investigation. Inspect
+`com8 status --json` and the saved messages with `com8 inbox NAME` before
+retrying. Rebinding a pane cannot confirm a Claude launch. An explicit
+`com8 adopt NAME --pane %ID` can rename a session through its empty
+composer and is separate from launch verification.
+
+A Claude `fan` group includes only verified members. A later `consult`
+can recheck a blocked consultant and refuses a different command, model
+connection or previously verified conversation. Claude and Codex consultations
+require a nonempty answer with the full reply token and expected sender name.
+Names are self-reported. A Codex seat still needs a delivery path. For
+either provider, the CLI refuses a daemon without full-token support.
+
+A queued native Claude question stays pinned to its original route. While
+the managed session is unavailable or blocked, mail waits. When a verified
+replacement takes over, COM8 archives the stale question and continues
+with later mail. A replacement relay or a pull after reclaim can also
+quarantine a native question. Look for `consult_state: "quarantined"` and
+the original message ID in `com8 inbox NAME`. The complete record stays
+on that device under `$COM8_STATE/mail/NAME/quarantine/` in the file named
+by `consult_archive`. The archive does not count as a delivered answer.
+If a write left an incomplete JSON object, COM8 saves the fragment in
+the same directory. A `mail_state: "damaged"` marker names the file in
+`archive`. Automatic delivery withholds the fragment because the missing
+part might contain the route pin.
 
 ## Terminal server coordinates
 

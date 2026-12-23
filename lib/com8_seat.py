@@ -130,6 +130,28 @@ class SeatDriver:
         r = self._tmux("display", "-p", "-t", seat, fmt)
         return r.stdout.rstrip("\n") if r.returncode == 0 else ""
 
+    # One tmux response identifies the process and the server which created it.
+    # Some non-UTF-8 tmux clients replace tabs with underscores. Keep the
+    # variable-length socket path last so it can contain the separator.
+    _PANE_FORMAT = "#{pane_id}|#{pane_pid}|#{pid}|#{pane_dead}|#{socket_path}"
+
+    def _pane_record(self, response):
+        fields = response.stdout.rstrip("\n").split("|", 4)
+        if response.returncode or len(fields) != 5:
+            return None
+        pane, process, server, dead, path = fields
+        if (dead != "0" or not re.fullmatch(r"%[0-9]+", pane) or not os.path.isabs(path)
+                or not all(s.isdigit() and int(s) > 1 for s in (process, server))):
+            return None
+        return {"seat": pane, "pane_pid": int(process),
+                "tmux_server": {"pid": int(server), "socket_path": path, "argv": list(self._base)}}
+
+    def pane_identity(self, seat):
+        if not isinstance(seat, str) or not re.fullmatch(r"%[0-9]+", seat):
+            return None
+        record = self._pane_record(self._tmux("display-message", "-p", "-t", seat, self._PANE_FORMAT))
+        return record if record and record["seat"] == seat else None
+
     def server(self, observe=True):
         """Report our selection and its observed server, without starting one.
 
@@ -140,12 +162,11 @@ class SeatDriver:
         if not observe:
             return result
         try:
-            response = self._tmux("display-message", "-p", "#{socket_path}\t#{pid}")
-            fields = response.stdout.strip().split("\t")
+            response = self._tmux("display-message", "-p", "#{pid}|#{socket_path}")
+            fields = response.stdout.rstrip("\n").split("|", 1)
             if (response.returncode == 0 and len(fields) == 2
-                    and os.path.isabs(fields[0]) and fields[1].isdigit()
-                    and int(fields[1]) > 0):
-                result.update(socket_path=fields[0], pid=int(fields[1]))
+                    and fields[0].isdigit() and int(fields[0]) > 1 and os.path.isabs(fields[1])):
+                result.update(socket_path=fields[1], pid=int(fields[0]))
         except SeatUnavailable:
             pass
         return result
@@ -245,6 +266,48 @@ class SeatDriver:
         return ("bypass permissions" in bottom or "new task?" in bottom
                 or "shift+tab to cycle" in bottom)
 
+    @classmethod
+    def _claude_footer(cls, rows):
+        # A blank first line can still have draft text underneath. Claude's
+        # lower rule must immediately close the composer before any status
+        # lines. Without a rule, require one recognizable footer row only.
+        rule = re.compile(r"─{3,}\s*")
+        if rows and rule.fullmatch(rows[0]):
+            if any(rule.fullmatch(row) for row in rows[1:]):
+                return False
+            footer = "\n".join(rows[1:]).lower()
+            return "? for shortcuts" in footer or cls._has_idle_footer(footer)
+        return len(rows) == 1 and bool(re.fullmatch(
+            r"\? for shortcuts|new task\?|shift\+tab to cycle|"
+            r"(?:[⏵⏸▶]+ )?(?:bypass permissions(?: on)?|(?:accept edits|plan mode) on)"
+            r"(?: \(shift\+tab to cycle\))?", rows[0].strip(), re.I))
+
+    def claude_composer(self, seat):
+        """Observe a blank Claude prompt and footer. Idle alone includes menus and shells."""
+        if self._field(seat, "#{pane_in_mode}") != "0":
+            return "unknown"
+        lines = self._capture(seat, 16)
+        bottom = "\n".join(lines).lower()
+        if (re.search(r"trust (?:the |this |these )?(?:files|folder|directory|workspace)|"
+                      r"select login method|choose the text style|quick safety check|held message", bottom)
+                or (_PERM_ASK.search(bottom) and _AFFORD.search(bottom))):
+            return "blocked"
+        if _BUSY_HINT.search(bottom):
+            return "busy"
+        for index in range(len(lines) - 1, -1, -1):
+            row = lines[index].rstrip()
+            if row.lstrip().startswith("❯"):
+                # An indented chevron could itself be a continuation.
+                if row == "❯" and self._claude_footer(lines[index + 1:]):
+                    # The footer can persist through a streaming response.
+                    # Sample before trusting it and reject a stale capture.
+                    if self._title_animates(seat):
+                        return "busy"
+                    if self._field(seat, "#{pane_in_mode}") == "0" and self._capture(seat, 16) == lines:
+                        return "ready"
+                break
+        return "unknown"
+
     def _is_booting(self, seat):
         # Very young pane with no prompt/footer yet, or a resume/startup banner.
         head = "\n".join(self._capture(seat, 20))
@@ -329,15 +392,17 @@ class SeatDriver:
     # -- spawn / read / wait / respond / interrupt -----------------------------
     def spawn(self, cmd, cwd=None, window_name=None):
         self._ensure_session()
-        args = ["new-window", "-t", self.session, "-P", "-F", "#{pane_id}"]
+        args = ["new-window", "-t", self.session, "-P", "-F", self._PANE_FORMAT]
         if cwd:
             args += ["-c", cwd]
         if window_name:
             args += ["-n", window_name]
         args += [cmd]  # the command the window runs
         r = self._tmux(*args, check=True)
-        seat = r.stdout.strip()
-        return {"ok": True, "seat": seat, "tmux_server": self.server()}
+        record = self._pane_record(r)
+        if not record:
+            raise SeatError("could not identify the new pane and server; inspect com8 seat ls --json")
+        return dict(record, ok=True)
 
     def read(self, seat, lines=40, raw=False):
         if not self._pane_exists(seat):
@@ -527,8 +592,33 @@ class SeatDriver:
         return {"ok": True}
 
     def kill(self, seat):
-        self._tmux("kill-pane", "-t", seat)
+        self._tmux("kill-pane", "-t", seat, check=True)
         return {"ok": True}
+
+    def retire(self, previous, replacement):
+        """Retire only the observed pane, guarded inside one tmux connection."""
+        def guard(record):
+            pane, pid, server = record["seat"], record["pane_pid"], record["tmux_server"]["pid"]
+            if (not re.fullmatch(r"%[0-9]+", pane)
+                    or any(type(n) is not int or n <= 1 for n in (pid, server))):
+                raise SeatError("invalid pane ownership")
+            return ("#{&&:#{==:#{pid},%d},#{&&:#{==:#{pane_id},%s},"
+                    "#{&&:#{==:#{pane_pid},%d},#{==:#{pane_dead},0}}}}" % (server, pane, pid))
+
+        old, new = previous["seat"], replacement["seat"]
+        if old == new or any(previous["tmux_server"][k] != replacement["tmux_server"][k]
+                             for k in ("socket_path", "pid")):
+            return False
+        current = self.server()
+        if any(previous["tmux_server"][k] != current.get(k) for k in ("socket_path", "pid")):
+            return False
+        # The only interpolated values are canonical pane IDs and integer PIDs.
+        # Both guards run on the same server as kill-pane, even if the socket
+        # was replaced between the daemon's last observation and this call.
+        command = shlex.join(["if-shell", "-F", "-t", old, guard(previous),
+                              "kill-pane -t %s ; display-message -p retired" % old])
+        result = self._tmux("if-shell", "-F", "-t", new, guard(replacement), command)
+        return result.returncode == 0 and result.stdout.strip() == "retired"
 
     def ls(self):
         r = self._tmux("list-panes", "-a", "-F",
@@ -598,6 +688,10 @@ def adopt_pane(name, seat, sessions_dir, *, socket_path=None, timeout=6):
     state = drv.state(seat)
     if state != "idle":
         raise SeatError("pane is %s; wait for its idle composer before adopting" % state)
+    if drv.claude_composer(seat) != "ready":
+        raise SeatError("cannot verify an empty Claude composer; nothing sent")
+    if drv._field(seat, "#{pane_pid}") != pane_pid or read(path) != original:
+        raise SeatError("session changed before adoption; nothing sent")
     sent = drv.send(seat, "/rename " + name)
     if not sent.get("ok"):
         return sent
