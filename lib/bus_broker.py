@@ -261,6 +261,8 @@ class Broker:
                 CREATE TABLE IF NOT EXISTS sso_replays(jti TEXT PRIMARY KEY, expires_at REAL NOT NULL);
                 CREATE INDEX IF NOT EXISTS sso_replay_expiry ON sso_replays(expires_at);
                 CREATE TABLE IF NOT EXISTS buses(name TEXT PRIMARY KEY, visibility TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS bus_encryption(
+                  bus TEXT PRIMARY KEY REFERENCES buses(name), mode TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS bus_ownership(
                   bus TEXT PRIMARY KEY REFERENCES buses(name), user TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS account_memberships(
@@ -348,6 +350,8 @@ class Broker:
                                               ("messages", "correlation_version", "INTEGER NOT NULL DEFAULT 0"),
                                               ("agents", "retired_at", "REAL"),
                                               ("agents", "epoch", "INTEGER NOT NULL DEFAULT 0"),
+                                              ("agents", "encryption_key", "TEXT"),
+                                              ("agents", "signing_key", "TEXT"),
                                               ("messages", "sender_epoch", "INTEGER"),
                                               ("messages", "target_epoch", "INTEGER"),
                                               ("conversations", "initiator_epoch", "INTEGER"),
@@ -598,6 +602,57 @@ class Broker:
         if bus is None or self._bus_role(db, p, bus) not in roles:
             raise BusError("bus management access required", "forbidden")
         return bus
+
+    @staticmethod
+    def _valid_published_keys(encryption_key, signing_key):
+        if not isinstance(encryption_key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", encryption_key):
+            return False
+        try:
+            raw = base64.urlsafe_b64decode(encryption_key + "=")
+        except (ValueError, TypeError):
+            return False
+        if len(raw) != 32:
+            return False
+        if not isinstance(signing_key, str):
+            return False
+        parts = signing_key.split()
+        if len(parts) < 2 or parts[0] != "ssh-ed25519":
+            return False
+        try:
+            blob = base64.b64decode(parts[1], validate=True)
+        except (ValueError, TypeError):
+            return False
+        if len(blob) < 19:
+            return False
+        name_len = int.from_bytes(blob[:4], "big")
+        if name_len != 11 or blob[4:15] != b"ssh-ed25519" or len(blob) < 19:
+            return False
+        key_len = int.from_bytes(blob[15:19], "big")
+        return key_len == 32 and len(blob) == 51
+
+    @staticmethod
+    def _encryption_mode(db, bus):
+        row = db.execute("SELECT mode FROM bus_encryption WHERE bus=?", (bus,)).fetchone()
+        if row is None:
+            return "off"
+        mode = row["mode"]
+        return mode if mode in ("off", "require") else "off"
+
+    def _require_envelope(self, db, bus, message):
+        if self._encryption_mode(db, bus) != "require":
+            return
+        from bus_e2ee import well_formed_envelope
+        if not well_formed_envelope(message):
+            raise BusError("message must be an e2ee1 envelope on an encrypted bus")
+
+    def _op_encryption(self, db, p, r, now):
+        bus = self._managed_bus(db, p, _bus(r.get("bus")))
+        mode = r.get("mode")
+        if mode not in ("off", "require"):
+            raise BusError("encryption mode must be off or require")
+        db.execute("INSERT INTO bus_encryption(bus,mode) VALUES(?,?) ON CONFLICT(bus) DO UPDATE SET mode=excluded.mode",
+                   (bus["name"], mode))
+        return {"bus": bus["name"], "mode": mode, "protocol": "e2ee1"}
 
     @staticmethod
     def _granted(db, principal, bus):
@@ -1214,11 +1269,28 @@ class Broker:
             agent, epoch = "a_" + uuid.uuid4().hex, 0
             db.execute("""INSERT INTO agents(id,principal,session_key,name,kind,description,status,last_seen)
                           VALUES(?,?,?,?,?,?,?,?)""", (agent, p["id"], session_key, name, kind, description, status, now))
+        enc_key = r.get("encryption_key")
+        sig_key = r.get("signing_key")
+        if isinstance(enc_key, str) and enc_key and isinstance(sig_key, str) and sig_key:
+            if not self._valid_published_keys(enc_key, sig_key):
+                raise BusError("invalid encryption key")
+            db.execute("UPDATE agents SET encryption_key=?, signing_key=? WHERE id=?", (enc_key, sig_key, agent))
         if publish:
             db.execute("INSERT OR IGNORE INTO memberships VALUES(?,?)", (agent, publish))
         buses = [b[0] for b in db.execute("SELECT bus FROM memberships WHERE agent=? ORDER BY bus", (agent,))]
+        mode_bus = publish or (buses[0] if buses else "general")
+        stored = db.execute("SELECT encryption_key, signing_key FROM agents WHERE id=?", (agent,)).fetchone()
+        key_id = None
+        if stored and stored["encryption_key"]:
+            import hashlib, base64
+            try:
+                raw = base64.urlsafe_b64decode(stored["encryption_key"] + "=" * ((4 - len(stored["encryption_key"]) % 4) % 4))
+                key_id = hashlib.sha256(raw).hexdigest()[:16]
+            except (ValueError, TypeError):
+                key_id = None
         result = {"id": agent, "agent": agent, "name": name, "bus": publish, "buses": buses, "epoch": epoch,
                 "principal": p["id"], "status": status, "last_seen": now, "server_id": self.server_id,
+                "encryption": {"protocol": "e2ee1", "mode": self._encryption_mode(db, mode_bus), "key_id": key_id},
                 **self._device_info(db.execute("SELECT * FROM principals WHERE id=?", (p["id"],)).fetchone())}
         if fence is not None:
             db.execute("UPDATE service_fences SET epoch=?,state='active',config_hash=? WHERE agent=?", (epoch, config_hash, agent))
@@ -1275,6 +1347,10 @@ class Broker:
                        "user": a["user"], "device_id": a["principal"],
                        "description": a["description"], "last_seen": a["last_seen"], "buses": memberships,
                        "status": a["status"] if now - a["last_seen"] <= LIVE_TTL else "offline"}
+                if a["encryption_key"]:
+                    row["encryption_key"] = a["encryption_key"]
+                if a["signing_key"]:
+                    row["signing_key"] = a["signing_key"]
                 # Hostnames and tailnet names describe a person's machine. Only
                 # that device, its signed-in account and administrators see them.
                 if p["is_admin"] or a["principal"] == p["id"] or (account is not None and a["user"] == account):
@@ -1289,6 +1365,7 @@ class Broker:
             manage_members = account_owned and role in ("admin", "owner")
             event_join = bus != "general" and definition["visibility"] == "private" and role in ("admin", "owner")
             row = {"name": bus, "visibility": definition["visibility"], "agents": agents,
+                   "encryption": self._encryption_mode(db, bus),
                    "owner_user": definition["owner_user"], "role": role,
                    "capabilities": {"invite": role == "admin" or (account_owned and role in ("owner", "member")),
                                     "manage_members": manage_members, "leave": account_owned and role == "member",
@@ -1636,6 +1713,7 @@ class Broker:
         target_fence = self._expect_service_epoch(db, target_row, r.get("expected_recipient_epoch"))
         if target_fence is not None and r.get("target") != target:
             raise BusError("fenced recipient requires its exact registration id", "conflict")
+        self._require_envelope(db, bus, r.get("message"))
         guards = {}
         if sender_fence is not None:
             guards[sender["id"]] = sender_fence["epoch"]
@@ -1714,6 +1792,7 @@ class Broker:
         conversation = db.execute("SELECT * FROM conversations WHERE id=?", (previous["conversation"],)).fetchone()
         if not self._conversation_valid(db, conversation, now):
             raise BusError("conversation has ended or access changed", "not_found")
+        self._require_envelope(db, previous["bus"], r.get("message"))
         return self._enqueue(db, sender["id"], previous["sender"], previous["bus"], r.get("message"),
                              conversation["id"], conversation["expires_at"], now, in_reply_to=mid)
 
@@ -1867,7 +1946,8 @@ class Broker:
         return {"id": mid, "status": m["status"], "detail": m["detail"],
                 "created_at": m["created_at"], "updated_at": m["updated_at"], "expires_at": m["expires_at"],
                 "correlation_version": m["correlation_version"],
-                "conversation_id": m["conversation"], "in_reply_to": m["in_reply_to"]}
+                "conversation_id": m["conversation"], "in_reply_to": m["in_reply_to"],
+                "bus": m["bus"], "sender": m["sender"], "target": m["target"]}
 
     def _op_leave(self, db, p, r, now):
         agent = self._owned(db, p, r.get("agent"), admin=True)

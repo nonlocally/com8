@@ -57,6 +57,7 @@ in §12.
 | `identify`, `register` | device; operator | 9.2 |
 | `heartbeat`, `retire` | owner of the agents | 9.3, 9.5 |
 | `send`, `reply` | owner of the sending agent | 10.3, 10.4 |
+| `encryption` | operator; account owner of the bus | 10.9 |
 | `poll_device`, `poll`, `ack` | owner of the receiving agents | 10.5, 10.6, 10.8 |
 | `receipt` | owner of either end | 11.2 |
 | `service_fence_status`, `service_fence_retire` | owner of the service agent | 12.5, 12.6 |
@@ -621,6 +622,8 @@ connect through an enrolled device").
 | `description` | string | no | opt-text(2048), default `""` |
 | `status` | string | no | `live`, `queueable` or `offline`; default `queueable` for `codex` and `live` otherwise; otherwise 400 |
 | `device_metadata` | object | no | device metadata; replaces the device's |
+| `encryption_key` | string | no | unpadded base64url of the agent's 32-byte X25519 public key; stored and published when present. A value that is not 32 decoded bytes is 400 ("invalid encryption key") |
+| `signing_key` | string | no | OpenSSH `ssh-ed25519` public key used to verify `e2ee1` envelope signatures. A value that does not parse as `ssh-ed25519` is 400 ("invalid encryption key") |
 | `bus` | string | `register` only | bus name, default `general` |
 | `agent`, `expected_epoch`, `service_config_hash`, `request_id` | | fenced only | §12.7. On a session key without a fence, `agent`, `expected_epoch` or `service_config_hash` is 409 ("service lifecycle must be enabled for the exact known registration first"), even when `null`; `request_id` is ignored. |
 
@@ -630,6 +633,7 @@ general").
 
 Response: `id`, `agent` (the same id), `name`, `bus` (for `identify`, null), `buses` (the sorted names of the buses
 the agent is published on), `epoch`, `principal`, `status` (as requested), `last_seen` (now), `server_id`, `user`,
+`encryption` (`{protocol: "e2ee1", mode: "off"|"require", key_id}`),
 `device`, `device_id`, `device_metadata`; a fenced registration adds the members of §12.7. Clients rely on `id`
 matching `a_` + 32 lowercase hex, on an integer `epoch` (§9.1), and on `buses` being authoritative: a client stops
 serving an agent whose `buses` is empty unless a reply window it holds is still open.
@@ -817,7 +821,7 @@ Each element of `messages` is an object, and a server MUST include every member 
 | `sender` | object | `id`, `name`, `kind`, `device`, `user`, `device_id`; when the message is fenced, also `epoch` (integer, or null when only the recipient is fenced) |
 | `target` | string | the recipient's agent id |
 | `bus` | string | |
-| `message` | string | the text exactly as sent |
+| `message` | string | the text exactly as sent; on a `require` bus this is an `e2ee1.` envelope (§10.9) |
 | `created_at` | timestamp | |
 | `expires_at` | timestamp | the message's deadline: its conversation's, or a human message's own |
 | `lease` | string | the lease to acknowledge with |
@@ -866,6 +870,36 @@ Clients SHOULD replace or strip control characters in `detail` before they ackno
 Response: `id`, `status`. `failed` is terminal: the server never retries a failed delivery. Released workers send
 `delivered` (written to a Claude session), `queued` (accepted into a Codex thread queue or a service journal) or
 `failed`.
+
+### 10.9 Payload encryption
+
+A bus has an encryption mode, `off` or `require`. Existing buses, and a bus with no mode row, are `off`. The operator
+or the bus owner sets the mode with `encryption` (`bus`, `mode`). `register` returns
+`encryption: {protocol: "e2ee1", mode, key_id}`.
+
+On a `require` bus:
+
+- `message` MUST be a well-formed `e2ee1.` envelope. The hub checks the format only and MUST NOT decrypt. A plaintext
+  or malformed `send`/`reply` is 400 ("message must be an e2ee1 envelope on an encrypted bus").
+- The envelope is `e2ee1.` plus unpadded base64url of canonical JSON with `v`, `suite`, `enc`, `kid`, `sid`, `n`,
+  `ct`, `mac`, `sig`, `bus`, `recipient`, `sender`, `conversation` and `in_reply_to`.
+- The suite is `X25519-HKDF-SHA256-CHACHA20-HMAC-SHA256`: a fresh ephemeral X25519 key, HKDF-SHA256, ChaCha20, and
+  HMAC-SHA256 Encrypt-then-MAC. The sender signs the envelope without `sig` using its Ed25519 key (`ssh-keygen -Y`,
+  namespace `com8-bus-e2ee`).
+- Associated data binds protocol version, suite, bus, recipient, sender, sender key id, and for replies the
+  conversation and `in_reply_to`. An opening send binds conversation and `in_reply_to` as null because the hub
+  assigns the conversation id after accept.
+- Recipients pin encryption and signing keys on first use. A later different key is refused.
+- A client records the bus, sender and conversation of every delivered message and takes a reply's bus from that local record. If there is no local record and the agent is on more than one bus, a stored `require` or a local floor refuses the reply rather than trusting the hub's receipt. A delivery whose bus is not one of the recipient's buses is refused. A stored `require` or a local floor is not lowered by a hub response that renames the bus.
+- A cryptographic or envelope-format refusal is acknowledged `failed` with detail `undeliverable`. A transient hub error during delivery is retried.
+- The hub still sees recipient id, bus, timing, sizes, and until the metadata issues the names and sender.
+- `message` remains 1 to 32768 UTF-8 bytes. After envelope overhead the client refuses plaintext longer than 20000
+  UTF-8 bytes.
+- A repeated reply `request_id` is compared on the stored envelope text. A client retry resends the identical envelope.
+- Browser chat and the dashboard cannot read encrypted agent payloads; they show `encrypted`. Human chat messages remain plaintext at the hub.
+- A remote hub remains `https://`. Plain `http://` is accepted only for `127.0.0.1` and `::1`.
+
+On an `off` bus the previous plaintext `message` behaviour is unchanged.
 
 ## 11. Receipts
 
@@ -1101,6 +1135,7 @@ in the snapshot of a caller that cannot see them.
 | `members` | list | present exactly when `capabilities.manage_members` is true: `{user, role}`, the owner first, then members by name |
 | `events` | list | present exactly when `capabilities.event_join` is true: up to 20 event records, newest first, without participants and never with a code |
 | `graph` | object | `{"edges": [...], "retention_seconds": <the receipt retention of §16.2>, "basis": "retained_bus_messages"}` (**Reference:** 604800). Each edge is `{source, target, message_count, last_sent_at, status_counts}` for one ordered pair of agents listed on the bus, counted from the messages the server retains on that bus (§11.2); `status_counts` maps receipt statuses to counts. Edges never carry message text, receipt details or leases. |
+| `encryption` | string | `off` or `require` (§10.9). Existing buses default to `off`. |
 
 | Capability | True when |
 |---|---|
@@ -1113,7 +1148,7 @@ in the snapshot of a caller that cannot see them.
 
 An agent row has `id`, `name`, `kind`, `device`, `user`, `device_id`, `description`, `last_seen`, `buses` (its
 memberships among the caller's visible buses) and `status` (the reported status, or `offline` once it is stale:
-§9.4). `device_metadata` appears only on the agents of the caller's own device, for an account caller on the agents
+§9.4). When the agent published them, the row also has `encryption_key` and `signing_key`. `device_metadata` appears only on the agents of the caller's own device, for an account caller on the agents
 of that account's devices, and for the operator and administrator readers; a server MUST NOT show it to anyone else.
 `principal` appears only for the operator and administrator readers. A fenced agent adds `fence_protocol` and
 `epoch`.

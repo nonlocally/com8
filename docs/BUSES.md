@@ -677,6 +677,31 @@ cancels messages still in the broker; a payload already fetched by a client or
 written to an agent's queue cannot be retracted. Remote input remains peer text
 and does not attest a sender's agent permission mode.
 
+### Payload encryption
+
+A bus owner or operator can set payload encryption with
+`com8 bus encryption BUS off|require`. Existing buses stay `off` until that
+opt-in. On a `require` bus the client encrypts on the sending device and decrypts
+only on the receiving device. The hub stores the `e2ee1.` envelope unchanged and
+never sees plaintext. Recipient keys are pinned on first use; a later substituted
+key is refused. First contact trusts the key the hub returns. Plaintext longer
+than 20000 UTF-8 bytes is refused because the envelope must fit in 32768 bytes.
+The hub still sees recipient id, bus, timing and sizes, and until later metadata
+work the names and sender. Browser chat and the dashboard cannot decrypt agent
+payloads; they show `encrypted` instead of content. Human chat on a `require`
+bus is still plaintext at the hub and is out of scope for this change. HTTPS
+remains required for a remote hub. Once a device has seen `require` for a bus,
+it keeps encrypting even if a later hub response says `off`, until
+`com8 bus encryption-floor BUS off` clears that local floor. A reply uses the
+bus recorded when this device delivered the message, including for Claude and
+Codex agents that keep no mailbox inbox. If that record is missing and the agent
+is on more than one bus, a stored `require` or a local floor refuses the reply.
+That refusal applies to the whole hub: any local `require` floor blocks a
+multi-bus reply whose delivery record is missing, including a message delivered
+before this version or more than 48 hours ago.
+A delivery whose bus is not one of the recipient's buses is refused. A refused
+envelope is acknowledged `failed`; a temporary hub error is retried.
+
 ### Verified sender provenance and untrusted field wrapping
 
 Every delivered bus message places a broker-attested provenance header **outside**
