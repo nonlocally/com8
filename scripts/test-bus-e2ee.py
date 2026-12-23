@@ -828,20 +828,20 @@ class BusE2EETest(unittest.TestCase):
         alice.cli("send", b["id"], "--bus", "sealed", "--from", "alice", "--", canary)
         self.hub.proxy.fail_snapshot = 1
         bob.start_worker()
-        deadline = time.time() + 8
-        status = None
-        while time.time() < deadline:
-            db = sqlite3.connect(str(self.hub.broker_dir / "bus.sqlite3"))
-            row = db.execute(
-                "SELECT status, detail FROM messages WHERE target=? ORDER BY created_at DESC LIMIT 1",
-                (b["id"],)).fetchone()
-            db.close()
-            status = row[0] if row else None
-            if status in ("leased", "failed", "delivered"):
-                break
+        # Polling leases the message before delivery asks for a snapshot, so
+        # wait until the injected 503 has actually been served.
+        deadline = time.time() + 15
+        while time.time() < deadline and self.hub.proxy.fail_snapshot:
             time.sleep(0.1)
-        self.assertEqual(status, "leased")
         self.assertEqual(self.hub.proxy.fail_snapshot, 0)
+        time.sleep(0.5)
+        db = sqlite3.connect(str(self.hub.broker_dir / "bus.sqlite3"))
+        status, detail = db.execute(
+            "SELECT status, detail FROM messages WHERE target=? ORDER BY created_at DESC LIMIT 1",
+            (b["id"],)).fetchone()
+        db.close()
+        self.assertEqual(status, "leased")
+        self.assertNotEqual(detail, "undeliverable")
         # The broker reoffers a leased mailbox message only after the lease ends.
         db = sqlite3.connect(str(self.hub.broker_dir / "bus.sqlite3"))
         db.execute("UPDATE messages SET lease_until=0 WHERE target=?", (b["id"],))
