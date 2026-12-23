@@ -1495,11 +1495,60 @@ def _e2ee_seal_send(conn, sender, target, bus_name, plaintext, request_id):
     return envelope
 
 
+def _e2ee_member_buses(record):
+    buses = record.get("buses") if isinstance(record, dict) else None
+    if not isinstance(buses, list):
+        return []
+    return [name for name in buses if isinstance(name, str) and name]
+
+
+def _e2ee_local_delivered_message(conn, sender, message_id):
+    """Return the inbox row this device wrote for message_id, if any."""
+    try:
+        mdir = mailbox_dir(conn["url"], sender["id"], create=False)
+    except (BusError, OSError, ValueError, KeyError):
+        return None
+    if mdir is None:
+        return None
+    try:
+        entries, _, _head = _read_inbox_entries(mdir)
+    except (BusError, OSError, ValueError, KeyError):
+        return None
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("msg_id") == message_id:
+            return entry
+    return None
+
+
+def _e2ee_reply_bus(conn, sender, message_id, receipt):
+    """Choose the reply bus from local delivery state, never from a rewritten receipt."""
+    import bus_e2ee
+    local = _e2ee_local_delivered_message(conn, sender, message_id)
+    members = _e2ee_member_buses(sender)
+    if local and isinstance(local.get("bus"), str) and local["bus"]:
+        bus_name = local["bus"]
+    elif len(members) == 1:
+        bus_name = members[0]
+    else:
+        claimed = receipt.get("bus") if isinstance(receipt, dict) else None
+        stored = ((sender.get("encryption") or {}) if isinstance(sender.get("encryption"), dict) else {}).get("mode")
+        locked = stored == "require" or bus_e2ee.any_floor(conn["url"])
+        if isinstance(claimed, str) and claimed in members:
+            bus_name = claimed
+        elif locked:
+            raise BusError("reply bus is not known locally", "bus")
+        else:
+            bus_name = claimed or "general"
+    if members and bus_name not in members:
+        raise BusError("reply bus is not one of this agent's buses", "bus")
+    return bus_name, local
+
+
 def _e2ee_seal_reply(conn, sender, message_id, plaintext, request_id):
     import bus_e2ee
     bus_e2ee.assert_transport_for_e2ee(conn["url"])
     receipt = request(conn, "receipt", id=message_id)
-    bus_name = receipt.get("bus") or "general"
+    bus_name, local = _e2ee_reply_bus(conn, sender, message_id, receipt)
     mode, row = _e2ee_hub_mode(conn, bus_name)
     if mode != "require":
         return plaintext
@@ -1512,7 +1561,10 @@ def _e2ee_seal_reply(conn, sender, message_id, plaintext, request_id):
         cached = bus_e2ee.load_retry(state_dir(), retry_key)
         if cached and cached.get("plaintext") == plaintext:
             return cached["envelope"]
-    peer = receipt.get("sender") if receipt.get("target") == sender["id"] else receipt.get("target")
+    if local and isinstance(local.get("sender"), dict) and isinstance(local["sender"].get("id"), str):
+        peer = local["sender"]["id"]
+    else:
+        peer = receipt.get("sender") if receipt.get("target") == sender["id"] else receipt.get("target")
     recipient = None
     snapshot = request(conn, "snapshot")
     for bus_row in snapshot.get("buses", []):
@@ -1535,7 +1587,8 @@ def _e2ee_seal_reply(conn, sender, message_id, plaintext, request_id):
             bus=bus_name,
             recipient=recipient["id"],
             sender=sender["id"],
-            conversation=receipt.get("conversation_id"),
+            conversation=(local.get("conversation_id") if local and local.get("conversation_id")
+                          else receipt.get("conversation_id")),
             in_reply_to=message_id,
         )
     except bus_e2ee.E2EEError as exc:
@@ -1545,12 +1598,32 @@ def _e2ee_seal_reply(conn, sender, message_id, plaintext, request_id):
     return envelope
 
 
+def _e2ee_transient_delivery_error(exc):
+    if isinstance(exc, (TimeoutError, ssl.SSLError)):
+        return True
+    if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
+        return True
+    if exc.__class__.__name__ != "BusError":
+        return False
+    status = getattr(exc, "http_status", None)
+    if isinstance(status, int) and status >= 500:
+        return True
+    if getattr(exc, "code", None) == "limit":
+        return True
+    text = str(exc)
+    return (text.startswith("hub unreachable") or text.startswith("hub returned invalid JSON")
+            or text.startswith("hub response exceeds") or text.startswith("hub rejected request"))
+
+
 def _e2ee_open_delivery(record, envelope):
     import bus_e2ee
     message = envelope.get("message") if isinstance(envelope, dict) else None
     hub = record.get("url")
     bus_name = envelope.get("bus") if isinstance(envelope, dict) else None
     stored_mode = ((record.get("encryption") or {}) if isinstance(record.get("encryption"), dict) else {}).get("mode")
+    members = _e2ee_member_buses(record)
+    if members and bus_name and bus_name not in members:
+        raise BusError("undeliverable", "bus")
     conn = {"url": hub, "token": None}
     try:
         cfg = config()
@@ -1560,15 +1633,22 @@ def _e2ee_open_delivery(record, envelope):
     except (BusError, OSError, ValueError, KeyError):
         stored = {}
     floored = bool(bus_name) and bus_e2ee.floor_require(hub, bus_name)
-    mode = "require" if floored or stored_mode == "require" else "off"
+    cleared = bool(bus_name) and bus_e2ee.floor_cleared(hub, bus_name)
+    # A stored require, or a floor for this bus, cannot be lowered by the hub's
+    # mode for a rewritten bus name. An explicit local downgrade of this bus
+    # lets a later hub `off` apply to that same bus only.
+    locked = floored or (stored_mode == "require" and not cleared)
+    mode = "require" if locked else "off"
     # Ordinary off-mode plaintext must not snapshot: mailbox fixtures mock
     # request() and refuse unexpected operations.
     if mode != "require" and not bus_e2ee.looks_like_envelope(message):
         return envelope
-    if not floored and conn.get("token") and bus_name:
+    if not locked and conn.get("token") and bus_name:
         try:
             mode, _row = _e2ee_hub_mode(conn, bus_name)
-        except (BusError, OSError, ValueError, KeyError, ssl.SSLError):
+        except (BusError, OSError, ValueError, KeyError, ssl.SSLError) as exc:
+            if _e2ee_transient_delivery_error(exc):
+                raise
             mode = stored_mode or mode
     if mode != "require":
         return envelope
@@ -1587,10 +1667,20 @@ def _e2ee_open_delivery(record, envelope):
         opened = dict(envelope)
         opened["message"] = bus_e2ee.open_for_record(record, envelope)
         return opened
-    except bus_e2ee.E2EEError as exc:
-        raise BusError("undeliverable", exc.reason) from exc
-    except BusError as exc:
-        raise BusError("undeliverable", exc.code or "e2ee") from exc
+    except Exception as exc:
+        if _e2ee_transient_delivery_error(exc):
+            raise
+        if exc.__class__.__name__ == "E2EEError":
+            raise BusError("undeliverable", getattr(exc, "reason", None) or "e2ee") from exc
+        if exc.__class__.__name__ == "BusError":
+            code = getattr(exc, "code", None) or "e2ee"
+            if str(exc) == "undeliverable" or code in (
+                    "plaintext", "malformed", "ciphertext", "signature", "decrypt",
+                    "e2ee", "recipient", "bus", "conversation", "in_reply_to",
+                    "key_substitution", "ephemeral", "not_found"):
+                raise BusError("undeliverable", code) from exc
+            raise
+        raise BusError("undeliverable", "malformed") from exc
 
 
 def register(args):
@@ -1839,12 +1929,16 @@ def deliver(record, envelope):
     except Exception as exc:
         # The worker loads this file as __main__, while bus_e2ee imports BusError
         # from the bus module. Those are different classes, so match by name.
+        if _e2ee_transient_delivery_error(exc):
+            raise
         code = getattr(exc, "code", None) or getattr(exc, "reason", None)
         if exc.__class__.__name__ in ("BusError", "E2EEError") and (
                 str(exc) == "undeliverable" or code in (
                     "plaintext", "malformed", "ciphertext", "signature", "decrypt",
                     "e2ee", "recipient", "bus", "conversation", "in_reply_to",
-                    "key_substitution", "ephemeral")):
+                    "key_substitution", "ephemeral", "not_found")):
+            return "failed", "undeliverable"
+        if isinstance(exc, (ValueError, UnicodeError, KeyError)):
             return "failed", "undeliverable"
         raise
     if record["kind"] == "mailbox":

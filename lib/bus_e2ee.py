@@ -229,7 +229,10 @@ def signing_public_raw_from_openssh(text: str) -> bytes:
     parts = text.split()
     if len(parts) < 2 or parts[0] != "ssh-ed25519":
         raise E2EEError("invalid Ed25519 public key", "signature")
-    blob = base64.b64decode(parts[1])
+    try:
+        blob = base64.b64decode(parts[1])
+    except (ValueError, TypeError) as exc:
+        raise E2EEError("invalid Ed25519 public key", "signature") from exc
     if len(blob) < 32:
         raise E2EEError("invalid Ed25519 public key", "signature")
     return blob[-32:]
@@ -383,9 +386,17 @@ def floor_require(hub: str, bus: str, state_root: Path | None = None) -> bool:
     return load_floors(hub, state_root).get(bus) == "require"
 
 
+def any_floor(hub: str, state_root: Path | None = None) -> bool:
+    return any(mode == "require" for mode in load_floors(hub, state_root).values())
+
+
+def floor_cleared(hub: str, bus: str, state_root: Path | None = None) -> bool:
+    return load_floors(hub, state_root).get(bus) == "off"
+
+
 def clear_floor(hub: str, bus: str, state_root: Path | None = None):
     floors = load_floors(hub, state_root)
-    floors.pop(bus, None)
+    floors[bus] = "off"
     _write_private(_floor_path(hub, state_root), json.dumps(floors, sort_keys=True, indent=2).encode() + b"\n")
 
 
@@ -412,6 +423,10 @@ def save_pins(hub: str, pins: dict, state_root: Path | None = None):
 
 
 def pin_recipient(hub: str, agent_id: str, encryption_key: str, signing_key: str, state_root: Path | None = None):
+    raw = b64url_decode(encryption_key)
+    if len(raw) != 32:
+        raise E2EEError("invalid encryption key", "malformed")
+    signing_public_raw_from_openssh(signing_key)
     pins = load_pins(hub, state_root)
     current = pins.get(agent_id)
     incoming = {"encryption_key": encryption_key, "signing_key": signing_key}
@@ -499,7 +514,12 @@ def seal(*, plaintext: str, recipient_enc_raw: bytes, sender_enc_priv: Path, sen
 def parse_envelope(message: str) -> dict:
     if not looks_like_envelope(message):
         raise E2EEError("message is not an e2ee1 envelope", "plaintext")
-    payload = json.loads(b64url_decode(message[len(PREFIX):]).decode("ascii"))
+    try:
+        payload = json.loads(b64url_decode(message[len(PREFIX):]).decode("ascii"))
+    except E2EEError:
+        raise
+    except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
+        raise E2EEError("malformed e2ee1 envelope", "malformed") from exc
     if not isinstance(payload, dict):
         raise E2EEError("malformed e2ee1 envelope", "malformed")
     required = ("v", "suite", "enc", "kid", "sid", "n", "ct", "mac", "sig",

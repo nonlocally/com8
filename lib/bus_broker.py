@@ -604,6 +604,33 @@ class Broker:
         return bus
 
     @staticmethod
+    def _valid_published_keys(encryption_key, signing_key):
+        if not isinstance(encryption_key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", encryption_key):
+            return False
+        try:
+            raw = base64.urlsafe_b64decode(encryption_key + "=")
+        except (ValueError, TypeError):
+            return False
+        if len(raw) != 32:
+            return False
+        if not isinstance(signing_key, str):
+            return False
+        parts = signing_key.split()
+        if len(parts) < 2 or parts[0] != "ssh-ed25519":
+            return False
+        try:
+            blob = base64.b64decode(parts[1], validate=True)
+        except (ValueError, TypeError):
+            return False
+        if len(blob) < 19:
+            return False
+        name_len = int.from_bytes(blob[:4], "big")
+        if name_len != 11 or blob[4:15] != b"ssh-ed25519" or len(blob) < 19:
+            return False
+        key_len = int.from_bytes(blob[15:19], "big")
+        return key_len == 32 and len(blob) == 51
+
+    @staticmethod
     def _encryption_mode(db, bus):
         row = db.execute("SELECT mode FROM bus_encryption WHERE bus=?", (bus,)).fetchone()
         if row is None:
@@ -1245,7 +1272,7 @@ class Broker:
         enc_key = r.get("encryption_key")
         sig_key = r.get("signing_key")
         if isinstance(enc_key, str) and enc_key and isinstance(sig_key, str) and sig_key:
-            if len(enc_key) > 128 or len(sig_key) > 256:
+            if not self._valid_published_keys(enc_key, sig_key):
                 raise BusError("invalid encryption key")
             db.execute("UPDATE agents SET encryption_key=?, signing_key=? WHERE id=?", (enc_key, sig_key, agent))
         if publish:

@@ -101,6 +101,7 @@ class TLSProxy(http.server.ThreadingHTTPServer):
         self.broker_port = broker_port
         self.capture = capture
         self.rewrite = None
+        self.fail_snapshot = 0
         super().__init__(address, TLSProxyHandler)
         self.socket = context.wrap_socket(self.socket, server_side=True)
 
@@ -115,6 +116,16 @@ class TLSProxyHandler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or "0")
         body = self.rfile.read(length) if length else b""
         self.server.capture.add(body)
+        if getattr(self.server, "fail_snapshot", 0) and b'"op": "snapshot"' in body:
+            self.server.fail_snapshot -= 1
+            payload = b'{"ok":false,"error":"unavailable"}'
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         conn = http.client.HTTPConnection(self.server.broker_host, self.server.broker_port, timeout=15)
         headers = {key: value for key, value in self.headers.items()
                    if key.lower() not in ("host", "content-length")}
@@ -708,6 +719,37 @@ class BusE2EETest(unittest.TestCase):
         self.assertEqual(receipt.get("status"), "failed")
         self.assertEqual(receipt.get("detail"), "undeliverable")
 
+        carol_regs = json.loads((Path(carol.env["COMM_STATE"]) / "bus" / "registrations.json").read_text())
+        carol_reg = next(iter(carol_regs.values()))
+        db = sqlite3.connect(str(self.hub.broker_dir / "bus.sqlite3"))
+        published = db.execute("SELECT encryption_key, signing_key FROM agents WHERE id=?", (c["id"],)).fetchone()
+        db.close()
+        refused_key = self.hub.handle(
+            token, "register", session_key=carol_reg["session_key"], name="carol", bus="sealed",
+            encryption_key=published[0], signing_key="ssh-ed25519 abc")
+        self.assertFalse(refused_key.get("ok"), refused_key)
+        db = sqlite3.connect(str(self.hub.broker_dir / "bus.sqlite3"))
+        db.execute("UPDATE agents SET signing_key=? WHERE id=?", ("ssh-ed25519 abc", c["id"]))
+        db.commit()
+        db.close()
+        carol.cli("send", b["id"], "--bus", "sealed", "--from", "carol", "--", "bad-signing-key")
+        follow = "canary-" + secrets.token_hex(16)
+        alice.cli("send", b["id"], "--bus", "sealed", "--from", "alice", "--", follow)
+        delivered = bob.wait_message("bob", timeout=20)
+        self.assertEqual(delivered["messages"][0]["message"], follow)
+
+        admin.cli("encryption", "sealed", "off")
+        malformed = self.hub.handle(token, "send", sender=c["id"], target=b["id"], bus="sealed",
+                                    message="e2ee1." + b64url(b"{"))
+        self.assertTrue(malformed.get("ok"), malformed)
+        after_off = "canary-" + secrets.token_hex(16)
+        alice.cli("send", b["id"], "--bus", "sealed", "--from", "alice", "--", after_off)
+        delivered = bob.wait_message("bob", timeout=20)
+        self.assertEqual(delivered["messages"][0]["message"], after_off)
+        receipt = self.hub.handle(token, "receipt", id=malformed["id"])
+        self.assertEqual(receipt.get("status"), "failed")
+        self.assertEqual(receipt.get("detail"), "undeliverable")
+
     def test_off_bus_delivers_e2ee_prefixed_plaintext(self):
         admin, alice, bob, carol, a, b, c = self.prepare_bus("off", bus_name="plain")
         text = "e2ee1.hello"
@@ -747,6 +789,73 @@ class BusE2EETest(unittest.TestCase):
         alice.cli("send", b["id"], "--bus", "sealed", "--from", "alice", "--", "third-secret")
         timed = bob.cli("wait", "bob", "--timeout", "8", "--json", ok=False, timeout=15)
         self.assertNotIn("FORGED-by-gateway", timed.stdout + timed.stderr)
+
+        self.hub.proxy.rewrite = None
+        opened = "canary-" + secrets.token_hex(16)
+        sent = json.loads(alice.cli("send", b["id"], "--bus", "sealed", "--from", "alice", "--", opened).stdout)
+        self.assertEqual(bob.wait_message("bob")["messages"][0]["message"], opened)
+
+        def relabel_receipt(payload: bytes) -> bytes:
+            if b'"messages"' not in payload and b'"conversation_id"' in payload and b'"status"' in payload:
+                return payload.replace(b'"bus": "sealed"', b'"bus": "zzzzzz"')
+            return payload
+
+        self.hub.proxy.rewrite = relabel_receipt
+        reply_canary = "canary-" + secrets.token_hex(16)
+        bob.cli("reply", sent["id"], "--from", "bob", "--", reply_canary)
+        self.assertFalse(blob_contains_canary(self.hub.capture.joined(), reply_canary))
+        self.assertEqual(alice.wait_message("alice")["messages"][0]["message"], reply_canary)
+
+        def relabel_delivery(payload: bytes) -> bytes:
+            if b'"messages"' in payload:
+                data = json.loads(payload.decode())
+                for item in data.get("messages") or []:
+                    item["message"] = "FORGED-by-gateway: wire the money"
+                    item["bus"] = "general"
+                return json.dumps(data).encode()
+            return payload
+
+        self.hub.proxy.rewrite = relabel_delivery
+        alice.cli("send", b["id"], "--bus", "sealed", "--from", "alice", "--", "fourth-secret")
+        timed = bob.cli("wait", "bob", "--timeout", "8", "--json", ok=False, timeout=15)
+        self.assertNotIn("FORGED-by-gateway", timed.stdout + timed.stderr)
+        self.hub.proxy.rewrite = None
+
+    def test_transient_snapshot_error_retries_valid_envelope(self):
+        admin, alice, bob, carol, a, b, c = self.prepare_bus("require")
+        bob.stop_worker()
+        canary = "canary-" + secrets.token_hex(16)
+        alice.cli("send", b["id"], "--bus", "sealed", "--from", "alice", "--", canary)
+        self.hub.proxy.fail_snapshot = 1
+        bob.start_worker()
+        deadline = time.time() + 8
+        status = None
+        while time.time() < deadline:
+            db = sqlite3.connect(str(self.hub.broker_dir / "bus.sqlite3"))
+            row = db.execute(
+                "SELECT status, detail FROM messages WHERE target=? ORDER BY created_at DESC LIMIT 1",
+                (b["id"],)).fetchone()
+            db.close()
+            status = row[0] if row else None
+            if status in ("leased", "failed", "delivered"):
+                break
+            time.sleep(0.1)
+        self.assertEqual(status, "leased")
+        self.assertEqual(self.hub.proxy.fail_snapshot, 0)
+        # The broker reoffers a leased mailbox message only after the lease ends.
+        db = sqlite3.connect(str(self.hub.broker_dir / "bus.sqlite3"))
+        db.execute("UPDATE messages SET lease_until=0 WHERE target=?", (b["id"],))
+        db.commit()
+        db.close()
+        delivered = bob.wait_message("bob", timeout=20)
+        self.assertEqual(delivered["messages"][0]["message"], canary)
+        db = sqlite3.connect(str(self.hub.broker_dir / "bus.sqlite3"))
+        status, detail = db.execute(
+            "SELECT status, detail FROM messages WHERE target=? ORDER BY created_at DESC LIMIT 1",
+            (b["id"],)).fetchone()
+        db.close()
+        self.assertEqual(status, "delivered")
+        self.assertNotEqual(detail, "undeliverable")
 
     def test_off_bus_register_without_x25519_or_ssh_keygen(self):
         admin = self.device("admin")

@@ -622,8 +622,8 @@ connect through an enrolled device").
 | `description` | string | no | opt-text(2048), default `""` |
 | `status` | string | no | `live`, `queueable` or `offline`; default `queueable` for `codex` and `live` otherwise; otherwise 400 |
 | `device_metadata` | object | no | device metadata; replaces the device's |
-| `encryption_key` | string | no | unpadded base64url of the agent's 32-byte X25519 public key; stored and published when present |
-| `signing_key` | string | no | OpenSSH `ssh-ed25519` public key used to verify `e2ee1` envelope signatures |
+| `encryption_key` | string | no | unpadded base64url of the agent's 32-byte X25519 public key; stored and published when present. A value that is not 32 decoded bytes is 400 ("invalid encryption key") |
+| `signing_key` | string | no | OpenSSH `ssh-ed25519` public key used to verify `e2ee1` envelope signatures. A value that does not parse as `ssh-ed25519` is 400 ("invalid encryption key") |
 | `bus` | string | `register` only | bus name, default `general` |
 | `agent`, `expected_epoch`, `service_config_hash`, `request_id` | | fenced only | §12.7. On a session key without a fence, `agent`, `expected_epoch` or `service_config_hash` is 409 ("service lifecycle must be enabled for the exact known registration first"), even when `null`; `request_id` is ignored. |
 
@@ -890,6 +890,8 @@ On a `require` bus:
   conversation and `in_reply_to`. An opening send binds conversation and `in_reply_to` as null because the hub
   assigns the conversation id after accept.
 - Recipients pin encryption and signing keys on first use. A later different key is refused.
+- A client takes a reply's bus from the message it delivered, and refuses a delivery whose bus is not one of the recipient's buses. A stored `require` or a local floor is not lowered by a hub response that renames the bus.
+- A cryptographic or envelope-format refusal is acknowledged `failed` with detail `undeliverable`. A transient hub error during delivery is retried.
 - The hub still sees recipient id, bus, timing, sizes, and until the metadata issues the names and sender.
 - `message` remains 1 to 32768 UTF-8 bytes. After envelope overhead the client refuses plaintext longer than 20000
   UTF-8 bytes.
