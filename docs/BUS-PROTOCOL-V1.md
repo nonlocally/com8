@@ -890,7 +890,7 @@ On a `require` bus:
   conversation and `in_reply_to`. An opening send binds conversation and `in_reply_to` as null because the hub
   assigns the conversation id after accept.
 - Recipients pin encryption and signing keys on first use. A later different key is refused.
-- A client takes a reply's bus from the message it delivered, and refuses a delivery whose bus is not one of the recipient's buses. A stored `require` or a local floor is not lowered by a hub response that renames the bus.
+- A client records the bus, sender and conversation of every delivered message and takes a reply's bus from that local record. If there is no local record and the agent is on more than one bus, a stored `require` or a local floor refuses the reply rather than trusting the hub's receipt. A delivery whose bus is not one of the recipient's buses is refused. A stored `require` or a local floor is not lowered by a hub response that renames the bus.
 - A cryptographic or envelope-format refusal is acknowledged `failed` with detail `undeliverable`. A transient hub error during delivery is retried.
 - The hub still sees recipient id, bus, timing, sizes, and until the metadata issues the names and sender.
 - `message` remains 1 to 32768 UTF-8 bytes. After envelope overhead the client refuses plaintext longer than 20000

@@ -821,6 +821,50 @@ class BusE2EETest(unittest.TestCase):
         self.assertNotIn("FORGED-by-gateway", timed.stdout + timed.stderr)
         self.hub.proxy.rewrite = None
 
+    def test_two_bus_reply_ignores_rewritten_receipt_without_inbox(self):
+        admin, alice, bob, carol, a, b, c = self.prepare_bus("require")
+        admin.cli("create", "plain2")
+        admin.cli("encryption", "plain2", "off")
+        invite = self.hub.handle(self.hub.admin["token"], "invite", bus="plain2")
+        self.assertTrue(invite.get("ok"), invite)
+        bob_token = json.loads((Path(bob.env["COMM_STATE"]) / "bus" / "client.json").read_text())
+        bob_token = bob_token["connections"][self.hub.url]["token"]
+        joined = self.hub.handle(bob_token, "redeem", invite=invite["invite"])
+        self.assertTrue(joined.get("ok"), joined)
+        bob.cli("register", "--kind", "mailbox", "--name", "bob", "--bus", "plain2")
+        canary = "canary-" + secrets.token_hex(16)
+        sent = json.loads(alice.cli("send", b["id"], "--bus", "sealed", "--from", "alice", "--", canary).stdout)
+        self.assertEqual(bob.wait_message("bob")["messages"][0]["message"], canary)
+        # Claude and Codex agents have no mailbox inbox. Remove it so the reply
+        # cannot fall back to an inbox row.
+        for path in Path(bob.env["COMM_STATE"]).rglob("inbox.jsonl"):
+            path.unlink()
+
+        def relabel_receipt(payload: bytes) -> bytes:
+            if b'"messages"' not in payload and b'"conversation_id"' in payload and b'"status"' in payload:
+                return payload.replace(b'"bus": "sealed"', b'"bus": "plain2"')
+            return payload
+
+        self.hub.proxy.rewrite = relabel_receipt
+        reply_canary = "canary-" + secrets.token_hex(16)
+        bob.cli("reply", sent["id"], "--from", "bob", "--", reply_canary)
+        self.assertFalse(blob_contains_canary(self.hub.capture.joined(), reply_canary))
+        self.assertEqual(alice.wait_message("alice")["messages"][0]["message"], reply_canary)
+
+        journal = Path(bob.env["COMM_STATE"]) / "bus" / "e2ee" / "delivered.json"
+        if journal.exists():
+            journal.unlink()
+        second = "canary-" + secrets.token_hex(16)
+        sent2 = json.loads(alice.cli("send", b["id"], "--bus", "sealed", "--from", "alice", "--", second).stdout)
+        self.assertEqual(bob.wait_message("bob")["messages"][0]["message"], second)
+        for path in Path(bob.env["COMM_STATE"]).rglob("inbox.jsonl"):
+            path.unlink()
+        if journal.exists():
+            journal.unlink()
+        refused = bob.cli("reply", sent2["id"], "--from", "bob", "--", "canary-" + secrets.token_hex(16), ok=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.hub.proxy.rewrite = None
+
     def test_transient_snapshot_error_retries_valid_envelope(self):
         admin, alice, bob, carol, a, b, c = self.prepare_bus("require")
         bob.stop_worker()

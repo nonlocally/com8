@@ -1502,8 +1502,58 @@ def _e2ee_member_buses(record):
     return [name for name in buses if isinstance(name, str) and name]
 
 
+def _e2ee_delivery_journal_path():
+    return state_dir() / "e2ee" / "delivered.json"
+
+
+def _e2ee_delivery_key(hub, agent_id, message_id):
+    return "%s|%s|%s" % (hub, agent_id, message_id)
+
+
+def _e2ee_note_delivery(record, envelope):
+    """Remember the bus, sender and conversation of a message this device delivered."""
+    if not isinstance(record, dict) or not isinstance(envelope, dict):
+        return
+    message_id = envelope.get("id")
+    bus_name = envelope.get("bus")
+    agent_id = record.get("id")
+    hub = record.get("url")
+    if not all(isinstance(value, str) and value for value in (message_id, bus_name, agent_id, hub)):
+        return
+    sender = envelope.get("sender") if isinstance(envelope.get("sender"), dict) else {}
+    sender_id = sender.get("id") if isinstance(sender.get("id"), str) else ""
+    conversation = envelope.get("conversation_id") if isinstance(envelope.get("conversation_id"), str) else ""
+    path = _e2ee_delivery_journal_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    now = time.time()
+    with locked("e2ee-delivered"):
+        data = read_json(path, {})
+        if not isinstance(data, dict):
+            data = {}
+        kept = {}
+        for key, row in data.items():
+            if isinstance(row, dict) and isinstance(row.get("at"), (int, float)) and now - row["at"] <= 172800:
+                kept[key] = row
+        kept[_e2ee_delivery_key(hub, agent_id, message_id)] = {
+            "bus": bus_name,
+            "sender": {"id": sender_id},
+            "conversation_id": conversation,
+            "msg_id": message_id,
+            "at": now,
+        }
+        write_json(path, kept)
+
+
 def _e2ee_local_delivered_message(conn, sender, message_id):
-    """Return the inbox row this device wrote for message_id, if any."""
+    """Return the local delivery record for message_id, if this device wrote one."""
+    hub = conn.get("url") if isinstance(conn, dict) else None
+    agent_id = sender.get("id") if isinstance(sender, dict) else None
+    if isinstance(hub, str) and isinstance(agent_id, str) and isinstance(message_id, str):
+        data = read_json(_e2ee_delivery_journal_path(), {})
+        if isinstance(data, dict):
+            row = data.get(_e2ee_delivery_key(hub, agent_id, message_id))
+            if isinstance(row, dict) and isinstance(row.get("bus"), str) and row["bus"]:
+                return row
     try:
         mdir = mailbox_dir(conn["url"], sender["id"], create=False)
     except (BusError, OSError, ValueError, KeyError):
@@ -1532,11 +1582,11 @@ def _e2ee_reply_bus(conn, sender, message_id, receipt):
     else:
         claimed = receipt.get("bus") if isinstance(receipt, dict) else None
         stored = ((sender.get("encryption") or {}) if isinstance(sender.get("encryption"), dict) else {}).get("mode")
-        locked = stored == "require" or bus_e2ee.any_floor(conn["url"])
+        locked_reply = stored == "require" or bus_e2ee.any_floor(conn["url"])
+        if locked_reply:
+            raise BusError("reply bus is not known locally", "bus")
         if isinstance(claimed, str) and claimed in members:
             bus_name = claimed
-        elif locked:
-            raise BusError("reply bus is not known locally", "bus")
         else:
             bus_name = claimed or "general"
     if members and bus_name not in members:
@@ -1941,6 +1991,7 @@ def deliver(record, envelope):
         if isinstance(exc, (ValueError, UnicodeError, KeyError)):
             return "failed", "undeliverable"
         raise
+    _e2ee_note_delivery(record, envelope)
     if record["kind"] == "mailbox":
         if not sender_allowed(record, envelope):
             raise BusError("blocked by recipient local allow-from policy", "forbidden")

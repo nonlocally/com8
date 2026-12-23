@@ -693,9 +693,11 @@ bus is still plaintext at the hub and is out of scope for this change. HTTPS
 remains required for a remote hub. Once a device has seen `require` for a bus,
 it keeps encrypting even if a later hub response says `off`, until
 `com8 bus encryption-floor BUS off` clears that local floor. A reply uses the
-bus of the message this device delivered, and a delivery whose bus is not one of
-the recipient's buses is refused. A refused envelope is acknowledged `failed`;
-a temporary hub error is retried.
+bus recorded when this device delivered the message, including for Claude and
+Codex agents that keep no mailbox inbox. If that record is missing and the agent
+is on more than one bus, a stored `require` or a local floor refuses the reply.
+A delivery whose bus is not one of the recipient's buses is refused. A refused
+envelope is acknowledged `failed`; a temporary hub error is retried.
 
 ### Verified sender provenance and untrusted field wrapping
 
