@@ -861,8 +861,11 @@ class BusE2EETest(unittest.TestCase):
             path.unlink()
         if journal.exists():
             journal.unlink()
-        refused = bob.cli("reply", sent2["id"], "--from", "bob", "--", "canary-" + secrets.token_hex(16), ok=False)
+        missing_canary = "canary-" + secrets.token_hex(16)
+        refused = bob.cli("reply", sent2["id"], "--from", "bob", "--", missing_canary, ok=False)
         self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("reply bus is not known locally", refused.stdout + refused.stderr)
+        self.assertFalse(blob_contains_canary(self.hub.capture.joined(), missing_canary))
         self.hub.proxy.rewrite = None
 
     def test_transient_snapshot_error_retries_valid_envelope(self):

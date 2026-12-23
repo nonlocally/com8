@@ -696,6 +696,9 @@ it keeps encrypting even if a later hub response says `off`, until
 bus recorded when this device delivered the message, including for Claude and
 Codex agents that keep no mailbox inbox. If that record is missing and the agent
 is on more than one bus, a stored `require` or a local floor refuses the reply.
+That refusal applies to the whole hub: any local `require` floor blocks a
+multi-bus reply whose delivery record is missing, including a message delivered
+before this version or more than 48 hours ago.
 A delivery whose bus is not one of the recipient's buses is refused. A refused
 envelope is acknowledged `failed`; a temporary hub error is retried.
 
